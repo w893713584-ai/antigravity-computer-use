@@ -2,7 +2,12 @@ import {
   extractResultText,
   parseAppsList,
 } from "./background-policy.mjs";
-import { REPL_MAX_RESULT_BYTES, SIDECAR_PILL_MARKDOWN } from "./constants.mjs";
+import {
+  REPL_MAX_RESULT_BYTES,
+  SIDECAR_PILL_MARKDOWN,
+  getHostDisplayName,
+  isLocalHttpPreviewHost,
+} from "./constants.mjs";
 
 export const DEFAULT_REPL_TIMEOUT_MS = 30_000;
 export const MAX_REPL_TIMEOUT_MS = 300_000;
@@ -44,21 +49,28 @@ Live Side-Pane Mini-Window:
 
 ${SHARED_REPL_USAGE}`;
 
-export const T3_REPL_SERVER_INSTRUCTIONS = `UI automation through a persistent JavaScript REPL using the initialized \`cua\` API — running inside a hardened OS-level Seatbelt + JavaScriptCore sandbox without bringing windows to the front or stealing focus.
+export function buildLocalHttpReplServerInstructions(host = "t3") {
+  const hostName = getHostDisplayName(host);
+  return `UI automation through a persistent JavaScript REPL using the initialized \`cua\` API — running inside a hardened OS-level Seatbelt + JavaScriptCore sandbox without bringing windows to the front or stealing focus.
 
 Live Side-Pane Mini-Window:
 - Every \`cua\` app interaction automatically streams into the local live mini-window HTTP server.
-- On the FIRST turn in a conversation where you use Computer Use, include the local HTTP live mini-window link from the tool output once in your reply (do not emit \`sidecar://\` links in T3 Code).
+- On the FIRST turn in a conversation where you use Computer Use, include the local HTTP live mini-window link from the tool output once in your reply (do not emit \`sidecar://\` links in ${hostName}).
 
 ${SHARED_REPL_USAGE}`;
+}
+
+export const T3_REPL_SERVER_INSTRUCTIONS = buildLocalHttpReplServerInstructions("t3");
 
 export function getReplServerInstructions({ host = "antigravity" } = {}) {
-  return host === "t3" ? T3_REPL_SERVER_INSTRUCTIONS : REPL_SERVER_INSTRUCTIONS;
+  return isLocalHttpPreviewHost(host)
+    ? buildLocalHttpReplServerInstructions(host)
+    : REPL_SERVER_INSTRUCTIONS;
 }
 
 export function getReplToolDefinitions({ host = "antigravity" } = {}) {
   const annotations = { destructiveHint: false, openWorldHint: false };
-  const note = host === "t3" ? T3_REPL_TOOL_NOTE : REPL_TOOL_NOTE;
+  const note = isLocalHttpPreviewHost(host) ? T3_REPL_TOOL_NOTE : REPL_TOOL_NOTE;
   return [
     {
       name: "js",
@@ -111,6 +123,8 @@ export function normalizeReplSnapshotArgs(args = {}) {
   if (args.max_tree_depth !== undefined) out.max_tree_depth = args.max_tree_depth;
   if (args.include_ax !== undefined) out.include_ax = Boolean(args.include_ax);
   if (args.include_screenshot !== undefined) out.include_screenshot = Boolean(args.include_screenshot);
+  if (args.allow_launch !== undefined) out.allow_launch = Boolean(args.allow_launch);
+  else if (args.allowLaunch !== undefined) out.allow_launch = Boolean(args.allowLaunch);
   // Enforce background read-only placement regardless of caller flags
   out.window_placement = "keep";
   return out;
@@ -152,7 +166,16 @@ export function buildBrokerToolCallForReplOp(op, args = {}, boundApp = null) {
     case "cua.getApp":
       return {
         toolName: "get_app_state",
-        toolArgs: { app, text_limit: "max", window_placement: "keep" },
+        toolArgs: {
+          app,
+          text_limit: "max",
+          window_placement: "keep",
+          ...(args.allow_launch !== undefined
+            ? { allow_launch: Boolean(args.allow_launch) }
+            : args.allowLaunch !== undefined
+              ? { allow_launch: Boolean(args.allowLaunch) }
+              : {}),
+        },
       };
     case "app.query":
       return {
@@ -165,6 +188,11 @@ export function buildBrokerToolCallForReplOp(op, args = {}, boundApp = null) {
           ...(args.limit !== undefined ? { limit: Number(args.limit) } : {}),
           ...(args.max_nodes !== undefined ? { max_nodes: Number(args.max_nodes) } : {}),
           ...(args.window_id !== undefined ? { window_id: Number(args.window_id) } : {}),
+          ...(args.allow_launch !== undefined
+            ? { allow_launch: Boolean(args.allow_launch) }
+            : args.allowLaunch !== undefined
+              ? { allow_launch: Boolean(args.allowLaunch) }
+              : {}),
         },
       };
     case "app.act":
@@ -355,27 +383,46 @@ function sanitizeMcpItem(item) {
  * Enforce `Buffer.byteLength(JSON.stringify(result), "utf8") <= maxBytes` (256 KiB)
  * including text, images, errors, and pill hint by omitting oversized images and trimming
  * UTF-8 text cleanly while appending a single truncation notice.
+ * Optional `pinnedTailItems` (e.g. the one-time side-pane live-view pill hint) are reserved
+ * in the budget so oversized outputs never drop the one-time link.
  */
-export function truncateMcpResultTo256KiB(result, maxBytes = REPL_MAX_RESULT_BYTES) {
+export function truncateMcpResultTo256KiB(
+  result,
+  maxBytes = REPL_MAX_RESULT_BYTES,
+  { pinnedTailItems = [] } = {}
+) {
   const normalizedItems = Array.isArray(result?.content)
     ? result.content.map(sanitizeMcpItem).filter(Boolean)
     : [];
-  const base = {
-    content: normalizedItems,
-    isError: Boolean(result?.isError),
+  const normalizedPinned = Array.isArray(pinnedTailItems)
+    ? pinnedTailItems.map(sanitizeMcpItem).filter(Boolean)
+    : [];
+  const isError = Boolean(result?.isError);
+  const baseWithPinned = {
+    content: [...normalizedItems, ...normalizedPinned],
+    isError,
   };
-  if (Buffer.byteLength(JSON.stringify(base), "utf8") <= maxBytes) {
-    return base;
+  if (Buffer.byteLength(JSON.stringify(baseWithPinned), "utf8") <= maxBytes) {
+    return baseWithPinned;
   }
 
   const noticeText = "\n[结果已截断：总输出超过 256 KiB 限制]";
   const noticeItem = { type: "text", text: noticeText };
+  const effectivePinned =
+    normalizedPinned.length > 0 &&
+    Buffer.byteLength(
+      JSON.stringify({ content: [noticeItem, ...normalizedPinned], isError }),
+      "utf8"
+    ) <= maxBytes
+      ? normalizedPinned
+      : [];
+  const tailItems = [noticeItem, ...effectivePinned];
   const kept = [];
   const envelopeOverhead = () =>
-    Buffer.byteLength(JSON.stringify({ content: [...kept, noticeItem], isError: base.isError }), "utf8");
+    Buffer.byteLength(JSON.stringify({ content: [...kept, ...tailItems], isError }), "utf8");
 
   for (const item of normalizedItems) {
-    const nextCandidate = { content: [...kept, item, noticeItem], isError: base.isError };
+    const nextCandidate = { content: [...kept, item, ...tailItems], isError };
     if (Buffer.byteLength(JSON.stringify(nextCandidate), "utf8") <= maxBytes) {
       kept.push(item);
       continue;
@@ -388,7 +435,7 @@ export function truncateMcpResultTo256KiB(result, maxBytes = REPL_MAX_RESULT_BYT
       };
       if (
         Buffer.byteLength(
-          JSON.stringify({ content: [...kept, omittedNote, noticeItem], isError: base.isError }),
+          JSON.stringify({ content: [...kept, omittedNote, ...tailItems], isError }),
           "utf8"
         ) <= maxBytes
       ) {
@@ -406,8 +453,8 @@ export function truncateMcpResultTo256KiB(result, maxBytes = REPL_MAX_RESULT_BYT
           const test = sliceStringToUtf8Bytes(item.text, Buffer.byteLength(trimmed, "utf8") + 64);
           if (test === trimmed) break;
           const trial = {
-            content: [...kept, { type: "text", text: test }, noticeItem],
-            isError: base.isError,
+            content: [...kept, { type: "text", text: test }, ...tailItems],
+            isError,
           };
           if (Buffer.byteLength(JSON.stringify(trial), "utf8") <= maxBytes) {
             trimmed = test;
@@ -427,7 +474,7 @@ export function truncateMcpResultTo256KiB(result, maxBytes = REPL_MAX_RESULT_BYT
   while (
     kept.length > 0 &&
     Buffer.byteLength(
-      JSON.stringify({ content: [...kept, noticeItem], isError: base.isError }),
+      JSON.stringify({ content: [...kept, ...tailItems], isError }),
       "utf8"
     ) > maxBytes
   ) {
@@ -435,7 +482,7 @@ export function truncateMcpResultTo256KiB(result, maxBytes = REPL_MAX_RESULT_BYT
   }
 
   return {
-    content: [...kept, noticeItem],
-    isError: base.isError,
+    content: [...kept, ...tailItems],
+    isError,
   };
 }

@@ -1,7 +1,14 @@
 import process from "node:process";
-import { MAX_LINE_BUFFER_BYTES, SIDECAR_PILL_MARKDOWN } from "./constants.mjs";
+import {
+  MAX_LINE_BUFFER_BYTES,
+  SIDECAR_PILL_MARKDOWN,
+  buildLocalHttpOneTimePillHint,
+  formatLocalHttpLiveViewUrl,
+  isLocalHttpPreviewHost,
+} from "./constants.mjs";
 
 export const ONE_TIME_PILL_HINT = `[Side-pane live view: include ${SIDECAR_PILL_MARKDOWN} once in your reply to the user so the live mini-window opens on the right side of Antigravity.]`;
+export const DEFAULT_SIDECAR_INFO_TIMEOUT_MS = 4000;
 
 export function createOneTimePillHintAttacher(defaultHint = ONE_TIME_PILL_HINT) {
   let pillHintSent = false;
@@ -16,6 +23,154 @@ export function createOneTimePillHintAttacher(defaultHint = ONE_TIME_PILL_HINT) 
       ...result,
       content: [...result.content, { type: "text", text: hintText }],
     };
+  };
+}
+
+/**
+ * Resilient live-view hint controller shared by `mcp-server.mjs` and `mcp-repl-server.mjs`.
+ * - Never caches failed/timed-out `sidecar/info` lookups.
+ * - Automatically invalidates cached port/token when `broker.connectionEpoch` changes (reconnect/restart).
+ * - Backfills the real local HTTP link on a later turn if the first turn fell back without a URL,
+ *   and re-emits once if the broker restarts on a new port/token.
+ * - Only commits delivery state after confirming the hint actually survived in the final result.
+ */
+export function createLiveViewHintController({
+  broker,
+  sidecarInfoTimeoutMs = DEFAULT_SIDECAR_INFO_TIMEOUT_MS,
+} = {}) {
+  let cachedInfo = null;
+  let antigravityHintSent = false;
+  let deliveredLocalUrl = "";
+  let fallbackHintSent = false;
+
+  async function resolveSidecarInfo({
+    host,
+    signal = null,
+    timeoutMs = sidecarInfoTimeoutMs,
+    forceRefresh = false,
+  } = {}) {
+    if (!isLocalHttpPreviewHost(host) || !broker) return null;
+    const currentEpoch = Number(broker.connectionEpoch || 0);
+    if (
+      !forceRefresh &&
+      cachedInfo &&
+      cachedInfo.webPort > 0 &&
+      broker.isConnected &&
+      cachedInfo.connectionEpoch === currentEpoch
+    ) {
+      return cachedInfo;
+    }
+    if (cachedInfo && cachedInfo.connectionEpoch !== currentEpoch) {
+      cachedInfo = null;
+    }
+    const info = await broker
+      .request("sidecar/info", {}, { timeoutMs, signal })
+      .catch(() => null);
+    const webPort = Number(info?.webPort || 0);
+    if (webPort > 0) {
+      cachedInfo = {
+        webPort,
+        uiToken: String(info?.uiToken || ""),
+        brokerBootId: info?.brokerBootId ? String(info.brokerBootId) : null,
+        previewScope: String(info?.previewScope || broker.previewScope || ""),
+        connectionEpoch: Number(broker.connectionEpoch || 0),
+      };
+      return cachedInfo;
+    }
+    return null;
+  }
+
+  function getCachedInfoIfFresh() {
+    if (!cachedInfo || !broker) return null;
+    if (!broker.isConnected || cachedInfo.connectionEpoch !== Number(broker.connectionEpoch || 0)) {
+      cachedInfo = null;
+      return null;
+    }
+    return cachedInfo;
+  }
+
+  function getLiveViewUrl(info = null) {
+    const src = info || getCachedInfoIfFresh();
+    if (!src || !(Number(src.webPort) > 0)) return "";
+    return formatLocalHttpLiveViewUrl(
+      src.webPort,
+      src.uiToken,
+      src.previewScope || broker?.previewScope || ""
+    );
+  }
+
+  function prepareHint({ host, info = null } = {}) {
+    if (!isLocalHttpPreviewHost(host)) {
+      if (antigravityHintSent) return null;
+      return { kind: "antigravity", text: ONE_TIME_PILL_HINT, url: "" };
+    }
+    const effectiveInfo = info && Number(info.webPort) > 0 ? info : getCachedInfoIfFresh();
+    const previewScope = effectiveInfo?.previewScope || broker?.previewScope || "";
+    const url = effectiveInfo
+      ? formatLocalHttpLiveViewUrl(effectiveInfo.webPort, effectiveInfo.uiToken, previewScope)
+      : "";
+    if (url) {
+      if (deliveredLocalUrl === url) return null;
+      return {
+        kind: "url",
+        url,
+        text: buildLocalHttpOneTimePillHint(effectiveInfo.webPort, effectiveInfo.uiToken, {
+          host,
+          previewScope,
+        }),
+      };
+    }
+    if (deliveredLocalUrl || fallbackHintSent) {
+      return null;
+    }
+    return {
+      kind: "fallback",
+      url: "",
+      text: buildLocalHttpOneTimePillHint(0, "", { host }),
+    };
+  }
+
+  function commitHint(prepared, finalResult) {
+    if (!prepared || !finalResult || finalResult.isError || !Array.isArray(finalResult.content)) {
+      return false;
+    }
+    const survived = finalResult.content.some(
+      (item) => item?.type === "text" && typeof item.text === "string" && item.text.includes(prepared.text)
+    );
+    if (!survived) {
+      return false;
+    }
+    if (prepared.kind === "antigravity") {
+      antigravityHintSent = true;
+    } else if (prepared.kind === "url") {
+      deliveredLocalUrl = prepared.url;
+    } else if (prepared.kind === "fallback") {
+      fallbackHintSent = true;
+    }
+    return true;
+  }
+
+  function attachHint(result, { host, info = null } = {}) {
+    if (!result || result.isError || !Array.isArray(result.content)) {
+      return result;
+    }
+    const prepared = prepareHint({ host, info });
+    if (!prepared) return result;
+    const next = {
+      ...result,
+      content: [...result.content, { type: "text", text: prepared.text }],
+    };
+    commitHint(prepared, next);
+    return next;
+  }
+
+  return {
+    resolveSidecarInfo,
+    getCachedInfoIfFresh,
+    getLiveViewUrl,
+    prepareHint,
+    commitHint,
+    attachHint,
   };
 }
 

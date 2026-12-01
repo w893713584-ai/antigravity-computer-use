@@ -29,7 +29,7 @@ const GEMINI_RULE_BEGIN = "<!-- BEGIN CODEX-STYLE-COMPUTER-USE -->";
 const GEMINI_RULE_END = "<!-- END CODEX-STYLE-COMPUTER-USE -->";
 const MANAGED_GEMINI_RULE_BLOCK = `${GEMINI_RULE_BEGIN}
 ## Codex-Style Computer Use 小窗规则
-- 当你在对话中首次使用 \`computer-use\` 或 \`computer-use-js\` 操作桌面应用时，必须在给用户的回复中附带一次 \`[Computer Use 小窗](sidecar://${SIDECAR_ID}/)\` 链接，方便用户在 Antigravity 右侧打开实时后台小窗。
+- 当你在对话中首次使用 \`computer-use\` 或 \`computer-use-js\` 操作桌面应用时：在 Paseo / T3 Code 中请按工具返回的一次性提示附带本地 HTTP 实时小窗链接（不要输出无效的 \`sidecar://\` 链接）；仅在 Antigravity 桌面端内使用时附带 \`[Computer Use 小窗](sidecar://${SIDECAR_ID}/)\`。
 - 操作普通后台应用时严禁调用 AppleScript \`activate\`、不带 \`-g\` 的 \`open -a\` 或 \`Raise\`，保持被操作窗口在后台运行、不置顶抢焦点。
 - 特例：操作剪映专业版（\`com.lemon.lvpro\`）等 Qt6 自绘应用且后台滚轮、搜索框或弹窗失灵时，允许临时通过 \`osascript\` 将其 \`activate\` 到前台快速完成点击/输入，操作完成后立即退回后台或退出应用。
 ${GEMINI_RULE_END}`;

@@ -11,8 +11,11 @@ import {
   SCRIPT_RUNNER_APP_PATH,
   SCRIPT_RUNNER_BIN_PATH,
   SIDECAR_PILL_MARKDOWN,
+  detectBrokerHostContext,
+  isLocalHttpPreviewHost,
   isMainModule,
   resolveSafeSystemTmpDir,
+  sanitizePreviewScope,
 } from "./constants.mjs";
 import { NativeComputerUsePeer } from "./native-peer.mjs";
 import {
@@ -100,6 +103,8 @@ const SIDECAR_REF_TOOL_NOTE = `\n${SNAPSHOT_REF_DOC}`;
 const LOCKED_SESSION_POSIX_RE = /NSPOSIXErrorDomain\s+Code=2\b/iu;
 const LOCKED_SESSION_MESSAGE =
   "macOS 屏幕当前处于锁屏/休眠状态（Locked Use 未启用），请先解锁屏幕后重试，或运行 `open-computer-use locked-use enable` 开启锁屏后台控制。";
+const MAX_PREVIEW_SCOPES = 32;
+const MAX_SCOPED_FRAME_HISTORY = 8;
 
 function raceWithReadOnlyAbort(promise, signal, pauseEpoch = 0) {
   if (!signal) return promise;
@@ -149,6 +154,8 @@ export class ComputerUseBrokerServer {
   #nextConnSeq = 1;
   #closing = false;
   #activeSelectionEpoch = 0;
+  #previewScopes = new Map();
+  #currentOperationPreviewScope = null;
 
   constructor({
     webPort = Number.parseInt(
@@ -195,6 +202,7 @@ export class ComputerUseBrokerServer {
     this.socketPath = socketPath;
     this.infoPath = infoPath;
     this.brokerBootId = crypto.randomUUID();
+    this.hostContext = detectBrokerHostContext(process.env);
     this.scriptRunnerBinPath = scriptRunnerBinPath || SCRIPT_RUNNER_BIN_PATH;
     this.interactDrainTimeoutMs = interactDrainTimeoutMs;
     this.bringToFrontDrainTimeoutMs = bringToFrontDrainTimeoutMs;
@@ -220,6 +228,7 @@ export class ComputerUseBrokerServer {
             type: "setting",
             label: "已恢复 AI 操作",
             source: "ui",
+            globalBroadcast: true,
           });
         },
         onVerifyUnknownAgentCleared: (agentId) =>
@@ -346,23 +355,33 @@ export class ComputerUseBrokerServer {
       wsHub: this.wsHub,
       onStateChanged: () => {
         this.#syncPreviewStateFields();
+        for (const rec of this.#previewScopes.values()) {
+          if (rec.targetKey) {
+            this.#syncPreviewStateFieldsForScope(rec);
+          }
+        }
         this.webAdapter?.broadcastState();
       },
       onFallbackJpegFrame: async (jpeg) => {
-        if (!jpeg?.data || !this.state.activeApp) return;
-        this.webAdapter?.updateFrameFromImageItem(
-          { type: "image", mimeType: jpeg.mimeType || "image/jpeg", data: jpeg.data },
-          0,
-          {
-            frameMeta: {
-              targetKey: jpeg.targetKey,
-              geometryRev: jpeg.geometryRev,
-              windowId: jpeg.windowId,
-            },
+        if (!jpeg?.data) return;
+        const imgItem = { type: "image", mimeType: jpeg.mimeType || "image/jpeg", data: jpeg.data };
+        const frameMeta = {
+          targetKey: jpeg.targetKey,
+          geometryRev: jpeg.geometryRev,
+          windowId: jpeg.windowId,
+        };
+        if (this.state.activeApp && (!this.state.targetKey || this.state.targetKey === jpeg.targetKey)) {
+          this.webAdapter?.updateFrameFromImageItem(imgItem, 0, { frameMeta });
+          this.#syncPreviewStateFields();
+          this.webAdapter?.broadcastState(null);
+        }
+        for (const [scopeId, rec] of this.#previewScopes.entries()) {
+          if (rec.activeApp && rec.targetKey && rec.targetKey === jpeg.targetKey) {
+            this.#updateScopeFrame(rec, imgItem, 0, { frameMeta });
+            this.#syncPreviewStateFieldsForScope(rec);
+            this.webAdapter?.broadcastState(scopeId);
           }
-        );
-        this.#syncPreviewStateFields();
-        this.webAdapter?.broadcastState();
+        }
       },
       onRequestJpegTick: () => {
         this.webAdapter?.ensureStreamLoop();
@@ -470,13 +489,17 @@ export class ComputerUseBrokerServer {
       resolveTargetInfo: (app) => this.#buildTargetFocusInfo(app),
       onFocusStealPrevented: ({ app, targetApp, routeKey }) => {
         this.state.headlessStats.focusStealsPrevented += 1;
-        this.webAdapter.pushActionEvent({
-          type: "focus_guard",
-          label: `拦截焦点抢占 · 已拉回后台${routeKey ? ` (${routeKey})` : ""}`,
-          source: "ai",
-          app,
-          targetApp,
-        });
+        this.#pushScopedActionEvent(
+          this.#currentOperationPreviewScope,
+          {
+            type: "focus_guard",
+            label: `拦截焦点抢占 · 已拉回后台${routeKey ? ` (${routeKey})` : ""}`,
+            source: "ai",
+            app,
+            targetApp,
+          },
+          { mirrorToGlobal: true }
+        );
       },
     });
     this.selfActivationTracker = this.focusPolicyGuard.tracker;
@@ -493,7 +516,12 @@ export class ComputerUseBrokerServer {
         this.#safeGetAppState(
           this.actionPeer,
           { app, include_ax: true, include_screenshot: true, max_tree_nodes: 150 },
-          { updateActiveApp: shouldFollow, allowLaunch: false, operation }
+          {
+            updateActiveApp: shouldFollow,
+            allowLaunch: false,
+            operation,
+            previewScope: this.#currentOperationPreviewScope,
+          }
         ),
       pointClickFn,
       pointDragFn,
@@ -517,8 +545,16 @@ export class ComputerUseBrokerServer {
       getRunningAppIdentityFn: () => this.runningAppIdentityFn,
       isBrokerPaused: () => this.state.paused,
       checkAppRunning: (peer, appQuery) => this.#checkAppRunning(peer, appQuery),
-      safeGetAppState: (peer, args, opts) => this.#safeGetAppState(peer, args, opts),
-      processQueryResult: (app, res, opts) => this.#processQueryResult(app, res, opts),
+      safeGetAppState: (peer, args, opts) =>
+        this.#safeGetAppState(peer, args, {
+          previewScope: this.#currentOperationPreviewScope,
+          ...(opts || {}),
+        }),
+      processQueryResult: (app, res, opts) =>
+        this.#processQueryResult(app, res, {
+          previewScope: this.#currentOperationPreviewScope,
+          ...(opts || {}),
+        }),
       registerOperationTarget: (op, app, meta, explicitWid) =>
         this.#registerOperationTarget(op, app, meta, explicitWid),
       isSameActiveApp: (appQuery) => this.#isSameActiveApp(appQuery),
@@ -528,10 +564,23 @@ export class ComputerUseBrokerServer {
         this.state.pid = pid;
         this.state.appDisplayName = appDisplayName;
         this.state.windowTitle = windowTitle;
+        if (this.#currentOperationPreviewScope) {
+          const scopeRec = this.#getOrCreatePreviewScope(this.#currentOperationPreviewScope);
+          if (scopeRec && (scopeRec.followAi || !scopeRec.activeApp)) {
+            scopeRec.activeApp = activeApp;
+            scopeRec.bundleId = bundleId;
+            scopeRec.pid = pid;
+            scopeRec.appDisplayName = appDisplayName;
+            scopeRec.windowTitle = windowTitle;
+            scopeRec.updatedAt = Date.now();
+          }
+        }
       },
       onMutationRecorded: (evt) => {
         this.state.headlessStats.totalMutations += 1;
-        this.webAdapter.pushActionEvent(evt);
+        this.#pushScopedActionEvent(this.#currentOperationPreviewScope, evt, {
+          mirrorToGlobal: true,
+        });
       },
       onVerifiedMutationRecorded: () => {
         this.state.headlessStats.verifiedMutations += 1;
@@ -544,21 +593,22 @@ export class ComputerUseBrokerServer {
       uiToken,
       brokerBootId: this.brokerBootId,
       state: this.state,
+      getScopedState: (scopeId) => this.#publicStateForScope(scopeId),
+      getScopedFrame: (scopeId) => this.#getScopedFrameStore(scopeId),
+      hasAnyActivePreviewApp: () => this.#hasAnyActivePreviewApp(),
+      getLastActivityAt: () => this.#getMaxLastActivityAt(),
       getActiveActionCount: () => this.#activeActionCount,
-      shouldPollJpeg: () =>
-        this.state.targetKey
-          ? this.previewStreamManager.needsJpegPolling(this.state.targetKey)
-          : Boolean(this.state.activeApp && !this.state.pinnedWindowId),
+      shouldPollJpeg: () => this.#shouldPollAnyJpeg(),
       isScreenLockedBackoff: () => this.#screenLockedBackoff,
       refreshPermissionsQuietly: () => this.#refreshPermissionsQuietly(),
       getPermissionsReport: () => this.getPermissionsReport(),
       onRequestPermission: (kind, opts) => this.#handleRequestPermission(kind, opts),
       onOpenPermissionSettings: (kind) => this.#handleOpenPermissionSettings(kind),
       refreshAppsList: () => this.refreshAppsList(),
-      onGetWindows: () => this.#handleGetWindows(),
+      onGetWindows: (opts) => this.#handleGetWindows(opts),
       runSerializedAction: (fn) => this.#runSerializedAction(fn),
       onSelectApp: (target, data) => this.#handleSelectApp(target, data),
-      onBringToFront: (target) => this.#handleBringToFront(target),
+      onBringToFront: (target, opts) => this.#handleBringToFront(target, opts),
       preQueueValidateInteract: (app, data) => this.#preQueueValidateInteract(app, data),
       onInteract: (app, data) => this.#handleInteract(app, data),
       onTakeoverClaim: (data) => this.#handleTakeoverClaim(data),
@@ -569,6 +619,398 @@ export class ComputerUseBrokerServer {
       captureStreamTick: () => this.#captureStreamFrameOnce(),
       maxSseClients,
     });
+  }
+
+  #createEmptyScopeRecord(scopeId) {
+    return {
+      scopeId,
+      activeApp: null,
+      appDisplayName: null,
+      bundleId: null,
+      pid: null,
+      windowId: null,
+      pinnedWindowId: null,
+      targetKey: null,
+      geometryRev: 1,
+      availableWindows: [],
+      previewGeometry: null,
+      previewReadOnly: false,
+      previewReadOnlyReason: null,
+      streamPaused: false,
+      streamPausedReason: null,
+      videoTransport: "jpeg",
+      windowTitle: null,
+      occludedNote: false,
+      activeSnapshotId: null,
+      followAi: true,
+      aiStatus: "idle",
+      lastAction: null,
+      actionSeq: 0,
+      frameSeq: 0,
+      frameWidth: 0,
+      frameHeight: 0,
+      frameLatencyMs: 0,
+      lastActivityAt: 0,
+      recentActions: [],
+      latestFrameBytes: null,
+      latestFrameMime: "image/jpeg",
+      frameHistory: [],
+      activeSelectionEpoch: 0,
+      updatedAt: Date.now(),
+    };
+  }
+
+  #getPreviewScope(scopeId) {
+    const clean = sanitizePreviewScope(scopeId || "");
+    if (!clean) return null;
+    const rec = this.#previewScopes.get(clean) || null;
+    if (rec) rec.updatedAt = Date.now();
+    return rec;
+  }
+
+  #getOrCreatePreviewScope(scopeId) {
+    const clean = sanitizePreviewScope(scopeId || "");
+    if (!clean) return null;
+    let rec = this.#previewScopes.get(clean);
+    if (rec) {
+      rec.updatedAt = Date.now();
+      return rec;
+    }
+    rec = this.#createEmptyScopeRecord(clean);
+    this.#previewScopes.set(clean, rec);
+    if (this.#previewScopes.size > MAX_PREVIEW_SCOPES) {
+      let evictKey = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of this.#previewScopes.entries()) {
+        if (k === clean) continue;
+        if (this.webAdapter?.hasSseClientsForScope?.(k)) continue;
+        if (v.updatedAt < oldestTs) {
+          oldestTs = v.updatedAt;
+          evictKey = k;
+        }
+      }
+      if (evictKey) {
+        this.#previewScopes.delete(evictKey);
+      }
+    }
+    return rec;
+  }
+
+  #isSameAppInScope(appQuery, scopeRec) {
+    if (!scopeRec) return this.#isSameActiveApp(appQuery);
+    return this.registry.isSameApp(appQuery, scopeRec);
+  }
+
+  #getScopedFrameStore(scopeId) {
+    const rec = this.#getPreviewScope(scopeId);
+    if (!rec) {
+      return { frameHistory: [], latestFrameBytes: null, latestFrameMime: "image/jpeg" };
+    }
+    return {
+      frameHistory: rec.frameHistory,
+      latestFrameBytes: rec.latestFrameBytes,
+      latestFrameMime: rec.latestFrameMime,
+    };
+  }
+
+  #publicStateForScope(scopeId) {
+    const clean = sanitizePreviewScope(scopeId || "");
+    if (!clean) return this.webAdapter.publicState(null);
+    const rec = this.#previewScopes.get(clean) || this.#createEmptyScopeRecord(clean);
+    return {
+      brokerBootId: this.brokerBootId,
+      scopeId: clean,
+      activeApp: rec.activeApp,
+      appDisplayName: rec.appDisplayName,
+      bundleId: rec.bundleId,
+      pid: rec.pid,
+      windowId: rec.windowId ?? null,
+      pinnedWindowId: rec.pinnedWindowId ?? null,
+      targetKey: rec.targetKey ?? null,
+      geometryRev: rec.geometryRev ?? 1,
+      windowTitle: rec.windowTitle,
+      occludedNote: rec.occludedNote,
+      activeSnapshotId: rec.activeSnapshotId,
+      followAi: rec.followAi,
+      paused: this.state.paused,
+      pausePhase: this.state.pausePhase || (this.state.paused ? "paused" : "running"),
+      pauseEpoch: this.state.pauseEpoch ?? 0,
+      pauseReason: this.state.pauseReason || null,
+      pauseDetail: this.state.pauseDetail || null,
+      takeoverMode: this.state.takeoverMode || "baseline",
+      emergencyHotkey: this.state.emergencyHotkey || "ctrl+opt+escape",
+      aiStatus: rec.aiStatus,
+      lastAction: rec.lastAction,
+      actionSeq: rec.actionSeq,
+      frameSeq: rec.frameSeq,
+      frameWidth: rec.frameWidth,
+      frameHeight: rec.frameHeight,
+      frameLatencyMs: rec.frameLatencyMs,
+      hasFrame: Boolean(rec.latestFrameBytes),
+      previewGeometry: rec.previewGeometry ?? null,
+      previewReadOnly: Boolean(rec.previewReadOnly),
+      previewReadOnlyReason: rec.previewReadOnlyReason ?? null,
+      streamPaused: Boolean(rec.streamPaused),
+      streamPausedReason: rec.streamPausedReason ?? null,
+      videoTransport: rec.videoTransport || "jpeg",
+      availableWindows: Array.isArray(rec.availableWindows) ? rec.availableWindows : [],
+      recentActions: rec.recentActions,
+      runningApps: this.state.runningApps,
+      permissions: this.state.permissions,
+      ...(this.state.permissionComponents
+        ? { permissionComponents: this.state.permissionComponents }
+        : {}),
+      headlessStats: { ...this.state.headlessStats },
+    };
+  }
+
+  #hasAnyActivePreviewApp() {
+    if (this.state.activeApp) return true;
+    const scopes = this.webAdapter?.getActiveSseScopes?.() || new Set();
+    for (const s of scopes) {
+      if (!s) continue;
+      const rec = this.#previewScopes.get(s);
+      if (rec?.activeApp) return true;
+    }
+    return false;
+  }
+
+  #shouldPollAnyJpeg() {
+    const scopes = this.webAdapter?.getActiveSseScopes?.();
+    if (!scopes || scopes.size === 0) {
+      return this.state.targetKey
+        ? this.previewStreamManager.needsJpegPolling(this.state.targetKey)
+        : Boolean(this.state.activeApp && !this.state.pinnedWindowId);
+    }
+    for (const s of scopes) {
+      if (!s) {
+        const needsDefault = this.state.targetKey
+          ? this.previewStreamManager.needsJpegPolling(this.state.targetKey)
+          : Boolean(this.state.activeApp && !this.state.pinnedWindowId);
+        if (needsDefault) return true;
+      } else {
+        const rec = this.#previewScopes.get(s);
+        if (!rec?.activeApp) continue;
+        const needsScoped = rec.targetKey
+          ? this.previewStreamManager.needsJpegPolling(rec.targetKey)
+          : Boolean(rec.activeApp && !rec.pinnedWindowId);
+        if (needsScoped) return true;
+      }
+    }
+    return false;
+  }
+
+  #getMaxLastActivityAt() {
+    let maxTs = Number(this.state.lastActivityAt || 0);
+    for (const rec of this.#previewScopes.values()) {
+      if (rec.lastActivityAt > maxTs) maxTs = rec.lastActivityAt;
+    }
+    return maxTs;
+  }
+
+  #syncPreviewStateFieldsForScope(scopeRec, geom = null, availableWindows = null) {
+    if (!scopeRec) return;
+    const resolvedGeom =
+      geom || (scopeRec.targetKey ? this.previewStreamManager.getGeometry(scopeRec.targetKey) : null);
+    const vs = this.previewStreamManager.getViewTransportSummary(
+      resolvedGeom?.targetKey || scopeRec.targetKey
+    );
+    const activeMetaWid = scopeRec.activeApp
+      ? this.registry.getMeta(scopeRec.activeApp)?.windowId || null
+      : null;
+    scopeRec.targetKey = resolvedGeom?.targetKey || null;
+    scopeRec.geometryRev = resolvedGeom?.geometryRev || 1;
+    scopeRec.windowId =
+      resolvedGeom?.windowId > 0
+        ? resolvedGeom.windowId
+        : activeMetaWid || scopeRec.pinnedWindowId || null;
+    if (Array.isArray(availableWindows)) {
+      scopeRec.availableWindows = availableWindows;
+    }
+    scopeRec.previewGeometry = resolvedGeom
+      ? {
+          brokerBootId: resolvedGeom.brokerBootId,
+          targetKey: resolvedGeom.targetKey,
+          pid: resolvedGeom.pid,
+          windowId: resolvedGeom.windowId,
+          explicitWindowId: resolvedGeom.explicitWindowId,
+          geometryRev: resolvedGeom.geometryRev,
+          windowBoundsPt: resolvedGeom.windowBoundsPt,
+          previewContentRectPt: resolvedGeom.previewContentRectPt,
+          previewPixelSize: resolvedGeom.previewPixelSize,
+          actionContentRectPt: resolvedGeom.actionContentRectPt,
+          actionPixelSize: resolvedGeom.actionPixelSize,
+          scaleFactor: resolvedGeom.scaleFactor,
+          readOnly: resolvedGeom.readOnly,
+          readOnlyReason: resolvedGeom.readOnlyReason,
+          deliveryRoute: resolvedGeom.deliveryRoute,
+        }
+      : null;
+    scopeRec.previewReadOnly = Boolean(resolvedGeom?.readOnly);
+    scopeRec.previewReadOnlyReason = resolvedGeom?.readOnlyReason || null;
+    scopeRec.streamPaused = Boolean(vs.streamPaused);
+    scopeRec.streamPausedReason = vs.streamPaused ? vs.reason || "stream_paused" : null;
+    scopeRec.videoTransport = vs.transport || "jpeg";
+    scopeRec.updatedAt = Date.now();
+  }
+
+  #updateScopeFrame(scopeRec, imageItem, latencyMs = 0, { frameMeta = null } = {}) {
+    if (!scopeRec || !imageItem?.data) return null;
+    const bytes = Buffer.from(imageItem.data, "base64");
+    const dims = parseImageDimensions(bytes);
+    const nextTargetKey = frameMeta?.targetKey ?? scopeRec.targetKey ?? null;
+    const nextGeomRev = frameMeta?.geometryRev ?? scopeRec.geometryRev ?? 1;
+    const nextWindowId = frameMeta
+      ? (frameMeta.windowId ?? null)
+      : (scopeRec.pinnedWindowId > 0 ? null : (scopeRec.windowId ?? null));
+    const nextAmbiguous = Boolean(frameMeta?.ambiguous);
+    const lastHist = scopeRec.frameHistory[scopeRec.frameHistory.length - 1] || null;
+    const identityChanged =
+      !lastHist ||
+      lastHist.targetKey !== nextTargetKey ||
+      lastHist.geometryRev !== nextGeomRev ||
+      (lastHist.windowId ?? null) !== (nextWindowId ?? null) ||
+      Boolean(lastHist.ambiguous) !== nextAmbiguous;
+    const unchanged =
+      !identityChanged &&
+      scopeRec.latestFrameBytes &&
+      scopeRec.latestFrameBytes.length === bytes.length &&
+      Buffer.compare(scopeRec.latestFrameBytes, bytes) === 0;
+
+    scopeRec.latestFrameBytes = bytes;
+    scopeRec.latestFrameMime = imageItem.mimeType || "image/jpeg";
+    if (dims) {
+      scopeRec.frameWidth = dims.width;
+      scopeRec.frameHeight = dims.height;
+    }
+    if (latencyMs > 0) {
+      scopeRec.frameLatencyMs = latencyMs;
+    }
+    scopeRec.updatedAt = Date.now();
+    if (!unchanged) {
+      scopeRec.frameSeq += 1;
+      const frameRef = {
+        transport: "jpeg",
+        brokerBootId: this.brokerBootId,
+        seq: scopeRec.frameSeq,
+        targetKey: nextTargetKey,
+        geometryRev: nextGeomRev,
+        windowId: nextWindowId,
+      };
+      scopeRec.frameHistory.push({
+        seq: scopeRec.frameSeq,
+        bytes,
+        mimeType: scopeRec.latestFrameMime,
+        width: scopeRec.frameWidth,
+        height: scopeRec.frameHeight,
+        targetKey: nextTargetKey,
+        geometryRev: nextGeomRev,
+        windowId: nextWindowId,
+        ambiguous: nextAmbiguous,
+        frameRef,
+      });
+      if (scopeRec.frameHistory.length > MAX_SCOPED_FRAME_HISTORY) {
+        scopeRec.frameHistory.splice(0, scopeRec.frameHistory.length - MAX_SCOPED_FRAME_HISTORY);
+      }
+      this.webAdapter.broadcastSse(
+        "frame",
+        {
+          brokerBootId: this.brokerBootId,
+          scopeId: scopeRec.scopeId,
+          frameSeq: scopeRec.frameSeq,
+          targetKey: nextTargetKey,
+          geometryRev: nextGeomRev,
+          windowId: nextWindowId,
+          frameRef,
+          width: scopeRec.frameWidth,
+          height: scopeRec.frameHeight,
+          latencyMs: scopeRec.frameLatencyMs,
+        },
+        { scopeId: scopeRec.scopeId }
+      );
+    }
+    return dims;
+  }
+
+  #pushScopedActionEvent(scopeId, evtData, { mirrorToGlobal = false } = {}) {
+    const clean = sanitizePreviewScope(scopeId || "");
+    if (clean) {
+      const rec = this.#getOrCreatePreviewScope(clean);
+      rec.actionSeq += 1;
+      rec.lastActivityAt = Date.now();
+      rec.updatedAt = rec.lastActivityAt;
+      const evt = {
+        seq: rec.actionSeq,
+        type: evtData.type,
+        label: evtData.label,
+        source: evtData.source || "ai",
+        app: evtData.app || rec.appDisplayName || rec.activeApp,
+        targetApp: evtData.targetApp || rec.bundleId || rec.activeApp,
+        normX: Number.isFinite(evtData.normX) ? Math.max(0, Math.min(1, evtData.normX)) : null,
+        normY: Number.isFinite(evtData.normY) ? Math.max(0, Math.min(1, evtData.normY)) : null,
+        ...(evtData.windowPointPt &&
+        Number.isFinite(Number(evtData.windowPointPt.x)) &&
+        Number.isFinite(Number(evtData.windowPointPt.y))
+          ? {
+              windowPointPt: {
+                x: Number(evtData.windowPointPt.x),
+                y: Number(evtData.windowPointPt.y),
+              },
+            }
+          : {}),
+        ...(Number(evtData.windowId) > 0 ? { windowId: Number(evtData.windowId) } : {}),
+        ...(rec.targetKey ? { targetKey: rec.targetKey } : {}),
+        timestamp: rec.lastActivityAt,
+      };
+      rec.lastAction = evt;
+      rec.recentActions = [evt, ...rec.recentActions].slice(0, 14);
+      this.webAdapter.broadcastSse("action", evt, { scopeId: clean });
+      this.webAdapter.broadcastState(clean);
+    }
+    if (!clean || mirrorToGlobal) {
+      this.webAdapter.pushActionEvent(evtData);
+    }
+  }
+
+  #detachExitedAppFromScopes(appQuery) {
+    if (!appQuery) return;
+    for (const [scopeId, rec] of this.#previewScopes.entries()) {
+      if (!rec.activeApp || !this.#isSameAppInScope(appQuery, rec)) continue;
+      rec.activeSelectionEpoch += 1;
+      const exitedLabel = rec.appDisplayName || rec.activeApp;
+      rec.activeApp = null;
+      rec.appDisplayName = null;
+      rec.bundleId = null;
+      rec.pid = null;
+      rec.windowId = null;
+      rec.pinnedWindowId = null;
+      rec.targetKey = null;
+      rec.windowTitle = null;
+      rec.occludedNote = false;
+      rec.activeSnapshotId = null;
+      rec.frameWidth = 0;
+      rec.frameHeight = 0;
+      rec.frameLatencyMs = 0;
+      rec.previewGeometry = null;
+      rec.previewReadOnly = false;
+      rec.previewReadOnlyReason = null;
+      rec.availableWindows = [];
+      rec.latestFrameBytes = null;
+      rec.frameHistory = [];
+      if (exitedLabel) {
+        this.#pushScopedActionEvent(
+          scopeId,
+          {
+            type: "setting",
+            label: `应用已退出 · ${exitedLabel}（已停止后台同步）`,
+            source: "ui",
+          },
+          { mirrorToGlobal: false }
+        );
+      } else {
+        this.webAdapter.broadcastState(scopeId);
+      }
+    }
   }
 
   #ocuObservationStats;
@@ -644,20 +1086,35 @@ export class ComputerUseBrokerServer {
     readOnlyOverride = false,
     readOnlyReasonOverride = null,
     resolveReadOnlyOverride = null,
+    scopeRec = null,
   } = {}) {
-    const shouldSelectAsActive =
-      selectAsActive !== undefined ? Boolean(selectAsActive) : activate !== undefined ? Boolean(activate) : true;
-    if (!app) {
-      this.previewStreamManager.clearActiveGeometry();
-      this.#syncPreviewStateFields();
+    const isScoped = Boolean(scopeRec);
+    const shouldSelectAsActive = isScoped
+      ? false
+      : selectAsActive !== undefined
+        ? Boolean(selectAsActive)
+        : activate !== undefined
+          ? Boolean(activate)
+          : true;
+    const viewState = scopeRec || this.state;
+    const effectiveApp = app ?? viewState.activeApp;
+    if (!effectiveApp) {
+      if (isScoped) {
+        this.#syncPreviewStateFieldsForScope(scopeRec, null, []);
+      } else {
+        this.previewStreamManager.clearActiveGeometry();
+        this.#syncPreviewStateFields();
+      }
       return { geometry: null, notFound: false };
     }
     if (this.state.permissions.accessibility === null && typeof this.permissionsFn === "function") {
       await this.#refreshPermissionsQuietly().catch(() => {});
     }
-    const meta = this.registry.getMeta(app);
-    const sameActive = this.#isSameActiveApp(app);
-    const pid = Number(explicitPid || 0) || meta?.pid || (sameActive ? this.state.pid : 0) || 0;
+    const meta = this.registry.getMeta(effectiveApp);
+    const sameActive = isScoped
+      ? this.#isSameAppInScope(effectiveApp, scopeRec)
+      : this.#isSameActiveApp(effectiveApp);
+    const pid = Number(explicitPid || 0) || meta?.pid || (sameActive ? viewState.pid : 0) || 0;
     const processToken = meta?.processToken || null;
 
     let liveWindows = Array.isArray(windows) ? windows : null;
@@ -668,24 +1125,28 @@ export class ComputerUseBrokerServer {
     const selection = this.previewStreamManager.selectTargetWindow({
       pid,
       meta,
-      explicitWindowId: this.state.pinnedWindowId,
+      explicitWindowId: viewState.pinnedWindowId,
       windows: liveWindows || [],
     });
     if (selection.notFound) {
-      if (shouldSelectAsActive) {
-        this.previewStreamManager.clearActiveGeometry();
+      if (isScoped) {
+        this.#syncPreviewStateFieldsForScope(scopeRec, null, selection.availableWindows || []);
+      } else {
+        if (shouldSelectAsActive) {
+          this.previewStreamManager.clearActiveGeometry();
+        }
+        this.#syncPreviewStateFields();
       }
-      this.#syncPreviewStateFields();
       return { geometry: null, notFound: true, selection };
     }
 
     const selected = selection.selected;
     const selectedWid =
       selected?.windowId ||
-      this.state.pinnedWindowId ||
+      viewState.pinnedWindowId ||
       meta?.tinyWindowOverride?.wid ||
       meta?.windowId ||
-      (sameActive ? this.state.windowId : 0) ||
+      (sameActive ? viewState.windowId : 0) ||
       0;
 
     const windowBoundsPt =
@@ -695,6 +1156,10 @@ export class ComputerUseBrokerServer {
       null;
 
     if (!windowBoundsPt) {
+      if (isScoped) {
+        this.#syncPreviewStateFieldsForScope(scopeRec, null, selection.availableWindows || []);
+        return { geometry: null, notFound: false, selection };
+      }
       if (shouldSelectAsActive) {
         this.previewStreamManager.clearActiveGeometry();
       }
@@ -736,8 +1201,8 @@ export class ComputerUseBrokerServer {
     );
 
     const previewPixelSize =
-      this.state.frameWidth > 0 && this.state.frameHeight > 0
-        ? { width: this.state.frameWidth, height: this.state.frameHeight }
+      viewState.frameWidth > 0 && viewState.frameHeight > 0
+        ? { width: viewState.frameWidth, height: viewState.frameHeight }
         : null;
     const actionPixelSize =
       actionShot?.width > 0 && actionShot?.height > 0
@@ -779,9 +1244,13 @@ export class ComputerUseBrokerServer {
       selectAsActive: shouldSelectAsActive,
     });
     if (selected?.title && sameActive) {
-      this.state.windowTitle = selected.title;
+      viewState.windowTitle = selected.title;
     }
-    this.#syncPreviewStateFields();
+    if (isScoped) {
+      this.#syncPreviewStateFieldsForScope(scopeRec, geom, selection.availableWindows || []);
+    } else {
+      this.#syncPreviewStateFields();
+    }
     return { geometry: geom, notFound: false, selection };
   }
 
@@ -814,6 +1283,7 @@ export class ComputerUseBrokerServer {
       label: `[人类接管已暂停] ${pauseDetail?.label || "已暂停 AI 操作"}`,
       source: pauseDetail?.source || "ui",
       targetApp: pauseDetail?.targetApp || this.state.bundleId || this.state.activeApp,
+      globalBroadcast: true,
     });
   }
 
@@ -889,13 +1359,31 @@ export class ComputerUseBrokerServer {
         signal,
         this.takeoverController.pauseEpoch
       );
-      const parsed = parseAppsList(extractResultText(listRes));
-      this.state.runningApps = parsed.filter((a) => a.isRunning);
+      const rawListText = extractResultText(listRes);
+      const parsed = parseAppsList(rawListText);
+      const runningEntries = parsed.filter((a) => a.isRunning);
+      this.state.runningApps = runningEntries;
       const match =
         findRunningApp(parsed, appQuery) ||
         (cached?.bundleId ? findRunningApp(parsed, cached.bundleId) : null) ||
         (cached?.appDisplayName ? findRunningApp(parsed, cached.appDisplayName) : null);
-      return { running: Boolean(match), pid: match?.pid || null, match, apps: parsed };
+      if (match) {
+        return { running: true, pid: match?.pid || null, match, apps: parsed };
+      }
+      const isExplicitEmptyList = /^No running top-level apps/iu.test(rawListText.trim());
+      if (
+        runningEntries.length === 0 &&
+        !isExplicitEmptyList &&
+        typeof this.runningAppIdentityFn === "function"
+      ) {
+        const fallbackIdent = await this.runningAppIdentityFn(appQuery, {
+          axBridge: this.axBridge,
+        }).catch(() => null);
+        if (fallbackIdent?.pid > 0 && fallbackIdent.alive !== false) {
+          return { running: true, pid: fallbackIdent.pid, match: fallbackIdent, apps: parsed };
+        }
+      }
+      return { running: false, pid: null, match: null, apps: parsed };
     } catch (err) {
       if (isTakeoverAbortedError(err) || err?.aborted) throw err;
       if (typeof this.runningAppIdentityFn === "function") {
@@ -916,6 +1404,8 @@ export class ComputerUseBrokerServer {
    */
   #detachExitedActiveApp(runningApps = null) {
     this.#activeSelectionEpoch += 1;
+    const exitedApp = this.state.activeApp;
+    const exitedBundleId = this.state.bundleId;
     const exitedLabel = this.state.appDisplayName || this.state.activeApp;
     this.registry.deleteMeta(this.state.activeApp);
     this.registry.deleteMeta(this.state.bundleId);
@@ -946,8 +1436,9 @@ export class ComputerUseBrokerServer {
         source: "ui",
       });
     } else {
-      this.webAdapter.broadcastState();
+      this.webAdapter.broadcastState(null);
     }
+    this.#detachExitedAppFromScopes(exitedBundleId || exitedApp);
   }
 
   #isTinyFloatingImage(result) {
@@ -1024,17 +1515,20 @@ export class ComputerUseBrokerServer {
     rawArgs = {},
     {
       updateActiveApp = true,
-      allowLaunch = true,
+      allowLaunch = false,
       observationalOnly = false,
       preserveScreenshotState = false,
       preservePinnedWindow = false,
       timeoutMs = null,
       operation = null,
+      previewScope = null,
+      scopeOnly = false,
     } = {}
   ) {
     const app = rawArgs.app;
+    const { allow_launch: _allowLaunch, ...nativeSafeArgs } = rawArgs || {};
     const argsWithReadOnly = {
-      ...rawArgs,
+      ...nativeSafeArgs,
       window_placement: "keep",
     };
     const canMutateForRead =
@@ -1047,10 +1541,17 @@ export class ComputerUseBrokerServer {
         if (!canMutateForRead) {
           if (this.#isSameActiveApp(app)) {
             this.#detachExitedActiveApp(check.apps?.filter((a) => a.isRunning));
+          } else {
+            this.#detachExitedAppFromScopes(app);
           }
           return {
             isError: true,
-            content: [{ type: "text", text: `Target app ${app} is no longer running.` }],
+            content: [
+              {
+                type: "text",
+                text: `Target app ${app} is not running (allow_launch is false; pass allow_launch: true to launch it in the background).`,
+              },
+            ],
           };
         }
         if (operation?.isAi) {
@@ -1368,55 +1869,121 @@ export class ComputerUseBrokerServer {
         this.registry.bindSnapshotHandles(merged);
       }
 
-      if (updateActiveApp) {
-        const switching = !this.#isSameActiveApp(merged.bundleId || app);
-        if (switching) {
-          this.#activeSelectionEpoch += 1;
-          if (!preservePinnedWindow) {
-            this.state.pinnedWindowId = null;
+      const scopeRec = previewScope ? this.#getOrCreatePreviewScope(previewScope) : null;
+      if (scopeRec) {
+        const shouldUpdateScope = scopeOnly
+          ? updateActiveApp
+          : Boolean(scopeRec.followAi || !scopeRec.activeApp);
+        if (shouldUpdateScope) {
+          const scopeSwitching = !this.#isSameAppInScope(merged.bundleId || app, scopeRec);
+          if (scopeSwitching) {
+            scopeRec.activeSelectionEpoch += 1;
+            if (!preservePinnedWindow) {
+              scopeRec.pinnedWindowId = null;
+            }
+            scopeRec.windowId = null;
+            scopeRec.frameWidth = 0;
+            scopeRec.frameHeight = 0;
           }
-          this.state.windowId = null;
-          this.state.frameWidth = 0;
-          this.state.frameHeight = 0;
+          scopeRec.activeApp = merged.bundleId || app;
+          scopeRec.bundleId = merged.bundleId ?? (scopeSwitching ? null : scopeRec.bundleId);
+          scopeRec.pid = merged.pid ?? (scopeSwitching ? null : scopeRec.pid);
+          scopeRec.appDisplayName = merged.appDisplayName || app;
+          scopeRec.windowTitle = merged.windowTitle ?? (scopeSwitching ? null : scopeRec.windowTitle);
+          scopeRec.occludedNote = Boolean(merged.occludedNote);
+          if (merged.snapshotId) {
+            scopeRec.activeSnapshotId = merged.snapshotId;
+          } else if (scopeSwitching) {
+            scopeRec.activeSnapshotId = null;
+          }
+          scopeRec.lastActivityAt = Date.now();
+          scopeRec.updatedAt = scopeRec.lastActivityAt;
         }
-        this.state.activeApp = merged.bundleId || app;
-        this.state.bundleId = merged.bundleId ?? (switching ? null : this.state.bundleId);
-        this.state.pid = merged.pid ?? (switching ? null : this.state.pid);
-        this.state.appDisplayName = merged.appDisplayName || app;
-        this.state.windowTitle = merged.windowTitle ?? (switching ? null : this.state.windowTitle);
-        this.state.occludedNote = Boolean(merged.occludedNote);
-        if (merged.snapshotId) {
-          this.state.activeSnapshotId = merged.snapshotId;
-        } else if (switching) {
-          this.state.activeSnapshotId = null;
+        if (
+          img &&
+          (!scopeRec.activeApp ||
+            this.#isSameAppInScope(merged.bundleId || app, scopeRec) ||
+            shouldUpdateScope)
+        ) {
+          const dims = parseImageDimensions(imgBytes);
+          if (dims) {
+            scopeRec.frameWidth = dims.width;
+            scopeRec.frameHeight = dims.height;
+          }
+          await this.#refreshAndPublishPreviewFrame({
+            app: merged.bundleId || app,
+            pid: Number(merged.pid || scopeRec.pid || 0),
+            img,
+            latencyMs,
+            provenWid: tinyWindowOverride
+              ? Number(tinyWindowOverride.wid || 0) || null
+              : merged?.actionScreenshotMeta?.windowIdProven
+                ? Number(merged?.windowId || 0) || null
+                : null,
+            minWinCount: Number(merged?.actionScreenshotMeta?.windowCount || 0),
+            forceCheckMultiWindow: !tinyWindowOverride,
+            scopeRec,
+          }).catch(() => {});
+        } else if (shouldUpdateScope) {
+          await this.#refreshActivePreviewGeometry({
+            app: merged.bundleId || app,
+            allowHelperQuery: true,
+            scopeRec,
+          }).catch(() => {});
         }
       }
 
-      if (img && (!this.state.activeApp || this.#isSameActiveApp(merged.bundleId || app) || updateActiveApp)) {
-        const dims = parseImageDimensions(imgBytes);
-        if (dims) {
-          this.state.frameWidth = dims.width;
-          this.state.frameHeight = dims.height;
+      if (!scopeOnly) {
+        if (updateActiveApp) {
+          const switching = !this.#isSameActiveApp(merged.bundleId || app);
+          if (switching) {
+            this.#activeSelectionEpoch += 1;
+            if (!preservePinnedWindow) {
+              this.state.pinnedWindowId = null;
+            }
+            this.state.windowId = null;
+            this.state.frameWidth = 0;
+            this.state.frameHeight = 0;
+          }
+          this.state.activeApp = merged.bundleId || app;
+          this.state.bundleId = merged.bundleId ?? (switching ? null : this.state.bundleId);
+          this.state.pid = merged.pid ?? (switching ? null : this.state.pid);
+          this.state.appDisplayName = merged.appDisplayName || app;
+          this.state.windowTitle = merged.windowTitle ?? (switching ? null : this.state.windowTitle);
+          this.state.occludedNote = Boolean(merged.occludedNote);
+          if (merged.snapshotId) {
+            this.state.activeSnapshotId = merged.snapshotId;
+          } else if (switching) {
+            this.state.activeSnapshotId = null;
+          }
         }
-        await this.#refreshAndPublishPreviewFrame({
-          app: merged.bundleId || app,
-          pid: Number(merged.pid || this.state.pid || 0),
-          img,
-          latencyMs,
-          provenWid: tinyWindowOverride
-            ? Number(tinyWindowOverride.wid || 0) || null
-            : merged?.actionScreenshotMeta?.windowIdProven
-              ? Number(merged?.windowId || 0) || null
-              : null,
-          minWinCount: Number(merged?.actionScreenshotMeta?.windowCount || 0),
-          forceCheckMultiWindow: !tinyWindowOverride,
-        }).catch(() => {});
-      } else if (updateActiveApp) {
-        await this.#refreshActivePreviewGeometry({
-          app: merged.bundleId || app,
-          allowHelperQuery: true,
-          selectAsActive: true,
-        }).catch(() => {});
+
+        if (img && (!this.state.activeApp || this.#isSameActiveApp(merged.bundleId || app) || updateActiveApp)) {
+          const dims = parseImageDimensions(imgBytes);
+          if (dims) {
+            this.state.frameWidth = dims.width;
+            this.state.frameHeight = dims.height;
+          }
+          await this.#refreshAndPublishPreviewFrame({
+            app: merged.bundleId || app,
+            pid: Number(merged.pid || this.state.pid || 0),
+            img,
+            latencyMs,
+            provenWid: tinyWindowOverride
+              ? Number(tinyWindowOverride.wid || 0) || null
+              : merged?.actionScreenshotMeta?.windowIdProven
+                ? Number(merged?.windowId || 0) || null
+                : null,
+            minWinCount: Number(merged?.actionScreenshotMeta?.windowCount || 0),
+            forceCheckMultiWindow: !tinyWindowOverride,
+          }).catch(() => {});
+        } else if (updateActiveApp) {
+          await this.#refreshActivePreviewGeometry({
+            app: merged.bundleId || app,
+            allowHelperQuery: true,
+            selectAsActive: true,
+          }).catch(() => {});
+        }
       }
 
       if (peer === this.actionPeer && argsWithReadOnly.include_ax !== false && merged.snapshotId) {
@@ -1521,6 +2088,10 @@ export class ComputerUseBrokerServer {
       jxa: {
         status: jxaPerms.accessibility === true ? "granted" : jxaPerms.accessibility === false ? "denied" : "unknown",
         identity: "/usr/bin/osascript",
+        host: this.hostContext.host,
+        hostAppName: this.hostContext.hostAppName,
+        hostBundleId: this.hostContext.hostBundleId,
+        standalone: this.hostContext.standalone,
         accessibility: jxaPerms.accessibility,
         screenRecording: jxaPerms.screenRecording,
         checkedAt: jxaPerms.checkedAt,
@@ -1560,6 +2131,7 @@ export class ComputerUseBrokerServer {
       ...this.state.permissions,
       version: 2,
       checkedAt: Date.now(),
+      hostContext: this.hostContext,
       takeoverMode: this.state.takeoverMode,
       views: this.previewStreamManager.getViewDiagnostics(),
       components: this.state.permissionComponents || {},
@@ -1635,8 +2207,14 @@ export class ComputerUseBrokerServer {
   }
 
   async #handleSettingsUpdate(data = {}) {
+    const scopeId = sanitizePreviewScope(data.scopeId || "") || null;
     if (typeof data.followAi === "boolean") {
-      this.state.followAi = data.followAi;
+      if (scopeId) {
+        const scopeRec = this.#getOrCreatePreviewScope(scopeId);
+        scopeRec.followAi = data.followAi;
+      } else {
+        this.state.followAi = data.followAi;
+      }
     }
     if (typeof data.paused === "boolean") {
       if (data.paused) {
@@ -1657,17 +2235,24 @@ export class ComputerUseBrokerServer {
       }
     }
     this.#syncTakeoverStateFields();
-    this.webAdapter.broadcastState();
+    if (typeof data.paused === "boolean") {
+      this.webAdapter.broadcastState();
+    } else {
+      this.webAdapter.broadcastState(scopeId);
+    }
     return { ok: true, ...this.takeoverController.publicState() };
   }
 
   async #handleTakeoverClaim(data = {}) {
-    const targetApp = String(data.app || this.state.activeApp || "").trim() || null;
+    const scopeId = sanitizePreviewScope(data.scopeId || "") || null;
+    const scopeRec = scopeId ? this.#getPreviewScope(scopeId) : null;
+    const viewState = scopeRec || this.state;
+    const targetApp = String(data.app || viewState.activeApp || "").trim() || null;
     if (
       data.requireActiveMatch &&
       targetApp &&
-      this.state.activeApp &&
-      !this.#isSameActiveApp(targetApp)
+      viewState.activeApp &&
+      !(scopeRec ? this.#isSameAppInScope(targetApp, scopeRec) : this.#isSameActiveApp(targetApp))
     ) {
       const err = new Error("Active app changed before interaction; ignored stale target");
       err.statusCode = 409;
@@ -1681,7 +2266,12 @@ export class ComputerUseBrokerServer {
       label: String(data.label || "小窗操作接管已暂停 AI"),
       intentId: typeof data.intentId === "string" ? data.intentId : null,
       targetApp: targetMeta?.bundleId || targetApp,
-      targetPid: targetMeta?.pid || (targetApp && this.#isSameActiveApp(targetApp) ? this.state.pid : null),
+      targetPid:
+        targetMeta?.pid ||
+        (targetApp &&
+        (scopeRec ? this.#isSameAppInScope(targetApp, scopeRec) : this.#isSameActiveApp(targetApp))
+          ? viewState.pid
+          : null),
       transfersFocusToTarget: false,
     });
     return { ok: true, ...out };
@@ -1753,7 +2343,10 @@ export class ComputerUseBrokerServer {
   async executeToolCall(name, args = {}, options = {}) {
     const source = options?.source || "ai";
     const isAiSource = source === "ai" || source === "ai-repl";
-    const isMutating = !["list_apps", "get_app_state", "query"].includes(name);
+    const isExplicitLaunchRead =
+      (name === "get_app_state" || name === "query") && args?.allow_launch === true;
+    const isMutating =
+      !["list_apps", "get_app_state", "query"].includes(name) || isExplicitLaunchRead;
     let operation = null;
 
     if (options?.parentOperation) {
@@ -1806,11 +2399,23 @@ export class ComputerUseBrokerServer {
   async #executeToolCallUnlocked(
     name,
     args = {},
-    { source = "ai", focusScopeOverride = null, signal = null, operation = null, windowDelivery = null } = {}
+    {
+      source = "ai",
+      focusScopeOverride = null,
+      signal = null,
+      operation = null,
+      windowDelivery = null,
+      previewScope = null,
+    } = {}
   ) {
     const isAiSource = source === "ai" || source === "ai-repl";
-    const isMutating = !["list_apps", "get_app_state", "query"].includes(name);
+    const isExplicitLaunchRead =
+      (name === "get_app_state" || name === "query") && args?.allow_launch === true;
+    const isMutating =
+      !["list_apps", "get_app_state", "query"].includes(name) || isExplicitLaunchRead;
     const effectiveSignal = operation?.signal || signal;
+    const effectivePreviewScope = sanitizePreviewScope(previewScope || "") || null;
+    const scopeRec = effectivePreviewScope ? this.#getOrCreatePreviewScope(effectivePreviewScope) : null;
 
     if (isAiSource && isMutating && this.takeoverController.paused) {
       return {
@@ -1840,11 +2445,21 @@ export class ComputerUseBrokerServer {
     let touchedTargetOs = false;
     let lastRouteKey = `${name}:aborted`;
     let routeScope = null;
+    const prevOpPreviewScope = this.#currentOperationPreviewScope;
+    this.#currentOperationPreviewScope = effectivePreviewScope;
 
     if (isAiSource) {
-      this.state.aiStatus = isMutating ? "acting" : "observing";
-      this.state.lastActivityAt = Date.now();
-      this.webAdapter.broadcastState();
+      const nextStatus = isMutating ? "acting" : "observing";
+      const now = Date.now();
+      this.state.aiStatus = nextStatus;
+      this.state.lastActivityAt = now;
+      if (scopeRec) {
+        scopeRec.aiStatus = nextStatus;
+        scopeRec.lastActivityAt = now;
+        scopeRec.updatedAt = now;
+        this.webAdapter.broadcastState(effectivePreviewScope);
+      }
+      this.webAdapter.broadcastState(null);
     }
 
     try {
@@ -1864,8 +2479,9 @@ export class ComputerUseBrokerServer {
         lastRouteKey = "get_app_state";
         let res = await this.#safeGetAppState(targetPeer, args, {
           updateActiveApp: shouldFollow,
-          allowLaunch: !this.takeoverController.paused,
+          allowLaunch: args.allow_launch === true && !this.takeoverController.paused,
           operation,
+          previewScope: effectivePreviewScope,
         });
         this.#ocuObservationStats.checkedAt = Date.now();
         if (targetPeer === this.streamPeer) {
@@ -1892,15 +2508,22 @@ export class ComputerUseBrokerServer {
         }
         if (isAiSource && !res?.isError && args.include_ax !== false) {
           const meta = this.registry.getMeta(app);
-          this.webAdapter.pushActionEvent({
-            type: "observe",
-            label: `读取窗口状态 · ${meta?.windowTitle || app}`,
-            source: "ai",
-            app: meta?.appDisplayName || app,
-            targetApp: meta?.bundleId || app,
-          });
+          this.#pushScopedActionEvent(
+            effectivePreviewScope,
+            {
+              type: "observe",
+              label: `读取窗口状态 · ${meta?.windowTitle || app}`,
+              source: "ai",
+              app: meta?.appDisplayName || app,
+              targetApp: meta?.bundleId || app,
+            },
+            { mirrorToGlobal: true }
+          );
         } else {
-          this.webAdapter.broadcastState();
+          if (effectivePreviewScope) {
+            this.webAdapter.broadcastState(effectivePreviewScope);
+          }
+          this.webAdapter.broadcastState(null);
         }
         if (
           operation?.isAi &&
@@ -1918,11 +2541,29 @@ export class ComputerUseBrokerServer {
         let resolvedQueryApp = null;
         let queryPid = null;
         let queryToken = null;
+        const { allow_launch: queryAllowLaunchRaw, ...nativeQueryArgs } = args || {};
+        const queryAllowLaunch = queryAllowLaunchRaw === true;
         touchedTargetOs = true;
         lastRouteKey = "query";
         if (app) {
           const check = await this.#checkAppRunning(this.actionPeer, app, { signal: effectiveSignal });
-          if (check.running === false && isAiSource) {
+          if (check.running === false) {
+            if (!queryAllowLaunch || !isAiSource) {
+              if (this.#isSameActiveApp(app)) {
+                this.#detachExitedActiveApp(check.apps?.filter((a) => a.isRunning));
+              } else {
+                this.#detachExitedAppFromScopes(app);
+              }
+              return {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: `Target app ${app} is not running (query only inspects already-running apps unless allow_launch: true).`,
+                  },
+                ],
+              };
+            }
             if (this.takeoverController.paused) {
               return {
                 isError: true,
@@ -1973,7 +2614,7 @@ export class ComputerUseBrokerServer {
         }
         const callQueryRead = () =>
           raceWithReadOnlyAbort(
-            this.actionPeer.callTool("query", args, undefined, { signal: effectiveSignal }),
+            this.actionPeer.callTool("query", nativeQueryArgs, undefined, { signal: effectiveSignal }),
             effectiveSignal,
             this.takeoverController.pauseEpoch
           );
@@ -2003,6 +2644,7 @@ export class ComputerUseBrokerServer {
           queryToken,
           resolvedQueryApp,
           updateActiveSnapshot: true,
+          previewScope: effectivePreviewScope,
         });
         if (
           operation?.isAi &&
@@ -2031,7 +2673,10 @@ export class ComputerUseBrokerServer {
             focusFinalized = true;
           },
         });
-        this.webAdapter.broadcastState();
+        if (effectivePreviewScope) {
+          this.webAdapter.broadcastState(effectivePreviewScope);
+        }
+        this.webAdapter.broadcastState(null);
         this.webAdapter.ensureStreamLoop();
         return actResult;
       }
@@ -2066,13 +2711,17 @@ export class ComputerUseBrokerServer {
           }
           if (parsedRef.snapshotId) {
             this.state.headlessStats.staleRefsBlocked += 1;
-            this.webAdapter.pushActionEvent({
-              type: "stale_ref",
-              label: `拦截过期引用（应用已退出）· ${parsedRef.displayRef}`,
-              source: isAiSource ? "ai" : "ui",
-              app: this.registry.getMeta(app)?.appDisplayName || app,
-              targetApp: this.registry.getMeta(app)?.bundleId || app,
-            });
+            this.#pushScopedActionEvent(
+              effectivePreviewScope,
+              {
+                type: "stale_ref",
+                label: `拦截过期引用（应用已退出）· ${parsedRef.displayRef}`,
+                source: isAiSource ? "ai" : "ui",
+                app: this.registry.getMeta(app)?.appDisplayName || app,
+                targetApp: this.registry.getMeta(app)?.bundleId || app,
+              },
+              { mirrorToGlobal: true }
+            );
             return buildStaleRefToolResult({
               errorCode: "STALE_REF",
               message: `目标应用 "${app}" 已退出，旧快照引用 ${parsedRef.displayRef} 已失效（未自动重启应用）。请先调用 get_app_state 重新启动并获取新快照。`,
@@ -2090,7 +2739,12 @@ export class ComputerUseBrokerServer {
           await this.#safeGetAppState(
             this.actionPeer,
             { app, include_ax: true, include_screenshot: true, max_tree_nodes: 150 },
-            { updateActiveApp: shouldFollow, allowLaunch: false, operation }
+            {
+              updateActiveApp: shouldFollow,
+              allowLaunch: false,
+              operation,
+              previewScope: effectivePreviewScope,
+            }
           );
           await focusScope?.enforce("launch");
         } else if (!this.registry.getMeta(app)?.actionHasAx) {
@@ -2099,7 +2753,12 @@ export class ComputerUseBrokerServer {
           await this.#safeGetAppState(
             this.actionPeer,
             { app, include_ax: true, include_screenshot: true, max_tree_nodes: 200 },
-            { updateActiveApp: shouldFollow, allowLaunch: false, operation }
+            {
+              updateActiveApp: shouldFollow,
+              allowLaunch: false,
+              operation,
+              previewScope: effectivePreviewScope,
+            }
           );
           await focusScope?.enforce("warm_state");
         } else if (!this.registry.getMeta(app)?.pid && typeof this.runningAppIdentityFn === "function") {
@@ -2135,7 +2794,12 @@ export class ComputerUseBrokerServer {
           const stateRes = await this.#safeGetAppState(
             this.actionPeer,
             { app, text_limit: 500 },
-            { updateActiveApp: shouldFollow, allowLaunch: false, operation }
+            {
+              updateActiveApp: shouldFollow,
+              allowLaunch: false,
+              operation,
+              previewScope: effectivePreviewScope,
+            }
           );
           const stolen = await focusScope?.enforce("perform_secondary_action:raise_blocked");
           focusScope?.finish("perform_secondary_action:raise_blocked", {
@@ -2176,19 +2840,28 @@ export class ComputerUseBrokerServer {
             this.#safeGetAppState(
               this.actionPeer,
               { app, include_ax: true, include_screenshot: true, max_tree_nodes: 200 },
-              { updateActiveApp: shouldFollow, allowLaunch: false, operation }
+              {
+                updateActiveApp: shouldFollow,
+                allowLaunch: false,
+                operation,
+                previewScope: effectivePreviewScope,
+              }
             ),
         });
         if (!valRes.ok) {
           this.state.headlessStats.staleRefsBlocked += 1;
           const prefix = valRes.stage === "live_ax" ? "拦截后台异步变更" : "拦截过期引用";
-          this.webAdapter.pushActionEvent({
-            type: "stale_ref",
-            label: `${prefix} · ${parsedRef.displayRef}${valRes.currentSnapshotId ? ` → 请改用 ${valRes.currentSnapshotId}` : ""}`,
-            source: isAiSource ? "ai" : "ui",
-            app: valRes.currentMeta?.appDisplayName || app,
-            targetApp: valRes.currentMeta?.bundleId || app,
-          });
+          this.#pushScopedActionEvent(
+            effectivePreviewScope,
+            {
+              type: "stale_ref",
+              label: `${prefix} · ${parsedRef.displayRef}${valRes.currentSnapshotId ? ` → 请改用 ${valRes.currentSnapshotId}` : ""}`,
+              source: isAiSource ? "ai" : "ui",
+              app: valRes.currentMeta?.appDisplayName || app,
+              targetApp: valRes.currentMeta?.bundleId || app,
+            },
+            { mirrorToGlobal: true }
+          );
           return buildStaleRefToolResult({
             errorCode: valRes.errorCode,
             message: valRes.message,
@@ -2231,6 +2904,22 @@ export class ComputerUseBrokerServer {
         this.state.windowTitle = known?.windowTitle ?? null;
         this.state.activeSnapshotId =
           this.registry.getLatestSnapshot(known?.bundleId || app)?.id ?? null;
+      }
+      if (
+        app &&
+        scopeRec &&
+        (source === "ui" || scopeRec.followAi || !scopeRec.activeApp) &&
+        !this.#isSameAppInScope(app, scopeRec)
+      ) {
+        const known = this.registry.getMeta(app);
+        scopeRec.activeApp = known?.bundleId || app;
+        scopeRec.bundleId = known?.bundleId ?? null;
+        scopeRec.pid = known?.pid ?? null;
+        scopeRec.appDisplayName = known?.appDisplayName || app;
+        scopeRec.windowTitle = known?.windowTitle ?? null;
+        scopeRec.activeSnapshotId =
+          this.registry.getLatestSnapshot(known?.bundleId || app)?.id ?? null;
+        scopeRec.updatedAt = Date.now();
       }
 
       if (effectiveSignal?.aborted) {
@@ -2289,7 +2978,9 @@ export class ComputerUseBrokerServer {
       lastRouteKey = dispatched.actionRouteKey || lastRouteKey;
 
       if (dispatched.actionEvent) {
-        this.webAdapter.pushActionEvent(dispatched.actionEvent);
+        this.#pushScopedActionEvent(effectivePreviewScope, dispatched.actionEvent, {
+          mirrorToGlobal: source !== "ui" || !effectivePreviewScope,
+        });
       }
 
       if (dispatched.isStalePinnedRef) {
@@ -2356,6 +3047,7 @@ export class ComputerUseBrokerServer {
                   allowLaunch: false,
                   observationalOnly: true,
                   operation,
+                  previewScope: effectivePreviewScope,
                 }
               ),
             onReclaimFocusFn: () => focusScope?.enforceObservation?.(),
@@ -2379,7 +3071,12 @@ export class ComputerUseBrokerServer {
             void this.#captureStreamFrameOnce();
           }
         }
-        this.webAdapter.broadcastState();
+        if (effectivePreviewScope) {
+          this.webAdapter.broadcastState(effectivePreviewScope);
+        }
+        if (source !== "ui" || !effectivePreviewScope) {
+          this.webAdapter.broadcastState(null);
+        }
       }
 
       this.webAdapter.ensureStreamLoop();
@@ -2394,6 +3091,7 @@ export class ComputerUseBrokerServer {
       }
       throw err;
     } finally {
+      this.#currentOperationPreviewScope = prevOpPreviewScope;
       if (!focusFinalized && touchedTargetOs && app && focusScope) {
         try {
           const stolen = await focusScope.enforce(lastRouteKey, { routeScope });
@@ -2403,7 +3101,11 @@ export class ComputerUseBrokerServer {
       }
       if (isAiSource) {
         this.state.aiStatus = "idle";
-        this.webAdapter.broadcastState();
+        if (scopeRec) {
+          scopeRec.aiStatus = "idle";
+          this.webAdapter.broadcastState(effectivePreviewScope);
+        }
+        this.webAdapter.broadcastState(null);
       }
     }
   }
@@ -2416,6 +3118,7 @@ export class ComputerUseBrokerServer {
     refreshGeometry = false,
     broadcast = false,
     requireActiveUnchanged = false,
+    scopeRec = null,
   }) {
     const helperDiag = this.desktopHelperClient?.getDiagnostics?.() || null;
     if (
@@ -2426,7 +3129,11 @@ export class ComputerUseBrokerServer {
     ) {
       return false;
     }
-    const startEpoch = this.#activeSelectionEpoch;
+    const viewState = scopeRec || this.state;
+    const getEpoch = () => (scopeRec ? scopeRec.activeSelectionEpoch : this.#activeSelectionEpoch);
+    const isSame = (target) =>
+      scopeRec ? this.#isSameAppInScope(target, scopeRec) : this.#isSameActiveApp(target);
+    const startEpoch = getEpoch();
     const metaCached = this.registry.getMeta(app);
     const cap = await this.desktopHelperClient
       .captureWindowJpeg({
@@ -2438,16 +3145,15 @@ export class ComputerUseBrokerServer {
     if (!cap?.data) return false;
     if (cap.windowId > 0 && Number(cap.windowId) !== windowId) return false;
     if (
-      this.#activeSelectionEpoch !== startEpoch ||
-      (requireActiveUnchanged &&
-        (!this.#isSameActiveApp(app) || this.state.pinnedWindowId !== windowId))
+      getEpoch() !== startEpoch ||
+      (requireActiveUnchanged && (!isSame(app) || viewState.pinnedWindowId !== windowId))
     ) {
       return false;
     }
-    if (cap.width) this.state.frameWidth = cap.width;
-    if (cap.height) this.state.frameHeight = cap.height;
-    if (cap.title && cap.title !== this.state.windowTitle) {
-      this.state.windowTitle = cap.title;
+    if (cap.width) viewState.frameWidth = cap.width;
+    if (cap.height) viewState.frameHeight = cap.height;
+    if (cap.title && cap.title !== viewState.windowTitle) {
+      viewState.windowTitle = cap.title;
     }
     if (refreshGeometry) {
       await this.#refreshActivePreviewGeometry({
@@ -2458,7 +3164,7 @@ export class ComputerUseBrokerServer {
                 pid,
                 windowId,
                 layer: 0,
-                title: cap.title || this.state.windowTitle || "",
+                title: cap.title || viewState.windowTitle || "",
                 alpha: 1,
                 onScreen: true,
                 boundsPt: cap.boundsPt,
@@ -2466,30 +3172,157 @@ export class ComputerUseBrokerServer {
             ]
           : null,
         allowHelperQuery: !cap.boundsPt,
-        selectAsActive: true,
+        selectAsActive: !scopeRec,
+        scopeRec,
       }).catch(() => {});
-      if (this.#activeSelectionEpoch !== startEpoch || !this.#isSameActiveApp(app)) {
+      if (getEpoch() !== startEpoch || !isSame(app)) {
         return false;
       }
     }
-    this.previewStreamManager.setTargetStreamPaused(this.state.targetKey, false, null);
-    this.state.streamPaused = false;
-    this.state.streamPausedReason = null;
-    this.webAdapter.updateFrameFromImageItem(
-      { type: "image", mimeType: cap.mimeType || "image/jpeg", data: cap.data },
-      Math.max(0, Date.now() - t0),
-      {
-        frameMeta: {
-          targetKey: this.state.targetKey,
-          geometryRev: this.state.geometryRev,
-          windowId,
-        },
-      }
-    );
+    this.previewStreamManager.setTargetStreamPaused(viewState.targetKey, false, null);
+    viewState.streamPaused = false;
+    viewState.streamPausedReason = null;
+    const imageItem = { type: "image", mimeType: cap.mimeType || "image/jpeg", data: cap.data };
+    const latency = Math.max(0, Date.now() - t0);
+    const frameMeta = {
+      targetKey: viewState.targetKey,
+      geometryRev: viewState.geometryRev,
+      windowId,
+    };
+    if (scopeRec) {
+      this.#updateScopeFrame(scopeRec, imageItem, latency, { frameMeta });
+    } else {
+      this.webAdapter.updateFrameFromImageItem(imageItem, latency, { frameMeta });
+    }
     if (broadcast) {
-      this.webAdapter.broadcastState();
+      this.webAdapter.broadcastState(scopeRec ? scopeRec.scopeId : null);
     }
     return true;
+  }
+
+  async #captureStreamFrameForTarget(scopeRec = null) {
+    const viewState = scopeRec || this.state;
+    if (!viewState?.activeApp) return;
+    const scopeId = scopeRec ? scopeRec.scopeId : null;
+    const getEpoch = () => (scopeRec ? scopeRec.activeSelectionEpoch : this.#activeSelectionEpoch);
+    const isSame = (target) =>
+      scopeRec ? this.#isSameAppInScope(target, scopeRec) : this.#isSameActiveApp(target);
+    const targetApp = viewState.activeApp;
+    const startEpoch = getEpoch();
+
+    if (!(viewState.pid && isProcessAlive(viewState.pid))) {
+      const listRes = await this.streamPeer.callTool("list_apps", {}, 4_000);
+      if (getEpoch() !== startEpoch || !isSame(targetApp)) return;
+      const parsed = parseAppsList(extractResultText(listRes));
+      const runningMatch =
+        findRunningApp(parsed, targetApp) ||
+        (viewState.appDisplayName ? findRunningApp(parsed, viewState.appDisplayName) : null);
+      if (!runningMatch) {
+        if (getEpoch() === startEpoch && isSame(targetApp)) {
+          if (scopeRec) {
+            this.#detachExitedAppFromScopes(targetApp);
+          } else {
+            this.#detachExitedActiveApp(parsed.filter((a) => a.isRunning));
+          }
+        }
+        return;
+      }
+      this.state.runningApps = parsed.filter((a) => a.isRunning);
+    }
+
+    const t0 = Date.now();
+    const pinnedWid = viewState.pinnedWindowId;
+    if (pinnedWid > 0) {
+      const helperCaptured = await this.#tryCaptureHelperWindowJpeg({
+        app: targetApp,
+        pid: viewState.pid,
+        windowId: pinnedWid,
+        t0,
+        refreshGeometry: true,
+        broadcast: true,
+        requireActiveUnchanged: true,
+        scopeRec,
+      });
+      if (helperCaptured || getEpoch() !== startEpoch) {
+        return;
+      }
+      // Pinned windows MUST NOT fall back to app-scoped OCU screenshots (wrong window provenance).
+      if (this.previewStreamManager.needsJpegPolling(viewState.targetKey)) {
+        await this.#refreshActivePreviewGeometry({
+          app: targetApp,
+          allowHelperQuery: Boolean(this.desktopHelperClient?.available),
+          selectAsActive: !scopeRec,
+          scopeRec,
+        }).catch(() => {});
+        if (getEpoch() !== startEpoch || !isSame(targetApp)) return;
+        const hist = scopeRec ? scopeRec.frameHistory : this.webAdapter.frameHistory;
+        const lastHist = hist[hist.length - 1] || null;
+        if (!lastHist || Number(lastHist.windowId) !== pinnedWid) {
+          if (scopeRec) {
+            scopeRec.latestFrameBytes = null;
+          } else {
+            this.webAdapter.latestFrameBytes = null;
+          }
+        }
+        this.previewStreamManager.setTargetStreamPaused(
+          viewState.targetKey,
+          true,
+          "pinned_window_capture_unavailable"
+        );
+        viewState.streamPaused = true;
+        viewState.streamPausedReason = "pinned_window_capture_unavailable";
+        this.webAdapter.broadcastState(scopeId);
+      }
+      return;
+    }
+
+    let res = await this.streamPeer.callTool(
+      "get_app_state",
+      {
+        app: targetApp,
+        include_ax: false,
+        include_screenshot: true,
+        window_placement: "keep",
+      },
+      8_000
+    );
+    this.#screenLockedBackoff = false;
+    this.#ocuObservationStats.checkedAt = Date.now();
+    this.#ocuObservationStats.streamOk = !res?.isError;
+    if (!res?.isError && getEpoch() === startEpoch && isSame(targetApp)) {
+      const upgraded = await this.#upgradeTinyFloatingWindowResult(res, viewState.pid);
+      if (getEpoch() !== startEpoch || !isSame(targetApp)) return;
+      res = upgraded.result;
+      const dt = Date.now() - t0;
+      const meta = parseSnapshotMetadata(extractResultText(res));
+      if (upgraded.override?.windowTitle) {
+        meta.windowTitle = upgraded.override.windowTitle;
+      }
+      if (meta.pid) viewState.pid = meta.pid;
+      if (meta.bundleId) viewState.bundleId = meta.bundleId;
+      if (meta.windowTitle && meta.windowTitle !== viewState.windowTitle) {
+        viewState.windowTitle = meta.windowTitle;
+        viewState.appDisplayName = meta.appDisplayName || viewState.appDisplayName;
+        this.webAdapter.broadcastState(scopeId);
+      }
+      const img = extractResultImage(res);
+      if (img) {
+        const dims = img.data ? parseImageDimensions(Buffer.from(img.data, "base64")) : null;
+        if (dims) {
+          viewState.frameWidth = dims.width;
+          viewState.frameHeight = dims.height;
+        }
+        await this.#refreshAndPublishPreviewFrame({
+          app: targetApp,
+          pid: viewState.pid,
+          img,
+          latencyMs: dt,
+          provenWid: Number(upgraded.override?.wid || meta.windowId || 0) || null,
+          forceCheckMultiWindow: true,
+          scopeRec,
+        }).catch(() => {});
+      }
+    }
   }
 
   /**
@@ -2497,115 +3330,25 @@ export class ComputerUseBrokerServer {
    * so `actionPeer`'s AX element indexes are NEVER invalidated.
    */
   async #captureStreamFrameOnce() {
-    if (this.streamInFlight || !this.state.activeApp) return;
+    if (this.streamInFlight || !this.#hasAnyActivePreviewApp()) return;
     this.streamInFlight = true;
     try {
-      const targetApp = this.state.activeApp;
-      const startEpoch = this.#activeSelectionEpoch;
-      if (!(this.state.pid && isProcessAlive(this.state.pid))) {
-        const listRes = await this.streamPeer.callTool("list_apps", {}, 4_000);
-        if (this.#activeSelectionEpoch !== startEpoch || !this.#isSameActiveApp(targetApp)) return;
-        const parsed = parseAppsList(extractResultText(listRes));
-        const runningMatch =
-          findRunningApp(parsed, targetApp) ||
-          (this.state.appDisplayName ? findRunningApp(parsed, this.state.appDisplayName) : null);
-        if (!runningMatch) {
-          if (this.#activeSelectionEpoch === startEpoch && this.#isSameActiveApp(targetApp)) {
-            this.#detachExitedActiveApp(parsed.filter((a) => a.isRunning));
+      const activeScopes = this.webAdapter.getActiveSseScopes();
+      const targets = [];
+      if (activeScopes.size === 0) {
+        if (this.state.activeApp) targets.push(null);
+      } else {
+        for (const s of activeScopes) {
+          if (!s) {
+            if (this.state.activeApp) targets.push(null);
+          } else {
+            const rec = this.#previewScopes.get(s);
+            if (rec?.activeApp) targets.push(rec);
           }
-          return;
         }
-        this.state.runningApps = parsed.filter((a) => a.isRunning);
       }
-
-      const t0 = Date.now();
-      const pinnedWid = this.state.pinnedWindowId;
-      if (pinnedWid > 0) {
-        const helperCaptured = await this.#tryCaptureHelperWindowJpeg({
-          app: targetApp,
-          pid: this.state.pid,
-          windowId: pinnedWid,
-          t0,
-          refreshGeometry: true,
-          broadcast: true,
-          requireActiveUnchanged: true,
-        });
-        if (helperCaptured || this.#activeSelectionEpoch !== startEpoch) {
-          return;
-        }
-        // Pinned windows MUST NOT fall back to app-scoped OCU screenshots (wrong window provenance).
-        if (this.previewStreamManager.needsJpegPolling(this.state.targetKey)) {
-          await this.#refreshActivePreviewGeometry({
-            app: targetApp,
-            allowHelperQuery: Boolean(this.desktopHelperClient?.available),
-            selectAsActive: true,
-          }).catch(() => {});
-          if (this.#activeSelectionEpoch !== startEpoch || !this.#isSameActiveApp(targetApp)) return;
-          const lastHist = this.webAdapter.frameHistory[this.webAdapter.frameHistory.length - 1] || null;
-          if (!lastHist || Number(lastHist.windowId) !== pinnedWid) {
-            this.webAdapter.latestFrameBytes = null;
-          }
-          this.previewStreamManager.setTargetStreamPaused(
-            this.state.targetKey,
-            true,
-            "pinned_window_capture_unavailable"
-          );
-          this.state.streamPaused = true;
-          this.state.streamPausedReason = "pinned_window_capture_unavailable";
-          this.webAdapter.broadcastState();
-        }
-        return;
-      }
-
-      let res = await this.streamPeer.callTool(
-        "get_app_state",
-        {
-          app: targetApp,
-          include_ax: false,
-          include_screenshot: true,
-          window_placement: "keep",
-        },
-        8_000
-      );
-      this.#screenLockedBackoff = false;
-      this.#ocuObservationStats.checkedAt = Date.now();
-      this.#ocuObservationStats.streamOk = !res?.isError;
-      if (
-        !res?.isError &&
-        this.#activeSelectionEpoch === startEpoch &&
-        this.#isSameActiveApp(targetApp)
-      ) {
-        const upgraded = await this.#upgradeTinyFloatingWindowResult(res, this.state.pid);
-        if (this.#activeSelectionEpoch !== startEpoch || !this.#isSameActiveApp(targetApp)) return;
-        res = upgraded.result;
-        const dt = Date.now() - t0;
-        const meta = parseSnapshotMetadata(extractResultText(res));
-        if (upgraded.override?.windowTitle) {
-          meta.windowTitle = upgraded.override.windowTitle;
-        }
-        if (meta.pid) this.state.pid = meta.pid;
-        if (meta.bundleId) this.state.bundleId = meta.bundleId;
-        if (meta.windowTitle && meta.windowTitle !== this.state.windowTitle) {
-          this.state.windowTitle = meta.windowTitle;
-          this.state.appDisplayName = meta.appDisplayName || this.state.appDisplayName;
-          this.webAdapter.broadcastState();
-        }
-        const img = extractResultImage(res);
-        if (img) {
-          const dims = img.data ? parseImageDimensions(Buffer.from(img.data, "base64")) : null;
-          if (dims) {
-            this.state.frameWidth = dims.width;
-            this.state.frameHeight = dims.height;
-          }
-          await this.#refreshAndPublishPreviewFrame({
-            app: targetApp,
-            pid: this.state.pid,
-            img,
-            latencyMs: dt,
-            provenWid: Number(upgraded.override?.wid || meta.windowId || 0) || null,
-            forceCheckMultiWindow: true,
-          }).catch(() => {});
-        }
+      for (const targetRec of targets) {
+        await this.#captureStreamFrameForTarget(targetRec);
       }
     } catch (err) {
       this.#screenLockedBackoff = LOCKED_SESSION_POSIX_RE.test(String(err?.message || ""));
@@ -2626,15 +3369,21 @@ export class ComputerUseBrokerServer {
     provenWid = null,
     minWinCount = 0,
     forceCheckMultiWindow = true,
+    scopeRec = null,
   }) {
-    const startEpoch = this.#activeSelectionEpoch;
+    const viewState = scopeRec || this.state;
+    const getEpoch = () => (scopeRec ? scopeRec.activeSelectionEpoch : this.#activeSelectionEpoch);
+    const isSame = (target) =>
+      scopeRec ? this.#isSameAppInScope(target, scopeRec) : this.#isSameActiveApp(target);
+    const startEpoch = getEpoch();
     let ambiguousEvaluated = false;
     let multiWindowAmbiguous = false;
     await this.#refreshActivePreviewGeometry({
       app,
       pid,
       allowHelperQuery: Boolean(this.desktopHelperClient?.available),
-      selectAsActive: true,
+      selectAsActive: !scopeRec,
+      scopeRec,
       resolveReadOnlyOverride: ({ selectedWid, helperWinCount: liveHelperWinCount }) => {
         ambiguousEvaluated = true;
         const helperWinCount = Math.max(Number(minWinCount || 0), liveHelperWinCount);
@@ -2651,57 +3400,73 @@ export class ComputerUseBrokerServer {
           : null;
       },
     }).catch(() => {});
-    if (this.#activeSelectionEpoch !== startEpoch || !this.#isSameActiveApp(app)) {
+    if (getEpoch() !== startEpoch || !isSame(app)) {
       return;
     }
     if (!ambiguousEvaluated && forceCheckMultiWindow) {
-      const helperWinCount = Math.max(
-        Number(minWinCount || 0),
-        this.previewStreamManager.availableWindows.length
-      );
-      const fallbackWid = Number(this.state.windowId || 0);
+      const availWinLen = Array.isArray(viewState.availableWindows)
+        ? viewState.availableWindows.length
+        : this.previewStreamManager.availableWindows.length;
+      const helperWinCount = Math.max(Number(minWinCount || 0), availWinLen);
+      const fallbackWid = Number(viewState.windowId || 0);
       multiWindowAmbiguous = Boolean(
         helperWinCount > 1 &&
           (!provenWid || (fallbackWid > 0 && provenWid !== fallbackWid))
       );
     }
-    this.webAdapter.updateFrameFromImageItem(img, latencyMs, {
-      frameMeta: {
-        targetKey: this.state.targetKey,
-        geometryRev: this.state.geometryRev,
-        windowId: multiWindowAmbiguous ? provenWid : provenWid || this.state.windowId || null,
-        ambiguous: multiWindowAmbiguous,
-      },
-    });
+    const frameMeta = {
+      targetKey: viewState.targetKey,
+      geometryRev: viewState.geometryRev,
+      windowId: multiWindowAmbiguous ? provenWid : provenWid || viewState.windowId || null,
+      ambiguous: multiWindowAmbiguous,
+    };
+    if (scopeRec) {
+      this.#updateScopeFrame(scopeRec, img, latencyMs, { frameMeta });
+    } else {
+      this.webAdapter.updateFrameFromImageItem(img, latencyMs, { frameMeta });
+    }
   }
 
-  async #handleGetWindows() {
-    if (this.state.activeApp && this.desktopHelperClient?.available) {
+  async #handleGetWindows({ scopeId = null } = {}) {
+    const cleanScope = sanitizePreviewScope(scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    if (viewState.activeApp && this.desktopHelperClient?.available) {
       await this.#refreshActivePreviewGeometry({
-        app: this.state.activeApp,
+        app: viewState.activeApp,
         allowHelperQuery: true,
-        selectAsActive: true,
+        selectAsActive: !scopeRec,
+        scopeRec,
       }).catch(() => {});
     }
     return {
       ok: true,
-      windows: this.previewStreamManager.availableWindows,
-      pinnedWindowId: this.state.pinnedWindowId,
-      targetKey: this.state.targetKey,
+      windows: scopeRec ? scopeRec.availableWindows : this.previewStreamManager.availableWindows,
+      pinnedWindowId: viewState.pinnedWindowId,
+      targetKey: viewState.targetKey,
     };
   }
 
   async #handleVideoSubscribe(data = {}) {
-    if (this.state.activeApp && !this.previewStreamManager.getActiveGeometry()) {
+    const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    const existingGeom = viewState.targetKey
+      ? this.previewStreamManager.getGeometry(viewState.targetKey)
+      : !scopeRec
+        ? this.previewStreamManager.getActiveGeometry()
+        : null;
+    if (viewState.activeApp && !existingGeom) {
       await this.#refreshActivePreviewGeometry({
-        app: this.state.activeApp,
+        app: viewState.activeApp,
         allowHelperQuery: true,
-        selectAsActive: true,
+        selectAsActive: !scopeRec,
+        scopeRec,
       }).catch(() => {});
     }
     return this.previewStreamManager.subscribe({
       viewId: data.viewId,
-      targetKey: data.targetKey || this.state.targetKey,
+      targetKey: data.targetKey || viewState.targetKey,
       supportsWebCodecs: data.supportsWebCodecs !== false,
       webCodecsReason: data.webCodecsReason || null,
     });
@@ -2712,20 +3477,28 @@ export class ComputerUseBrokerServer {
   }
 
   async #handleSelectApp(target, data = {}) {
-    const prevFollow = this.state.followAi;
-    const prevPinned = this.state.pinnedWindowId;
+    const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getOrCreatePreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    const bumpEpoch = () => {
+      if (scopeRec) scopeRec.activeSelectionEpoch += 1;
+      else this.#activeSelectionEpoch += 1;
+    };
+    const prevFollow = viewState.followAi;
+    const prevPinned = viewState.pinnedWindowId;
     if (typeof data.followAi === "boolean") {
-      this.state.followAi = data.followAi;
+      viewState.followAi = data.followAi;
     }
     const reqWid = Number(data.windowId) > 0 ? Number(data.windowId) : null;
     if (reqWid !== null) {
-      if (this.state.pinnedWindowId !== reqWid) this.#activeSelectionEpoch += 1;
-      this.state.pinnedWindowId = reqWid;
-    } else if (!this.#isSameActiveApp(target) || data.windowId === null || data.windowId === "") {
-      if (this.state.pinnedWindowId !== null || !this.#isSameActiveApp(target)) {
-        this.#activeSelectionEpoch += 1;
+      if (viewState.pinnedWindowId !== reqWid) bumpEpoch();
+      viewState.pinnedWindowId = reqWid;
+    } else if (!isSame(target) || data.windowId === null || data.windowId === "") {
+      if (viewState.pinnedWindowId !== null || !isSame(target)) {
+        bumpEpoch();
       }
-      this.state.pinnedWindowId = null;
+      viewState.pinnedWindowId = null;
     }
 
     let focusScope = null;
@@ -2740,57 +3513,68 @@ export class ComputerUseBrokerServer {
           include_screenshot: !(reqWid > 0),
           max_tree_nodes: 400,
         },
-        { updateActiveApp: true, allowLaunch: true, preservePinnedWindow: true }
+        {
+          updateActiveApp: true,
+          allowLaunch: true,
+          preservePinnedWindow: true,
+          previewScope: cleanScope,
+          scopeOnly: Boolean(scopeRec),
+        }
       );
       const stolen = await focusScope.enforce("select_app");
       focusScope.finish("select_app", { alreadyRecorded: stolen });
       focusFinished = true;
       if (selRes?.isError) {
-        this.state.pinnedWindowId = prevPinned;
-        this.state.followAi = prevFollow;
+        viewState.pinnedWindowId = prevPinned;
+        viewState.followAi = prevFollow;
         return {
           ok: false,
           error: extractResultText(selRes) || "该应用当前没有可捕获的窗口",
-          state: this.webAdapter.publicState(),
+          state: this.webAdapter.publicState(cleanScope),
         };
       }
 
       const geomRes = await this.#refreshActivePreviewGeometry({
         app: target,
         allowHelperQuery: true,
-        selectAsActive: true,
+        selectAsActive: !scopeRec,
+        scopeRec,
       });
       if (reqWid && geomRes.notFound) {
-        this.state.pinnedWindowId = prevPinned;
+        viewState.pinnedWindowId = prevPinned;
         await this.#refreshActivePreviewGeometry({
           app: target,
           allowHelperQuery: true,
-          selectAsActive: true,
+          selectAsActive: !scopeRec,
+          scopeRec,
         }).catch(() => {});
-        this.#syncPreviewStateFields();
+        if (!scopeRec) {
+          this.#syncPreviewStateFields();
+        }
         return {
           ok: false,
           statusCode: 404,
           error: `指定的目标窗口 (${reqWid}) 不存在或已关闭`,
-          state: this.webAdapter.publicState(),
+          state: this.webAdapter.publicState(cleanScope),
         };
       }
 
       await this.#tryCaptureHelperWindowJpeg({
         app: target,
-        pid: this.state.pid,
+        pid: viewState.pid,
         windowId: reqWid,
         refreshGeometry: false,
         broadcast: false,
+        scopeRec,
       });
 
-      this.state.lastActivityAt = Date.now();
-      this.webAdapter.broadcastState();
+      viewState.lastActivityAt = Date.now();
+      this.webAdapter.broadcastState(cleanScope);
       this.webAdapter.ensureStreamLoop();
-      return this.webAdapter.publicState();
+      return this.webAdapter.publicState(cleanScope);
     } catch (err) {
-      this.state.pinnedWindowId = prevPinned;
-      this.state.followAi = prevFollow;
+      viewState.pinnedWindowId = prevPinned;
+      viewState.followAi = prevFollow;
       throw err;
     } finally {
       if (focusScope && !focusFinished) {
@@ -2802,17 +3586,19 @@ export class ComputerUseBrokerServer {
     }
   }
 
-  async #handleBringToFront(target) {
+  async #handleBringToFront(target, { scopeId = null } = {}) {
+    const cleanScope = sanitizePreviewScope(scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
     const targetMeta = target ? this.registry.getMeta(target) : null;
     const targetPid =
-      target && this.#isSameActiveApp(target)
-        ? this.state.pid || targetMeta?.pid
-        : targetMeta?.pid;
+      target && isSame(target) ? viewState.pid || targetMeta?.pid : targetMeta?.pid;
     this.takeoverController.requestPause({
       reason: "ui_bring_to_front",
       source: "ui",
       rule: "ui_bring_to_front",
-      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || this.state.appDisplayName || target || "目标窗口"}`,
+      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || viewState.appDisplayName || target || "目标窗口"}`,
       targetApp: targetMeta?.bundleId || target || null,
       targetPid: targetPid || null,
       transfersFocusToTarget: true,
@@ -2822,16 +3608,24 @@ export class ComputerUseBrokerServer {
     if (!target) return;
     await this.takeoverController.waitForDrain({ timeoutMs: this.bringToFrontDrainTimeoutMs });
     await bringAppToFrontExplicit(target, targetPid);
-    this.webAdapter.pushActionEvent({
-      type: "activate",
-      label: `已置顶原窗口 · ${targetMeta?.appDisplayName || this.state.appDisplayName || target}`,
-      source: "ui",
-      targetApp: targetMeta?.bundleId || target,
-    });
+    this.#pushScopedActionEvent(
+      cleanScope,
+      {
+        type: "activate",
+        label: `已置顶原窗口 · ${targetMeta?.appDisplayName || viewState.appDisplayName || target}`,
+        source: "ui",
+        targetApp: targetMeta?.bundleId || target,
+      },
+      { mirrorToGlobal: !cleanScope }
+    );
   }
 
   #preQueueValidateInteract(app, data = {}) {
-    if (data.requireActiveMatch && this.state.activeApp && !this.#isSameActiveApp(app)) {
+    const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
       return {
         ok: false,
         statusCode: 409,
@@ -2847,7 +3641,7 @@ export class ComputerUseBrokerServer {
     if (!needsGeometryCheck) {
       return { ok: true };
     }
-    if (this.state.streamPaused) {
+    if (viewState.streamPaused) {
       return {
         ok: false,
         statusCode: 409,
@@ -2855,11 +3649,13 @@ export class ComputerUseBrokerServer {
         error: "当前窗口画面已暂停，请等待画面恢复后再操作",
       };
     }
-    const curGeom = this.previewStreamManager.getActiveGeometry();
+    const curGeom = scopeRec
+      ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+      : this.previewStreamManager.getActiveGeometry();
     if (data.frameRef) {
-      return this.#validateInteractiveFrameRef(data.frameRef, curGeom);
+      return this.#validateInteractiveFrameRef(data.frameRef, curGeom, null, { scopeRec });
     }
-    if (this.state.pinnedWindowId > 0 || curGeom?.readOnly) {
+    if (viewState.pinnedWindowId > 0 || curGeom?.readOnly) {
       return {
         ok: false,
         statusCode: 409,
@@ -2872,7 +3668,8 @@ export class ComputerUseBrokerServer {
     return { ok: true };
   }
 
-  #validateInteractiveFrameRef(frameRef, curGeom, liveWin = null) {
+  #validateInteractiveFrameRef(frameRef, curGeom, liveWin = null, { scopeRec = null } = {}) {
+    const viewState = scopeRec || this.state;
     const val = validateFrameRef(frameRef, curGeom, liveWin);
     if (!val.ok) {
       return {
@@ -2895,16 +3692,15 @@ export class ComputerUseBrokerServer {
       return { ok: true };
     }
     if (frameRef.transport === "jpeg") {
-      const histHit = this.webAdapter.frameHistory.find(
-        (entry) => entry.seq === Number(frameRef.seq)
-      );
+      const hist = scopeRec ? scopeRec.frameHistory : this.webAdapter.frameHistory;
+      const histHit = hist.find((entry) => entry.seq === Number(frameRef.seq));
       if (
         !histHit ||
         histHit.ambiguous === true ||
         (histHit.targetKey && histHit.targetKey !== curGeom.targetKey) ||
         (Number(histHit.geometryRev) > 0 && Number(histHit.geometryRev) !== Number(curGeom.geometryRev)) ||
         (curGeom.windowId > 0 && Number(histHit.windowId) > 0 && Number(histHit.windowId) !== curGeom.windowId) ||
-        (this.state.pinnedWindowId > 0 && Number(histHit.windowId) !== this.state.pinnedWindowId)
+        (viewState.pinnedWindowId > 0 && Number(histHit.windowId) !== viewState.pinnedWindowId)
       ) {
         return {
           ok: false,
@@ -2918,12 +3714,20 @@ export class ComputerUseBrokerServer {
   }
 
   async #handleInteract(app, data = {}) {
-    if (data.requireActiveMatch && this.state.activeApp && !this.#isSameActiveApp(app)) {
+    const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
+    const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    const viewState = scopeRec || this.state;
+    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    const getCurGeom = () =>
+      scopeRec
+        ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+        : this.previewStreamManager.getActiveGeometry();
+    if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
       const err = new Error("Active app changed before interaction; ignored stale target");
       err.statusCode = 409;
       throw err;
     }
-    this.state.lastActivityAt = Date.now();
+    viewState.lastActivityAt = Date.now();
 
     const metaPre = this.registry.getMeta(app);
     const claim = buildUiInteractionPauseClaim(app, data);
@@ -2934,7 +3738,7 @@ export class ComputerUseBrokerServer {
       label: claim.label,
       intentId: typeof data.intentId === "string" ? data.intentId : null,
       targetApp: metaPre?.bundleId || app,
-      targetPid: metaPre?.pid || (this.#isSameActiveApp(app) ? this.state.pid : null),
+      targetPid: metaPre?.pid || (isSame(app) ? viewState.pid : null),
       transfersFocusToTarget: false,
     });
 
@@ -2945,7 +3749,7 @@ export class ComputerUseBrokerServer {
       return {
         ok: false,
         error: "AI 在途原生输入尚未排空确认，已暂缓本次手动操作以防事件交错。",
-        state: this.webAdapter.publicState(),
+        state: this.webAdapter.publicState(cleanScope),
       };
     }
 
@@ -2953,37 +3757,39 @@ export class ComputerUseBrokerServer {
     if (check.running === false) {
       if (this.#isSameActiveApp(app)) {
         this.#detachExitedActiveApp(check.apps?.filter((a) => a.isRunning));
+      } else {
+        this.#detachExitedAppFromScopes(app);
       }
       return {
         ok: false,
         error: "目标应用已退出",
-        state: this.webAdapter.publicState(),
+        state: this.webAdapter.publicState(cleanScope),
       };
     }
 
     // Post-drain, pre-dispatch same-window + frameRef + live window verification (zero writes on failure)
     const enforceGeom =
       Boolean(data.frameRef) ||
-      this.state.pinnedWindowId > 0 ||
-      Boolean(this.previewStreamManager.getActiveGeometry()?.readOnly);
+      viewState.pinnedWindowId > 0 ||
+      Boolean(getCurGeom()?.readOnly);
     let validatedGeom = null;
     if (
       enforceGeom &&
       (data.kind === "click" ||
         (data.kind === "scroll" &&
-          (data.frameRef || Number.isFinite(Number(data.normX)) || this.state.pinnedWindowId > 0)) ||
+          (data.frameRef || Number.isFinite(Number(data.normX)) || viewState.pinnedWindowId > 0)) ||
         data.frameRef)
     ) {
-      if (this.state.streamPaused) {
+      if (viewState.streamPaused) {
         return {
           ok: false,
           statusCode: 409,
           code: "STALE_VIEW",
           error: "画面已暂停，操作未派发",
-          state: this.webAdapter.publicState(),
+          state: this.webAdapter.publicState(cleanScope),
         };
       }
-      const curGeom = this.previewStreamManager.getActiveGeometry();
+      const curGeom = getCurGeom();
       let liveWin = null;
       if (this.desktopHelperClient?.available && curGeom?.pid > 0 && curGeom?.windowId > 0) {
         const wins = await this.desktopHelperClient.listWindows(curGeom.pid).catch(() => null);
@@ -2995,13 +3801,15 @@ export class ComputerUseBrokerServer {
             app,
             windows: Array.isArray(wins) ? wins : [],
             allowHelperQuery: false,
+            selectAsActive: !scopeRec,
+            scopeRec,
           }).catch(() => {});
           return {
             ok: false,
             statusCode: 409,
             code: "STALE_VIEW",
             error: "目标窗口已关闭或无法验证，旧画面操作已取消",
-            state: this.webAdapter.publicState(),
+            state: this.webAdapter.publicState(cleanScope),
           };
         }
         let freshProcToken = liveWin.processToken || null;
@@ -3018,25 +3826,30 @@ export class ComputerUseBrokerServer {
         }
       }
       if (data.frameRef) {
-        const val = this.#validateInteractiveFrameRef(data.frameRef, curGeom, liveWin);
+        const val = this.#validateInteractiveFrameRef(data.frameRef, curGeom, liveWin, { scopeRec });
         if (!val.ok) {
-          await this.#refreshActivePreviewGeometry({ app, allowHelperQuery: false }).catch(() => {});
+          await this.#refreshActivePreviewGeometry({
+            app,
+            allowHelperQuery: false,
+            selectAsActive: !scopeRec,
+            scopeRec,
+          }).catch(() => {});
           return {
             ok: false,
             statusCode: val.statusCode || 409,
             code: val.code,
             error: val.error,
-            state: this.webAdapter.publicState(),
+            state: this.webAdapter.publicState(cleanScope),
           };
         }
         validatedGeom = curGeom;
-      } else if (!curGeom || curGeom.readOnly || this.state.pinnedWindowId > 0) {
+      } else if (!curGeom || curGeom.readOnly || viewState.pinnedWindowId > 0) {
         return {
           ok: false,
           statusCode: 409,
           code: curGeom?.readOnly ? "UNPROVEN_SAME_WINDOW" : "STALE_VIEW",
           error: "当前窗口缺少同窗派发证明或帧引用，操作已拦截",
-          state: this.webAdapter.publicState(),
+          state: this.webAdapter.publicState(cleanScope),
         };
       }
     }
@@ -3056,6 +3869,7 @@ export class ComputerUseBrokerServer {
         source: "ui",
         focusScopeOverride: focusScope,
         operation: uiOp,
+        previewScope: cleanScope,
       };
       if (data.kind === "click") {
         const normX = Number(data.normX);
@@ -3071,11 +3885,11 @@ export class ComputerUseBrokerServer {
           return {
             ok: false,
             error: "Invalid click coordinates",
-            state: this.webAdapter.publicState(),
+            state: this.webAdapter.publicState(cleanScope),
           };
         }
 
-        const activeGeom = validatedGeom || (!this.state.pinnedWindowId ? this.previewStreamManager.getActiveGeometry() : null);
+        const activeGeom = validatedGeom || (!viewState.pinnedWindowId ? getCurGeom() : null);
         if (activeGeom?.windowBoundsPt && activeGeom?.previewContentRectPt && !activeGeom.readOnly) {
           const winPt = mapToWindowPoint({ normX, normY }, activeGeom);
           if (!winPt) {
@@ -3084,7 +3898,7 @@ export class ComputerUseBrokerServer {
               statusCode: 409,
               code: "STALE_VIEW",
               error: "Unable to project click coordinates onto target window",
-              state: this.webAdapter.publicState(),
+              state: this.webAdapter.publicState(cleanScope),
             };
           }
           if (activeGeom.deliveryRoute === "window_post") {
@@ -3120,7 +3934,7 @@ export class ComputerUseBrokerServer {
             return {
               ok: !callRes?.isError,
               error: callRes?.isError ? extractResultText(callRes) : null,
-              state: this.webAdapter.publicState(),
+              state: this.webAdapter.publicState(cleanScope),
             };
           }
           if (activeGeom.deliveryRoute === "ocu_pixel") {
@@ -3132,10 +3946,12 @@ export class ComputerUseBrokerServer {
                 this.actionPeer,
                 { app, include_ax: true, include_screenshot: true, max_tree_nodes: 120 },
                 {
-                  updateActiveApp: this.#isSameActiveApp(app) || !this.state.activeApp,
+                  updateActiveApp: isSame(app) || !viewState.activeApp,
                   allowLaunch: false,
                   preservePinnedWindow: true,
                   operation: uiOp,
+                  previewScope: cleanScope,
+                  scopeOnly: Boolean(scopeRec),
                 }
               );
               await focusScope.enforce("interact_prep");
@@ -3143,11 +3959,11 @@ export class ComputerUseBrokerServer {
                 return {
                   ok: false,
                   error: extractResultText(prepRes),
-                  state: this.webAdapter.publicState(),
+                  state: this.webAdapter.publicState(cleanScope),
                 };
               }
               meta = this.registry.getMeta(app);
-              geomForPixel = this.previewStreamManager.getActiveGeometry();
+              geomForPixel = getCurGeom();
               const boundsStillMatch = Boolean(
                 !geomForPixel?.windowBoundsPt ||
                   !activeGeom.windowBoundsPt ||
@@ -3167,7 +3983,7 @@ export class ComputerUseBrokerServer {
                   code: "UNPROVEN_SAME_WINDOW",
                   reason: geomForPixel?.readOnlyReason || "unproven_same_window",
                   error: "OCU 动作截图与当前视频窗口几何不匹配或处于只读保护，已拦截点击",
-                  state: this.webAdapter.publicState(),
+                  state: this.webAdapter.publicState(cleanScope),
                 };
               }
             }
@@ -3178,7 +3994,7 @@ export class ComputerUseBrokerServer {
                 statusCode: 409,
                 code: "UNPROVEN_SAME_WINDOW",
                 error: "OCU 动作截图与当前视频窗口几何不匹配，已拦截点击",
-                state: this.webAdapter.publicState(),
+                state: this.webAdapter.publicState(cleanScope),
               };
             }
             delegatedToToolCall = true;
@@ -3208,7 +4024,7 @@ export class ComputerUseBrokerServer {
             return {
               ok: !callRes?.isError,
               error: callRes?.isError ? extractResultText(callRes) : null,
-              state: this.webAdapter.publicState(),
+              state: this.webAdapter.publicState(cleanScope),
             };
           }
           return {
@@ -3216,28 +4032,30 @@ export class ComputerUseBrokerServer {
             statusCode: 409,
             code: "UNPROVEN_SAME_WINDOW",
             error: "无法证明任意点点击落入同窗，已阻止操作",
-            state: this.webAdapter.publicState(),
+            state: this.webAdapter.publicState(cleanScope),
           };
         }
 
         // App-following compatibility fallback when no full PreviewGeometry exists (legacy callers without frameRef)
         let meta = this.registry.getMeta(app);
         const dimsOutOfSync =
-          this.state.videoTransport === "jpeg" &&
-          !this.state.pinnedWindowId &&
-          this.#isSameActiveApp(app) &&
-          this.state.frameWidth > 0 &&
-          (meta?.actionFrameWidth !== this.state.frameWidth ||
-            meta?.actionFrameHeight !== this.state.frameHeight);
+          viewState.videoTransport === "jpeg" &&
+          !viewState.pinnedWindowId &&
+          isSame(app) &&
+          viewState.frameWidth > 0 &&
+          (meta?.actionFrameWidth !== viewState.frameWidth ||
+            meta?.actionFrameHeight !== viewState.frameHeight);
         if (!meta?.actionHasScreenshot || !meta?.actionFrameWidth || dimsOutOfSync) {
           interactTouchedOs = true;
           const prepRes = await this.#safeGetAppState(
             this.actionPeer,
             { app, include_ax: true, include_screenshot: true, max_tree_nodes: 120 },
             {
-              updateActiveApp: this.#isSameActiveApp(app) || !this.state.activeApp,
+              updateActiveApp: isSame(app) || !viewState.activeApp,
               allowLaunch: false,
               operation: uiOp,
+              previewScope: cleanScope,
+              scopeOnly: Boolean(scopeRec),
             }
           );
           await focusScope.enforce("interact_prep");
@@ -3245,13 +4063,13 @@ export class ComputerUseBrokerServer {
             return {
               ok: false,
               error: extractResultText(prepRes),
-              state: this.webAdapter.publicState(),
+              state: this.webAdapter.publicState(cleanScope),
             };
           }
           meta = this.registry.getMeta(app);
         }
-        const refWidth = meta?.actionFrameWidth || this.state.frameWidth || 1280;
-        const refHeight = meta?.actionFrameHeight || this.state.frameHeight || 800;
+        const refWidth = meta?.actionFrameWidth || viewState.frameWidth || 1280;
+        const refHeight = meta?.actionFrameHeight || viewState.frameHeight || 800;
         const x = Math.round(normX * refWidth);
         const y = Math.round(normY * refHeight);
         delegatedToToolCall = true;
@@ -3269,18 +4087,18 @@ export class ComputerUseBrokerServer {
         return {
           ok: !callRes?.isError,
           error: callRes?.isError ? extractResultText(callRes) : null,
-          state: this.webAdapter.publicState(),
+          state: this.webAdapter.publicState(cleanScope),
         };
       }
 
       if (data.kind === "scroll") {
-        const activeGeom = validatedGeom || (!this.state.pinnedWindowId ? this.previewStreamManager.getActiveGeometry() : null);
+        const activeGeom = validatedGeom || (!viewState.pinnedWindowId ? getCurGeom() : null);
         const hasNorm = Number.isFinite(Number(data.normX)) && Number.isFinite(Number(data.normY));
         const scrollWinPt =
           hasNorm && activeGeom?.windowBoundsPt && activeGeom?.previewContentRectPt
             ? mapToWindowPoint({ normX: Number(data.normX), normY: Number(data.normY) }, activeGeom)
             : null;
-        if (activeGeom?.deliveryRoute === "window_post" && (this.state.pinnedWindowId > 0 || scrollWinPt)) {
+        if (activeGeom?.deliveryRoute === "window_post" && (viewState.pinnedWindowId > 0 || scrollWinPt)) {
           delegatedToToolCall = true;
           const callRes = await this.#executeToolCallUnlocked(
             "scroll",
@@ -3305,7 +4123,7 @@ export class ComputerUseBrokerServer {
           return {
             ok: !callRes?.isError,
             error: callRes?.isError ? extractResultText(callRes) : null,
-            state: this.webAdapter.publicState(),
+            state: this.webAdapter.publicState(cleanScope),
           };
         }
 
@@ -3315,7 +4133,13 @@ export class ComputerUseBrokerServer {
           const prepRes = await this.#safeGetAppState(
             this.actionPeer,
             { app, include_ax: true, include_screenshot: true, max_tree_nodes: 80 },
-            { updateActiveApp: false, allowLaunch: false, operation: uiOp }
+            {
+              updateActiveApp: false,
+              allowLaunch: false,
+              operation: uiOp,
+              previewScope: cleanScope,
+              scopeOnly: Boolean(scopeRec),
+            }
           );
           await focusScope.enforce("interact_prep");
           if (prepRes?.isError) {
@@ -3380,7 +4204,13 @@ export class ComputerUseBrokerServer {
   async #processQueryResult(
     app,
     rawRes,
-    { queryPid = null, queryToken = null, resolvedQueryApp = null, updateActiveSnapshot = true } = {}
+    {
+      queryPid = null,
+      queryToken = null,
+      resolvedQueryApp = null,
+      updateActiveSnapshot = true,
+      previewScope = null,
+    } = {}
   ) {
     let res = rawRes;
     let parsed = null;
@@ -3448,6 +4278,14 @@ export class ComputerUseBrokerServer {
             ) {
               this.state.activeSnapshotId = merged.snapshotId;
             }
+            const cleanScope = sanitizePreviewScope(previewScope || "") || null;
+            if (updateActiveSnapshot && cleanScope) {
+              const scopeRec = this.#getOrCreatePreviewScope(cleanScope);
+              if (this.#isSameAppInScope(merged.bundleId || app, scopeRec) || !scopeRec.activeApp) {
+                scopeRec.activeSnapshotId = merged.snapshotId;
+                scopeRec.updatedAt = Date.now();
+              }
+            }
           }
           if (merged.snapshotId || redactedAny) {
             const newContent = res.content.map((item) => ({ ...item }));
@@ -3458,7 +4296,11 @@ export class ComputerUseBrokerServer {
             }
           }
           if (updateActiveSnapshot) {
-            this.webAdapter.broadcastState();
+            const cleanScope = sanitizePreviewScope(previewScope || "") || null;
+            if (cleanScope) {
+              this.webAdapter.broadcastState(cleanScope);
+            }
+            this.webAdapter.broadcastState(null);
           }
         }
       } catch {}
@@ -3489,6 +4331,25 @@ export class ComputerUseBrokerServer {
 
             let nextSchema = tool.inputSchema;
             if (
+              (tool.name === "get_app_state" || tool.name === "query") &&
+              tool.inputSchema?.properties &&
+              !tool.inputSchema.properties.allow_launch
+            ) {
+              nextSchema = {
+                ...tool.inputSchema,
+                properties: {
+                  ...tool.inputSchema.properties,
+                  allow_launch: {
+                    type: "boolean",
+                    default: false,
+                    description:
+                      tool.name === "query"
+                        ? "Launch the target app in the background if it is not running. Defaults to false (only queries already-running apps)."
+                        : "Launch the target app in the background if it is not running. Defaults to false (read-only observation).",
+                  },
+                },
+              };
+            } else if (
               tool.name === "click" &&
               Array.isArray(tool.inputSchema?.properties?.click_method?.enum) &&
               !tool.inputSchema.properties.click_method.enum.includes("window_post")
@@ -3579,7 +4440,7 @@ export class ComputerUseBrokerServer {
       }
       this.cachedTools = { ...(raw || {}), tools };
     }
-    if (host === "t3") {
+    if (isLocalHttpPreviewHost(host)) {
       return {
         ...this.cachedTools,
         tools: (this.cachedTools.tools || []).map((tool) => {
@@ -3757,19 +4618,26 @@ export class ComputerUseBrokerServer {
         return;
       }
       if (method === "sidecar/info") {
+        const reqScope =
+          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
         reply({
           result: {
             webPort: this.webAdapter?.webPort || this.webPort || 0,
             uiToken: this.uiToken || "",
+            brokerBootId: this.brokerBootId,
+            ...(reqScope ? { previewScope: reqScope } : {}),
           },
         });
         return;
       }
       if (method === "tools/call") {
         const rpcSource = params?.source === "ai-repl" ? "ai-repl" : "ai";
+        const previewScope =
+          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
         const result = await this.executeToolCall(params?.name, params?.arguments || {}, {
           source: rpcSource,
           signal: reqAbort.signal,
+          previewScope,
         });
         if (!reqAbort.signal.aborted) {
           reply({ result });
@@ -3777,7 +4645,14 @@ export class ComputerUseBrokerServer {
         return;
       }
       if (method === "state/get") {
-        reply({ result: this.webAdapter.publicState() });
+        const reqScope =
+          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
+        const useScoped = Boolean(
+          reqScope && (!params?.previewScopeImplicit || this.#previewScopes.has(reqScope))
+        );
+        reply({
+          result: useScoped ? this.#publicStateForScope(reqScope) : this.webAdapter.publicState(null),
+        });
         return;
       }
       if (method === "repl/tools") {
@@ -3792,8 +4667,11 @@ export class ComputerUseBrokerServer {
         if (replSid !== connCtx.sessionId) {
           connCtx.boundClientSessionIds.add(replSid);
         }
+        const previewScope =
+          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
         const result = await this.replManager.run(replSid, params || {}, {
           signal: reqAbort.signal,
+          previewScope,
         });
         if (!reqAbort.signal.aborted) {
           reply({ result });

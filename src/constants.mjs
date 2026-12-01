@@ -213,14 +213,24 @@ export function sanitizeHostEnv(rawEnv = process.env) {
 
 export function detectMcpHost(env = process.env, clientInfo = null) {
   const explicit = String(env?.AGY_CUA_HOST || "").trim().toLowerCase();
-  if (explicit === "t3" || explicit === "antigravity") {
+  if (explicit === "t3" || explicit === "paseo" || explicit === "antigravity") {
     return explicit;
   }
   const clientName = String(clientInfo?.name || "").trim().toLowerCase();
+  if (clientName.includes("paseo")) {
+    return "paseo";
+  }
   if (clientName.includes("t3")) {
     return "t3";
   }
   if (!env?.NODE_TEST_CONTEXT && !env?.AGY_CUA_BROKER_SOCK) {
+    if (
+      Boolean(env?.PASEO_AGENT_ID || env?.PASEO_HOME || env?.PASEO_WORKSPACE_ID) ||
+      String(env?.__CFBundleIdentifier || "").trim().toLowerCase() === "sh.paseo.desktop" ||
+      String(env?.XPC_SERVICE_NAME || "").startsWith("application.sh.paseo.desktop.")
+    ) {
+      return "paseo";
+    }
     if (
       String(env?.GEMINI_HOME || "").includes("/.t3/") ||
       String(env?.XPC_SERVICE_NAME || "").startsWith("application.com.t3tools.") ||
@@ -234,19 +244,120 @@ export function detectMcpHost(env = process.env, clientInfo = null) {
   return "antigravity";
 }
 
-export function formatT3LiveViewUrl(webPort, uiToken = "") {
-  const port = Number(webPort || 0);
-  if (!(port > 0)) return "";
-  const tokenParam = uiToken ? `?token=${encodeURIComponent(String(uiToken))}` : "";
-  return `http://127.0.0.1:${port}/${tokenParam}`;
+export function isLocalHttpPreviewHost(host) {
+  return host === "t3" || host === "paseo";
 }
 
-export function buildT3OneTimePillHint(webPort, uiToken = "") {
-  const url = formatT3LiveViewUrl(webPort, uiToken);
-  if (url) {
-    return `[Side-pane live view: in T3 Code, include [Computer Use 实时小窗](${url}) once in your reply so the user can open the live mini-window in preview or browser.]`;
+export function getHostDisplayName(host) {
+  if (host === "paseo") return "Paseo";
+  if (host === "t3") return "T3 Code";
+  return "Antigravity";
+}
+
+export function detectBrokerHostContext(env = process.env) {
+  const standalone = !env?.ANTIGRAVITY_SIDECAR_WEB_PORT;
+  const bundleId = String(env?.__CFBundleIdentifier || "").trim();
+  const xpc = String(env?.XPC_SERVICE_NAME || "").trim();
+  if (
+    Boolean(env?.PASEO_AGENT_ID || env?.PASEO_HOME || env?.PASEO_WORKSPACE_ID) ||
+    bundleId.toLowerCase() === "sh.paseo.desktop" ||
+    xpc.startsWith("application.sh.paseo.desktop.")
+  ) {
+    return {
+      standalone,
+      host: "paseo",
+      hostAppName: "Paseo.app",
+      hostBundleId: bundleId || "sh.paseo.desktop",
+    };
   }
-  return "[Side-pane live view: running in T3 Code background mode without stealing window focus.]";
+  if (
+    String(env?.GEMINI_HOME || "").includes("/.t3/") ||
+    xpc.startsWith("application.com.t3tools.") ||
+    Boolean(env?.T3CODE_THREAD_ID || env?.T3CODE_DESKTOP_HOST_SCOPE || env?.T3_ACP_MCP_ENDPOINT)
+  ) {
+    return {
+      standalone,
+      host: "t3",
+      hostAppName: "T3 Code.app",
+      hostBundleId: bundleId || "com.t3tools.t3code",
+    };
+  }
+  if (!standalone || bundleId.toLowerCase().includes("antigravity")) {
+    return {
+      standalone,
+      host: "antigravity",
+      hostAppName: "Antigravity.app",
+      hostBundleId: bundleId || "com.google.antigravity",
+    };
+  }
+  return {
+    standalone,
+    host: "standalone",
+    hostAppName: bundleId || "Terminal / Standalone Host",
+    hostBundleId: bundleId || null,
+  };
+}
+
+const PREVIEW_SCOPE_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
+
+export function sanitizePreviewScope(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "default") return "";
+  if (!PREVIEW_SCOPE_RE.test(trimmed)) return "";
+  return trimmed;
+}
+
+export function resolvePreviewScope(env = process.env, fallbackId = "") {
+  const explicit = sanitizePreviewScope(env?.AGY_CUA_PREVIEW_SCOPE || "");
+  if (explicit) return explicit;
+  if (!env?.NODE_TEST_CONTEXT && !env?.AGY_CUA_BROKER_SOCK) {
+    const paseoAgentId = sanitizePreviewScope(
+      env?.PASEO_AGENT_ID ? `paseo:${String(env.PASEO_AGENT_ID).trim()}` : ""
+    );
+    if (paseoAgentId) return paseoAgentId;
+    const t3ThreadId = sanitizePreviewScope(
+      env?.T3CODE_THREAD_ID ? `t3:${String(env.T3CODE_THREAD_ID).trim()}` : ""
+    );
+    if (t3ThreadId) return t3ThreadId;
+  }
+  return sanitizePreviewScope(fallbackId);
+}
+
+export function formatLocalHttpLiveViewUrl(webPort, uiToken = "", previewScope = "") {
+  const port = Number(webPort || 0);
+  if (!(port > 0)) return "";
+  const params = [];
+  if (uiToken) {
+    params.push(`token=${encodeURIComponent(String(uiToken))}`);
+  }
+  const cleanScope = sanitizePreviewScope(previewScope);
+  if (cleanScope) {
+    params.push(`scope=${encodeURIComponent(cleanScope)}`);
+  }
+  const qs = params.length > 0 ? `?${params.join("&")}` : "";
+  return `http://127.0.0.1:${port}/${qs}`;
+}
+
+export function formatT3LiveViewUrl(webPort, uiToken = "", previewScope = "") {
+  return formatLocalHttpLiveViewUrl(webPort, uiToken, previewScope);
+}
+
+export function buildLocalHttpOneTimePillHint(
+  webPort,
+  uiToken = "",
+  { host = "t3", previewScope = "" } = {}
+) {
+  const hostName = getHostDisplayName(host);
+  const url = formatLocalHttpLiveViewUrl(webPort, uiToken, previewScope);
+  if (url) {
+    return `[Side-pane live view: in ${hostName}, include [Computer Use 实时小窗](${url}) once in your reply so the user can open the live mini-window in preview or browser.]`;
+  }
+  return `[Side-pane live view: running in ${hostName} background mode without stealing window focus.]`;
+}
+
+export function buildT3OneTimePillHint(webPort, uiToken = "", opts = {}) {
+  return buildLocalHttpOneTimePillHint(webPort, uiToken, { host: "t3", ...opts });
 }
 
 export const MAX_LINE_BUFFER_BYTES = 32 * 1024 * 1024;

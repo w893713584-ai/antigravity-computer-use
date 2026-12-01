@@ -7,6 +7,7 @@ import {
   PREVIEW_VIDEO_JS_PATH,
   SIDECAR_PRELOAD_PATH,
   UI_HTML_PATH,
+  sanitizePreviewScope,
 } from "./constants.mjs";
 import { parseImageDimensions } from "./background-policy.mjs";
 import { buildUiInteractionPauseClaim } from "./takeover-controller.mjs";
@@ -32,6 +33,10 @@ export class SidecarWebAdapter {
     uiToken = "",
     brokerBootId,
     state,
+    getScopedState = null,
+    getScopedFrame = null,
+    hasAnyActivePreviewApp = null,
+    getLastActivityAt = null,
     getActiveActionCount = () => 0,
     shouldPollJpeg = () => true,
     isScreenLockedBackoff = () => false,
@@ -58,6 +63,10 @@ export class SidecarWebAdapter {
     this.uiToken = uiToken;
     this.brokerBootId = brokerBootId;
     this.state = state;
+    this.getScopedState = getScopedState;
+    this.getScopedFrame = getScopedFrame;
+    this.hasAnyActivePreviewApp = hasAnyActivePreviewApp;
+    this.getLastActivityAt = getLastActivityAt;
     this.getActiveActionCount = getActiveActionCount;
     this.shouldPollJpeg = shouldPollJpeg;
     this.isScreenLockedBackoff = isScreenLockedBackoff;
@@ -82,11 +91,37 @@ export class SidecarWebAdapter {
 
     this.httpServer = null;
     this.sseClients = new Set();
+    this.sseClientScopes = new Map();
     this.sseClientTimers = new Map();
     this.streamTimer = null;
     this.latestFrameBytes = null;
     this.latestFrameMime = "image/jpeg";
     this.frameHistory = [];
+  }
+
+  #resolveRequestScope(req, url, body = null) {
+    const raw =
+      url?.searchParams?.get("scope") ||
+      req?.headers?.["x-sidecar-scope"] ||
+      (body && typeof body.scope === "string" ? body.scope : "") ||
+      "";
+    return sanitizePreviewScope(String(raw)) || null;
+  }
+
+  getActiveSseScopes() {
+    const scopes = new Set();
+    for (const res of this.sseClients) {
+      scopes.add(this.sseClientScopes.get(res) || null);
+    }
+    return scopes;
+  }
+
+  hasSseClientsForScope(scopeId = null) {
+    const target = scopeId ? sanitizePreviewScope(scopeId) || null : null;
+    for (const res of this.sseClients) {
+      if ((this.sseClientScopes.get(res) || null) === target) return true;
+    }
+    return false;
   }
 
   #cleanupSseClient(res) {
@@ -96,6 +131,7 @@ export class SidecarWebAdapter {
       this.sseClientTimers.delete(res);
     }
     this.sseClients.delete(res);
+    this.sseClientScopes.delete(res);
   }
 
   #evictSseClient(res, reason = "max_clients") {
@@ -130,9 +166,14 @@ export class SidecarWebAdapter {
     return provided === this.uiToken;
   }
 
-  publicState() {
+  publicState(scopeId = null) {
+    const cleanScope = scopeId ? sanitizePreviewScope(scopeId) || null : null;
+    if (cleanScope && typeof this.getScopedState === "function") {
+      return this.getScopedState(cleanScope);
+    }
     return {
       brokerBootId: this.brokerBootId,
+      scopeId: null,
       activeApp: this.state.activeApp,
       appDisplayName: this.state.appDisplayName,
       bundleId: this.state.bundleId,
@@ -175,10 +216,15 @@ export class SidecarWebAdapter {
     };
   }
 
-  broadcastSse(event, payload) {
+  broadcastSse(event, payload, { scopeId = undefined } = {}) {
     if (this.sseClients.size === 0) return;
+    const targetScope =
+      scopeId === undefined ? undefined : scopeId ? sanitizePreviewScope(scopeId) || null : null;
     const packet = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
     for (const res of this.sseClients) {
+      if (targetScope !== undefined && (this.sseClientScopes.get(res) || null) !== targetScope) {
+        continue;
+      }
       try {
         res.write(packet);
       } catch {
@@ -187,8 +233,28 @@ export class SidecarWebAdapter {
     }
   }
 
-  broadcastState() {
-    this.broadcastSse("state", this.publicState());
+  broadcastState(scopeId = undefined) {
+    if (this.sseClients.size === 0) return;
+    if (scopeId !== undefined) {
+      const targetScope = scopeId ? sanitizePreviewScope(scopeId) || null : null;
+      this.broadcastSse("state", this.publicState(targetScope), { scopeId: targetScope });
+      return;
+    }
+    const packetByScope = new Map();
+    for (const res of this.sseClients) {
+      const clientScope = this.sseClientScopes.get(res) || null;
+      const cacheKey = clientScope || "__default__";
+      let packet = packetByScope.get(cacheKey);
+      if (!packet) {
+        packet = `event: state\ndata: ${JSON.stringify(this.publicState(clientScope))}\n\n`;
+        packetByScope.set(cacheKey, packet);
+      }
+      try {
+        res.write(packet);
+      } catch {
+        this.#cleanupSseClient(res);
+      }
+    }
   }
 
   pushActionEvent({
@@ -201,6 +267,7 @@ export class SidecarWebAdapter {
     windowId = null,
     app = null,
     targetApp = null,
+    globalBroadcast = false,
   }) {
     this.state.actionSeq += 1;
     this.state.lastActivityAt = Date.now();
@@ -224,8 +291,13 @@ export class SidecarWebAdapter {
     };
     this.state.lastAction = evt;
     this.state.recentActions = [evt, ...this.state.recentActions].slice(0, 14);
-    this.broadcastSse("action", evt);
-    this.broadcastState();
+    if (globalBroadcast) {
+      this.broadcastSse("action", evt);
+      this.broadcastState();
+    } else {
+      this.broadcastSse("action", evt, { scopeId: null });
+      this.broadcastState(null);
+    }
   }
 
   updateFrameFromImageItem(imageItem, latencyMs = 0, { frameMeta = null } = {}) {
@@ -286,17 +358,21 @@ export class SidecarWebAdapter {
       if (this.frameHistory.length > MAX_FRAME_HISTORY) {
         this.frameHistory.splice(0, this.frameHistory.length - MAX_FRAME_HISTORY);
       }
-      this.broadcastSse("frame", {
-        brokerBootId: this.brokerBootId,
-        frameSeq: this.state.frameSeq,
-        targetKey: nextTargetKey,
-        geometryRev: nextGeomRev,
-        windowId: nextWindowId,
-        frameRef,
-        width: this.state.frameWidth,
-        height: this.state.frameHeight,
-        latencyMs: this.state.frameLatencyMs,
-      });
+      this.broadcastSse(
+        "frame",
+        {
+          brokerBootId: this.brokerBootId,
+          frameSeq: this.state.frameSeq,
+          targetKey: nextTargetKey,
+          geometryRev: nextGeomRev,
+          windowId: nextWindowId,
+          frameRef,
+          width: this.state.frameWidth,
+          height: this.state.frameHeight,
+          latencyMs: this.state.frameLatencyMs,
+        },
+        { scopeId: null }
+      );
     }
     return dims;
   }
@@ -316,19 +392,27 @@ export class SidecarWebAdapter {
 
   ensureStreamLoop() {
     if (this.streamTimer) return;
+    const hasActiveApp = () =>
+      typeof this.hasAnyActivePreviewApp === "function"
+        ? Boolean(this.hasAnyActivePreviewApp())
+        : Boolean(this.state.activeApp);
     const tick = async () => {
-      if (this.sseClients.size === 0 || !this.state.activeApp) {
+      if (this.sseClients.size === 0 || !hasActiveApp()) {
         this.streamTimer = null;
         return;
       }
       if (this.getActiveActionCount() === 0 && this.shouldPollJpeg()) {
         await this.captureStreamTick();
       }
-      if (!this.state.activeApp || this.sseClients.size === 0) {
+      if (!hasActiveApp() || this.sseClients.size === 0) {
         this.streamTimer = null;
         return;
       }
-      const recentlyActive = Date.now() - this.state.lastActivityAt < ACTIVE_BOOST_WINDOW_MS;
+      const lastActivity =
+        typeof this.getLastActivityAt === "function"
+          ? Number(this.getLastActivityAt() || 0)
+          : Number(this.state.lastActivityAt || 0);
+      const recentlyActive = Date.now() - lastActivity < ACTIVE_BOOST_WINDOW_MS;
       const delay = this.isScreenLockedBackoff()
         ? 2500
         : recentlyActive
@@ -476,11 +560,23 @@ export class SidecarWebAdapter {
         res.end(JSON.stringify({ error: "Broker session restarted", code: "STALE_VIEW" }));
         return;
       }
+      const scopeId = this.#resolveRequestScope(req, url);
       const seqRaw = url.searchParams.get("seq");
       const reqTargetKey = url.searchParams.get("targetKey");
+      const frameStore =
+        scopeId && typeof this.getScopedFrame === "function"
+          ? this.getScopedFrame(scopeId)
+          : {
+              frameHistory: this.frameHistory,
+              latestFrameBytes: this.latestFrameBytes,
+              latestFrameMime: this.latestFrameMime,
+            };
+      const frameHistory = Array.isArray(frameStore?.frameHistory) ? frameStore.frameHistory : [];
+      const latestFrameBytes = frameStore?.latestFrameBytes || null;
+      const latestFrameMime = frameStore?.latestFrameMime || "image/jpeg";
       if (seqRaw !== null) {
         const reqSeq = Number.parseInt(seqRaw, 10);
-        const match = this.frameHistory.find((entry) => entry.seq === reqSeq);
+        const match = frameHistory.find((entry) => entry.seq === reqSeq);
         if (!match) {
           res.writeHead(409, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Stale or evicted frame seq", code: "STALE_VIEW" }));
@@ -502,22 +598,23 @@ export class SidecarWebAdapter {
         res.end(match.bytes);
         return;
       }
-      if (!this.latestFrameBytes) {
+      if (!latestFrameBytes) {
         res.writeHead(204);
         res.end();
         return;
       }
       res.writeHead(200, {
-        "Content-Type": this.latestFrameMime,
-        "Content-Length": this.latestFrameBytes.length,
+        "Content-Type": latestFrameMime,
+        "Content-Length": latestFrameBytes.length,
         "Cache-Control": "no-store, no-cache, must-revalidate",
       });
-      res.end(this.latestFrameBytes);
+      res.end(latestFrameBytes);
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/api/windows") {
-      const out = await this.onGetWindows();
+      const scopeId = this.#resolveRequestScope(req, url);
+      const out = await this.onGetWindows({ scopeId });
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
@@ -541,6 +638,7 @@ export class SidecarWebAdapter {
     }
 
     if (req.method === "GET" && url.pathname === "/api/state") {
+      const scopeId = this.#resolveRequestScope(req, url);
       if (this.state.permissions.accessibility === null) {
         await this.refreshPermissionsQuietly();
       }
@@ -553,11 +651,12 @@ export class SidecarWebAdapter {
         "Content-Type": "application/json; charset=utf-8",
         "Cache-Control": "no-store",
       });
-      res.end(JSON.stringify(this.publicState()));
+      res.end(JSON.stringify(this.publicState(scopeId)));
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/api/events") {
+      const scopeId = this.#resolveRequestScope(req, url);
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
@@ -565,13 +664,23 @@ export class SidecarWebAdapter {
         "X-Accel-Buffering": "no",
       });
       res.flushHeaders?.();
-      while (this.sseClients.size >= this.maxSseClients) {
+      const sameScopeClients = Array.from(this.sseClients).filter(
+        (client) => (this.sseClientScopes.get(client) || null) === scopeId
+      );
+      while (sameScopeClients.length >= this.maxSseClients) {
+        const oldestInScope = sameScopeClients.shift();
+        if (!oldestInScope) break;
+        this.#evictSseClient(oldestInScope, "max_clients");
+      }
+      const globalSseCap = Math.max(this.maxSseClients * 8, 16);
+      while (this.sseClients.size >= globalSseCap) {
         const oldestRes = this.sseClients.values().next().value;
         if (!oldestRes) break;
         this.#evictSseClient(oldestRes, "max_clients");
       }
-      res.write(`event: state\ndata: ${JSON.stringify(this.publicState())}\n\n`);
+      res.write(`event: state\ndata: ${JSON.stringify(this.publicState(scopeId))}\n\n`);
       this.sseClients.add(res);
+      this.sseClientScopes.set(res, scopeId);
       this.ensureStreamLoop();
 
       const keepAlive = setInterval(() => {
@@ -605,6 +714,8 @@ export class SidecarWebAdapter {
       };
       try {
         const data = await this.#readJsonBody(req);
+        const scopeId = this.#resolveRequestScope(req, url, data);
+        const scopedData = scopeId ? { ...data, scopeId } : data;
 
         if (url.pathname === "/_sidecar/send-message") {
           const convId = String(data.conversationId || "").trim();
@@ -656,14 +767,14 @@ export class SidecarWebAdapter {
             await this.refreshAppsList();
           });
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(this.publicState()));
+          res.end(JSON.stringify(this.publicState(scopeId)));
           return;
         }
 
         if (url.pathname === "/api/select-app") {
           const target = String(data.app || "").trim();
           if (!target) throw badRequest("app is required");
-          const payload = await this.runSerializedAction(() => this.onSelectApp(target, data));
+          const payload = await this.runSerializedAction(() => this.onSelectApp(target, scopedData));
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(payload));
           return;
@@ -671,10 +782,10 @@ export class SidecarWebAdapter {
 
         if (url.pathname === "/api/settings") {
           if (typeof this.onSettingsUpdate === "function") {
-            const out = await this.onSettingsUpdate(data);
+            const out = await this.onSettingsUpdate(scopedData);
             if (out?.statusCode && out.statusCode >= 400) {
               res.writeHead(out.statusCode, { "Content-Type": "application/json" });
-              res.end(JSON.stringify({ ...out, state: this.publicState() }));
+              res.end(JSON.stringify({ ...out, state: this.publicState(scopeId) }));
               return;
             }
           } else {
@@ -685,12 +796,13 @@ export class SidecarWebAdapter {
                 type: "setting",
                 label: data.paused ? "已暂停 AI 操作" : "已恢复 AI 操作",
                 source: "ui",
+                globalBroadcast: true,
               });
             }
-            this.broadcastState();
+            this.broadcastState(scopeId || undefined);
           }
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify(this.publicState()));
+          res.end(JSON.stringify(this.publicState(scopeId)));
           return;
         }
 
@@ -700,9 +812,9 @@ export class SidecarWebAdapter {
             staleErr.statusCode = 409;
             throw staleErr;
           }
-          const out = await this.onTakeoverClaim(data);
+          const out = await this.onTakeoverClaim(scopedData);
           res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ ...out, state: this.publicState() }));
+          res.end(JSON.stringify({ ...out, state: this.publicState(scopeId) }));
           return;
         }
 
@@ -725,8 +837,9 @@ export class SidecarWebAdapter {
         }
 
         if (url.pathname === "/api/bring-to-front") {
-          const target = String(data.app || this.state.activeApp || "").trim();
-          await this.onBringToFront(target);
+          const scopeState = this.publicState(scopeId);
+          const target = String(data.app || scopeState?.activeApp || "").trim();
+          await this.onBringToFront(target, { scopeId });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -738,7 +851,7 @@ export class SidecarWebAdapter {
             staleErr.statusCode = 409;
             throw staleErr;
           }
-          const out = await this.onVideoSubscribe(data);
+          const out = await this.onVideoSubscribe(scopedData);
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify(out));
           return;
@@ -750,7 +863,7 @@ export class SidecarWebAdapter {
             staleErr.statusCode = 409;
             throw staleErr;
           }
-          const out = await this.onVideoControl(data);
+          const out = await this.onVideoControl(scopedData);
           res.writeHead(out?.ok === false && out?.statusCode ? out.statusCode : 200, {
             "Content-Type": "application/json",
           });
@@ -764,10 +877,11 @@ export class SidecarWebAdapter {
             staleErr.statusCode = 409;
             throw staleErr;
           }
-          const app = String(data.app || this.state.activeApp || "").trim();
+          const scopeState = this.publicState(scopeId);
+          const app = String(data.app || scopeState?.activeApp || "").trim();
           if (!app) throw badRequest("请先选择一个要操作的后台窗口");
           if (typeof this.preQueueValidateInteract === "function") {
-            const preCheck = await this.preQueueValidateInteract(app, data);
+            const preCheck = await this.preQueueValidateInteract(app, scopedData);
             if (preCheck && !preCheck.ok) {
               res.writeHead(preCheck.statusCode || 409, { "Content-Type": "application/json" });
               res.end(
@@ -775,16 +889,19 @@ export class SidecarWebAdapter {
                   ok: false,
                   code: preCheck.code || "STALE_VIEW",
                   error: preCheck.error || preCheck.message || "Stale view",
-                  state: this.publicState(),
+                  state: this.publicState(scopeId),
                 })
               );
               return;
             }
           }
           if (typeof this.onTakeoverClaim === "function") {
-            await this.onTakeoverClaim(buildUiInteractionPauseClaim(app, data));
+            await this.onTakeoverClaim({
+              ...buildUiInteractionPauseClaim(app, scopedData),
+              ...(scopeId ? { scopeId } : {}),
+            });
           }
-          const payload = await this.runSerializedAction(() => this.onInteract(app, data));
+          const payload = await this.runSerializedAction(() => this.onInteract(app, scopedData));
           res.writeHead(payload?.statusCode >= 400 ? payload.statusCode : 200, {
             "Content-Type": "application/json",
           });
@@ -849,6 +966,7 @@ export class SidecarWebAdapter {
       } catch {}
     }
     this.sseClients.clear();
+    this.sseClientScopes.clear();
     for (const timer of this.sseClientTimers.values()) {
       clearInterval(timer);
     }

@@ -7,7 +7,8 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { isMainModule } from "../src/constants.mjs";
+import { detectBrokerHostContext, isMainModule } from "../src/constants.mjs";
+import { DesktopHelperClient } from "../src/desktop-helper-client.mjs";
 import {
   MACOS_PERMISSION_KINDS,
   MACOS_PERMISSION_SPECS,
@@ -44,15 +45,68 @@ export function resolveDesktopHelperAppPath({
 }
 
 export async function probeOrRegisterHelperPermissions({
+  helperAppPath = null,
   helperBinPath,
   register = true,
-  execFileAsyncFn = execFileAsync,
+  execFileAsyncFn = null,
+  desktopHelperClientFactory = null,
 } = {}) {
   if (!helperBinPath || !existsSync(helperBinPath)) {
     throw new Error(`未找到 CUADesktopHelper 可执行文件: ${helperBinPath || "(empty)"}`);
   }
+  const resolvedAppPath =
+    helperAppPath ||
+    (helperBinPath.endsWith(path.join("Contents", "MacOS", "CUADesktopHelper"))
+      ? path.resolve(helperBinPath, "..", "..", "..")
+      : null);
+
+  // On macOS, probe/register via LaunchServices (`DesktopHelperClient`) so TCC evaluates
+  // `CUADesktopHelper.app`'s own bundle identity rather than inheriting the calling shell/host.
+  if (!execFileAsyncFn && process.platform === "darwin" && resolvedAppPath && existsSync(resolvedAppPath)) {
+    const client =
+      typeof desktopHelperClientFactory === "function"
+        ? desktopHelperClientFactory({ appPath: resolvedAppPath, binPath: helperBinPath })
+        : new DesktopHelperClient({
+            appPath: resolvedAppPath,
+            binPath: helperBinPath,
+            autoRestart: false,
+          });
+    try {
+      let diag = await client.start();
+      if (diag?.available) {
+        if (register && typeof client.requestPermission === "function") {
+          try {
+            await client.requestPermission("all");
+          } catch {}
+          diag = client.getDiagnostics();
+        }
+        const caps = diag?.capabilities || {};
+        const accessibility = Boolean(caps.accessibilityTrusted);
+        const screenRecording = Boolean(caps.screenRecordingPreflight);
+        const inputMonitoring = Boolean(
+          caps.inputMonitoringPreflight || caps.mouseTapActive || caps.keyTapActive
+        );
+        const statusMap = { accessibility, screenRecording, inputMonitoring };
+        return {
+          ok: true,
+          registered: Boolean(register),
+          viaLaunchServices: true,
+          accessibility,
+          screenRecording,
+          inputMonitoring,
+          missing: MACOS_PERMISSION_KINDS.filter((k) => !statusMap[k]),
+        };
+      }
+    } catch {
+      // Fall back to direct binary invocation if LaunchServices handshake fails
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  const execFn = execFileAsyncFn || execFileAsync;
   const flag = register ? "--register-permissions" : "--check-permissions";
-  const { stdout } = await execFileAsyncFn(helperBinPath, [flag], { timeout: 8000 });
+  const { stdout } = await execFn(helperBinPath, [flag], { timeout: 8000 });
   const parsed = JSON.parse(String(stdout || "").trim() || "{}");
   return {
     ok: Boolean(parsed?.ok),
@@ -71,12 +125,14 @@ export async function runPermissionGuide({
   register = true,
   open = true,
   helperAppPath = resolveDesktopHelperAppPath(),
-  execFileAsyncFn = execFileAsync,
+  execFileAsyncFn = null,
   openSettingsFn = openMacOsPermissionSettings,
   promptNextFn = null,
   isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   log = console.log,
   platform = process.platform,
+  env = process.env,
+  paseoInstalled = existsSync("/Applications/Paseo.app"),
 } = {}) {
   if (platform !== "darwin") {
     log("[permissions] 当前系统不是 macOS，无需配置 TCC 权限。");
@@ -89,6 +145,7 @@ export async function runPermissionGuide({
 
   const helperBinPath = path.join(helperAppPath, "Contents", "MacOS", "CUADesktopHelper");
   const status = await probeOrRegisterHelperPermissions({
+    helperAppPath,
     helperBinPath,
     register,
     execFileAsyncFn,
@@ -99,6 +156,12 @@ export async function runPermissionGuide({
   for (const k of MACOS_PERMISSION_KINDS) {
     const ok = Boolean(status[k]);
     log(`  ${ok ? "✅" : "❌"} ${CLI_LABELS_ZH[k]}: ${ok ? "已授权" : "未授权"}`);
+  }
+  const hostCtx = detectBrokerHostContext(env);
+  if (hostCtx.host === "paseo" || paseoInstalled) {
+    log("\n[Paseo 独立运行权限提醒]");
+    log("  • 仅打开 Paseo（未打开 Antigravity 桌面端）时，独立拉起的 Broker / JXA 桥继承 Paseo.app 的 macOS TCC 权限。");
+    log("  • 请在「系统设置 → 隐私与安全性」的「辅助功能」与「录屏与系统录音」中同时勾选 Paseo.app（以及 Open Computer Use.app、CUADesktopHelper.app）。");
   }
 
   const targetKinds =

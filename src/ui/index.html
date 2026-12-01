@@ -603,11 +603,19 @@
     (function () {
       const urlParams = new URLSearchParams(window.location.search);
       const token = urlParams.get("token") || "";
+      const previewScope = urlParams.get("scope") || "";
 
       function withToken(path) {
-        if (!token) return path;
-        const sep = path.includes("?") ? "&" : "?";
-        return `${path}${sep}token=${encodeURIComponent(token)}`;
+        let out = path;
+        if (token) {
+          const sep = out.includes("?") ? "&" : "?";
+          out = `${out}${sep}token=${encodeURIComponent(token)}`;
+        }
+        if (previewScope) {
+          const sep = out.includes("?") ? "&" : "?";
+          out = `${out}${sep}scope=${encodeURIComponent(previewScope)}`;
+        }
+        return out;
       }
 
       const statusPill = document.getElementById("statusPill");
@@ -673,6 +681,7 @@
       async function apiPost(path, body = {}) {
         const headers = { "Content-Type": "application/json" };
         if (token) headers["X-Sidecar-Token"] = token;
+        if (previewScope) headers["X-Sidecar-Scope"] = previewScope;
         const res = await fetch(withToken(path), {
           method: "POST",
           headers,
@@ -1097,7 +1106,11 @@
         const textSpan = document.createElement("span");
         const parts = [];
         if (missing.length > 0) {
-          parts.push(`⚠ 缺少 macOS 权限：${missing.join("、")}（请在「系统设置 → 隐私与安全性」为 Antigravity / T3 Code 与辅助组件授权）`);
+          const hostAppName = permissionComponents?.jxa?.hostAppName;
+          const hostHint = hostAppName
+            ? `${hostAppName}（以及 Antigravity / Paseo / T3 Code）与辅助组件`
+            : "Antigravity / Paseo / T3 Code 与辅助组件";
+          parts.push(`⚠ 缺少 macOS 权限：${missing.join("、")}（请在「系统设置 → 隐私与安全性」为 ${hostHint}授权）`);
         }
         if (helperReconnecting) {
           parts.push("桌面辅助进程正在重连…");

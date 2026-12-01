@@ -125,12 +125,16 @@ export function parseAppsList(text) {
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return null;
-      const match = /^(.*?)\s+(?:—|--)\s+(.+?)\s+\[([^\]]*)\]$/u.exec(trimmed);
+      const dashMatch = /^(?:\d+\.\s+)?(.*?)\s+(?:—|--)\s+(.+?)\s+\[([^\]]*)\]$/u.exec(trimmed);
+      const parenMatch = !dashMatch
+        ? /^(?:\d+\.\s+)?(.*?)\s+\(([^)]+)\)\s+\[([^\]]*)\]$/u.exec(trimmed)
+        : null;
+      const match = dashMatch || parenMatch;
       if (!match) {
         return { displayName: trimmed, bundleId: trimmed, isRunning: false, isFrontmost: false };
       }
       const [, displayName, bundleId, rawFlags] = match;
-      const flags = rawFlags.split(/,\s*/);
+      const flags = rawFlags.split(/,\s*/).map((f) => f.trim().toLowerCase());
       return {
         displayName: displayName.trim(),
         bundleId: bundleId.trim(),

@@ -10,6 +10,7 @@ import {
   REPL_MAX_SOURCE_BYTES,
   SCRIPT_RUNNER_APP_PATH,
   SCRIPT_RUNNER_BIN_PATH,
+  isLocalHttpPreviewHost,
 } from "./constants.mjs";
 import { verifyNativeAppBundle } from "./native-distribution.mjs";
 import {
@@ -310,16 +311,19 @@ export class StrictReplSessionManager {
     }
   }
 
-  run(sessionId, params = {}, { signal = null } = {}) {
+  run(sessionId, params = {}, { signal = null, previewScope = null } = {}) {
     const session = this.#getOrCreateSession(sessionId);
+    const effectivePreviewScope = previewScope || params?.previewScope || null;
     const task = session.queue
       .catch(() => {})
-      .then(() => this.#runUnlocked(session, params, { signal }));
+      .then(() =>
+        this.#runUnlocked(session, params, { signal, previewScope: effectivePreviewScope })
+      );
     session.queue = task.catch(() => {});
     return task;
   }
 
-  async #runUnlocked(session, params = {}, { signal = null } = {}) {
+  async #runUnlocked(session, params = {}, { signal = null, previewScope = null } = {}) {
     if (process.env.AGY_CUA_JS === "off") {
       return {
         isError: true,
@@ -576,6 +580,7 @@ export class StrictReplSessionManager {
             parentOperation: operation,
             signal: operation.signal,
             isRepl: true,
+            previewScope,
           });
           if (raw?.isError) {
             const msgTxt = extractResultText(raw);
@@ -601,14 +606,24 @@ export class StrictReplSessionManager {
           }
           let initialStateText = "";
           if (args.initialState !== false) {
+            const allowLaunch = args.allow_launch === true || args.allowLaunch === true;
+            if (allowLaunch) {
+              callInFlightMutating = true;
+            }
             const stateRes = await this.#broker.executeToolCall(
               "get_app_state",
-              { app: reqApp, text_limit: "max", window_placement: "keep" },
+              {
+                app: reqApp,
+                text_limit: "max",
+                window_placement: "keep",
+                ...(allowLaunch ? { allow_launch: true } : {}),
+              },
               {
                 source: "ai-repl",
                 parentOperation: operation,
                 signal: operation.signal,
                 isRepl: true,
+                previewScope,
               }
             );
             if (stateRes?.isError) {
@@ -673,7 +688,9 @@ export class StrictReplSessionManager {
         }
 
         const { toolName, toolArgs } = buildBrokerToolCallForReplOp(op, args, handle.app);
-        callInFlightMutating = MUTATING_REPL_TOOLS.has(toolName);
+        callInFlightMutating =
+          MUTATING_REPL_TOOLS.has(toolName) ||
+          ((toolName === "get_app_state" || toolName === "query") && toolArgs?.allow_launch === true);
         if (timedOut || runAbort.signal.aborted || operation.signal.aborted) {
           replyErr(timedOut ? "TIMEOUT" : "CANCELLED", "REPL execution aborted before broker dispatch");
           return;
@@ -683,6 +700,7 @@ export class StrictReplSessionManager {
           parentOperation: operation,
           signal: operation.signal,
           isRepl: true,
+          previewScope,
         });
         const postMeta = this.#broker.registry.getMeta(handle.app);
         if (!handle.pid && postMeta?.pid) {
@@ -889,9 +907,10 @@ export class StrictReplSessionManager {
               if (collectedContent.length < 256) {
                 if (msg.item.type === "text") {
                   let textVal = String(msg.item.text ?? "");
-                  if (isCoreDocs && params?.host === "t3") {
-                    const replacement = params?.t3LiveUrl
-                      ? `[Computer Use 实时小窗](${params.t3LiveUrl})`
+                  if (isCoreDocs && isLocalHttpPreviewHost(params?.host)) {
+                    const liveUrl = params?.liveViewUrl || params?.t3LiveUrl || "";
+                    const replacement = liveUrl
+                      ? `[Computer Use 实时小窗](${liveUrl})`
                       : "the local HTTP live mini-window link";
                     textVal = textVal.replace(
                       "`[Computer Use 小窗](sidecar://computer-use-preview/)`",

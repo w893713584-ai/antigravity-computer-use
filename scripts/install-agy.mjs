@@ -57,8 +57,8 @@ async function main() {
   const helperRuntimePath = path.join(result.installDir, "native-runtime", "CUADesktopHelper.app");
   const helperBinPath = path.join(helperRuntimePath, "Contents", "MacOS", "CUADesktopHelper");
   console.log("\n[系统权限配置清单（系统设置 → 隐私与安全性）]");
-  console.log("  • 辅助功能 / 设备控制和数据访问 (Accessibility)：Antigravity.app（若在 T3 Code 中使用还需勾选 T3 Code (Beta).app / T3 Code.app）+ Open Computer Use.app + CUADesktopHelper.app");
-  console.log("  • 录屏与系统录音 (Screen Recording)：Open Computer Use.app + CUADesktopHelper.app（在 T3 Code 中使用建议同时勾选 T3 Code (Beta).app / T3 Code.app）");
+  console.log("  • 辅助功能 / 设备控制和数据访问 (Accessibility)：Antigravity.app（若在 Paseo / T3 Code 单独使用还需勾选 Paseo.app / T3 Code.app）+ Open Computer Use.app + CUADesktopHelper.app");
+  console.log("  • 录屏与系统录音 (Screen Recording)：Open Computer Use.app + CUADesktopHelper.app（在 Paseo / T3 Code 单独使用建议同时勾选 Paseo.app / T3 Code.app）");
   console.log("  • 输入监控 (Input Monitoring)：CUADesktopHelper.app");
   console.log(`  • CUADesktopHelper 路径（选「+」后按 ⌘⇧G 粘贴）：${helperRuntimePath}`);
   console.log("  * 若新版升级后某项权限开关看似已开但仍提示未授权，请先选中 CUADesktopHelper 点「−」移出后再点「+」重加一次。");

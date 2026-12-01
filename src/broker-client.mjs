@@ -8,7 +8,9 @@ import {
   BROKER_SOCKET_PATH,
   BROKER_SPAWN_LOCK_PATH,
   MAX_LINE_BUFFER_BYTES,
+  resolvePreviewScope,
   sanitizeHostEnv,
+  sanitizePreviewScope,
 } from "./constants.mjs";
 import { ComputerUseBrokerServer } from "./broker-sidecar.mjs";
 
@@ -22,8 +24,38 @@ const MISSING_DAEMON_ERR_RE = /ENOENT|ECONNREFUSED/i;
 function isMutatingRpc(method, params) {
   if (method === "repl/run" || method === "repl/reset") return true;
   if (method !== "tools/call") return false;
-  if (params?.name === "get_app_state" && params?.arguments?.allow_launch === true) return true;
+  if (
+    (params?.name === "get_app_state" || params?.name === "query") &&
+    params?.arguments?.allow_launch === true
+  ) {
+    return true;
+  }
   return !READ_ONLY_TOOLS.has(params?.name);
+}
+
+function describeRpcAction(method, params) {
+  if (method === "tools/call" && params?.name) {
+    return params?.arguments?.app ? `${params.name}(${params.arguments.app})` : String(params.name);
+  }
+  return String(method || "rpc");
+}
+
+function createWriteOutcomeUnknownError(rawErr, { method, params } = {}) {
+  if (rawErr?.code === "WRITE_OUTCOME_UNKNOWN" && rawErr?.deliveryState === "sent_unknown") {
+    return rawErr;
+  }
+  const rawMsg = rawErr instanceof Error ? rawErr.message : String(rawErr || "broker socket closed");
+  const label = describeRpcAction(method, params);
+  const err = new Error(
+    `[WRITE_OUTCOME_UNKNOWN] 动作请求 (${label}) 已发送至 Broker 后连接中断或超时，执行结果未知且无法判断能否安全重试；请先调用 get_app_state 检查界面状态后再决定下一步 (${rawMsg})`,
+    { cause: rawErr }
+  );
+  err.code = "WRITE_OUTCOME_UNKNOWN";
+  err.deliveryState = "sent_unknown";
+  err.dispatched = true;
+  err.fatal = true;
+  err.safeToRetry = false;
+  return err;
 }
 
 function isPidAlive(pid) {
@@ -75,6 +107,7 @@ export class BrokerRpcClient {
     brokerScriptPath = DEFAULT_BROKER_SCRIPT_PATH,
     lockPath = BROKER_SPAWN_LOCK_PATH,
     clientSessionId = crypto.randomUUID(),
+    previewScope = null,
   } = {}) {
     this.socketPath = socketPath;
     this.enableFallback = enableFallback;
@@ -83,14 +116,23 @@ export class BrokerRpcClient {
     this.brokerScriptPath = brokerScriptPath;
     this.lockPath = lockPath;
     this.clientSessionId = clientSessionId;
+    this.previewScope =
+      sanitizePreviewScope(previewScope || "") ||
+      resolvePreviewScope(process.env, this.clientSessionId) ||
+      this.clientSessionId;
     this.conn = null;
     this.connecting = null;
+    this.connectionEpoch = 0;
     this.nextId = 1;
     this.pending = new Map();
     this.buffer = "";
     this.bufBytes = 0;
     this.scanOffset = 0;
     this.fallbackBroker = null;
+  }
+
+  get isConnected() {
+    return Boolean(this.conn && !this.conn.destroyed && this.conn.writable);
   }
 
   #sendCancelNotification(requestId) {
@@ -215,6 +257,7 @@ export class BrokerRpcClient {
       socket.once("connect", () => {
         socket.removeListener("error", onError);
         this.conn = socket;
+        this.connectionEpoch += 1;
         this.buffer = "";
         this.bufBytes = 0;
         this.scanOffset = 0;
@@ -297,21 +340,26 @@ export class BrokerRpcClient {
         this.conn.destroy();
       } catch {}
       this.conn = null;
+      this.connectionEpoch += 1;
     }
     this.buffer = "";
     this.bufBytes = 0;
     this.scanOffset = 0;
     for (const entry of this.pending.values()) {
       if (entry.timer) clearTimeout(entry.timer);
-      const entryErr = new Error(err?.message || "broker socket closed", { cause: err });
-      if (err?.code) entryErr.code = err.code;
-      entryErr.dispatched = Boolean(entry.dispatched);
+      const rawErr = new Error(err?.message || "broker socket closed", { cause: err });
+      if (err?.code) rawErr.code = err.code;
+      rawErr.dispatched = Boolean(entry.dispatched);
+      const entryErr =
+        entry.mutating && entry.dispatched
+          ? createWriteOutcomeUnknownError(rawErr, { method: entry.method, params: entry.params })
+          : rawErr;
       entry.reject(entryErr);
     }
     this.pending.clear();
   }
 
-  async #sendOnce(method, params, timeoutMs, signal = null) {
+  async #sendOnce(method, params, timeoutMs, signal = null, { mutating = false } = {}) {
     if (signal?.aborted) {
       const abortErr = createAbortError();
       abortErr.dispatched = false;
@@ -352,13 +400,20 @@ export class BrokerRpcClient {
           reject(err);
         },
         dispatched: false,
+        mutating: Boolean(mutating),
+        method,
+        params,
         timer:
           timeoutMs > 0
             ? setTimeout(() => {
                 this.pending.delete(String(id));
                 this.#sendCancelNotification(id);
-                const timeoutErr = new Error(`Broker RPC ${method} timed out after ${timeoutMs}ms`);
-                timeoutErr.dispatched = Boolean(entry.dispatched);
+                const rawTimeoutErr = new Error(`Broker RPC ${method} timed out after ${timeoutMs}ms`);
+                rawTimeoutErr.dispatched = Boolean(entry.dispatched);
+                const timeoutErr =
+                  entry.mutating && entry.dispatched
+                    ? createWriteOutcomeUnknownError(rawTimeoutErr, { method, params })
+                    : rawTimeoutErr;
                 entry.reject(timeoutErr);
               }, timeoutMs)
             : null,
@@ -366,6 +421,10 @@ export class BrokerRpcClient {
       const onAbort = () => {
         const abortErr = createAbortError();
         abortErr.dispatched = Boolean(entry.dispatched);
+        if (entry.mutating && entry.dispatched) {
+          abortErr.deliveryState = "sent_unknown";
+          abortErr.safeToRetry = false;
+        }
         this.pending.delete(String(id));
         this.#sendCancelNotification(id);
         entry.reject(abortErr);
@@ -382,18 +441,25 @@ export class BrokerRpcClient {
           if (writeErr) {
             if (!this.pending.has(String(id))) return;
             this.pending.delete(String(id));
-            const localErr = new Error(writeErr?.message || "socket write failed", { cause: writeErr });
-            if (writeErr?.code) localErr.code = writeErr.code;
-            localErr.dispatched = true;
+            const rawLocalErr = new Error(writeErr?.message || "socket write failed", { cause: writeErr });
+            if (writeErr?.code) rawLocalErr.code = writeErr.code;
+            rawLocalErr.dispatched = true;
+            const localErr = entry.mutating
+              ? createWriteOutcomeUnknownError(rawLocalErr, { method, params })
+              : rawLocalErr;
             this.#teardown(writeErr, conn);
             entry.reject(localErr);
           }
         });
       } catch (syncErr) {
         this.pending.delete(String(id));
-        const localErr = new Error(syncErr?.message || "socket write failed", { cause: syncErr });
-        if (syncErr?.code) localErr.code = syncErr.code;
-        localErr.dispatched = Boolean(entry.dispatched);
+        const rawLocalErr = new Error(syncErr?.message || "socket write failed", { cause: syncErr });
+        if (syncErr?.code) rawLocalErr.code = syncErr.code;
+        rawLocalErr.dispatched = Boolean(entry.dispatched);
+        const localErr =
+          entry.mutating && entry.dispatched
+            ? createWriteOutcomeUnknownError(rawLocalErr, { method, params })
+            : rawLocalErr;
         this.#teardown(syncErr, conn);
         entry.reject(localErr);
       }
@@ -424,24 +490,40 @@ export class BrokerRpcClient {
       throw createAbortError();
     }
 
-    const effectiveParams =
-      (method === "repl/run" || method === "repl/reset") &&
-      params &&
-      typeof params === "object" &&
-      !params.clientSessionId
-        ? { ...params, clientSessionId: this.clientSessionId }
-        : params;
+    const isSessionScopedMethod =
+      method === "repl/run" ||
+      method === "repl/reset" ||
+      method === "tools/call" ||
+      method === "sidecar/info" ||
+      method === "state/get";
+    let effectiveParams = params;
+    if (isSessionScopedMethod && params && typeof params === "object" && !Array.isArray(params)) {
+      const hasExplicitScope =
+        typeof params.previewScope === "string" && Boolean(sanitizePreviewScope(params.previewScope));
+      const needsSessionId = !params.clientSessionId;
+      const needsPreviewScope = !hasExplicitScope && method !== "state/get";
+      if (needsSessionId || needsPreviewScope || hasExplicitScope) {
+        effectiveParams = {
+          ...params,
+          ...(needsSessionId ? { clientSessionId: this.clientSessionId } : {}),
+          ...(needsPreviewScope ? { previewScope: this.previewScope } : {}),
+          ...(method === "state/get" && !hasExplicitScope
+            ? { previewScope: this.previewScope, previewScopeImplicit: true }
+            : {}),
+        };
+      }
+    }
 
     const mutating = isMutatingRpc(method, effectiveParams);
     try {
-      return await this.#sendOnce(method, effectiveParams, timeoutMs, signal);
+      return await this.#sendOnce(method, effectiveParams, timeoutMs, signal, { mutating });
     } catch (err) {
       if (err?.aborted || signal?.aborted) {
         throw err?.aborted ? err : createAbortError();
       }
       // Never replay a mutating action if it was already written to the socket before disconnect!
       if (mutating && err?.dispatched) {
-        throw err;
+        throw createWriteOutcomeUnknownError(err, { method, params: effectiveParams });
       }
 
       const errSig = String(err?.code || err?.message || "");
@@ -456,13 +538,13 @@ export class BrokerRpcClient {
       }
 
       try {
-        return await this.#sendOnce(method, effectiveParams, timeoutMs, signal);
+        return await this.#sendOnce(method, effectiveParams, timeoutMs, signal, { mutating });
       } catch (retryErr) {
         if (retryErr?.aborted || signal?.aborted) {
           throw retryErr?.aborted ? retryErr : createAbortError();
         }
         if (mutating && retryErr?.dispatched) {
-          throw retryErr;
+          throw createWriteOutcomeUnknownError(retryErr, { method, params: effectiveParams });
         }
         if (
           this.enableFallback &&

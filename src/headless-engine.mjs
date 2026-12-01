@@ -125,6 +125,7 @@ export function normalizeSnapshotId(value) {
 export function sanitizeToolArgsForNative(args = {}, parsedRef = null) {
   const clean = { ...args };
   delete clean.snapshot_id;
+  delete clean.allow_launch;
   if (parsedRef?.hasElementRef) {
     clean.element_index =
       typeof args.element_index === "number" ? Number(parsedRef.rawIndex) : parsedRef.rawIndex;

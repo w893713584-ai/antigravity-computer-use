@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 
 import process from "node:process";
+import { isWriteOutcomeUnknown } from "./ax-bridge.mjs";
 import {
   SIDECAR_PILL_MARKDOWN,
-  buildT3OneTimePillHint,
   detectMcpHost,
+  getHostDisplayName,
+  isLocalHttpPreviewHost,
   isMainModule,
 } from "./constants.mjs";
 import { BrokerRpcClient } from "./broker-client.mjs";
 import { SNAPSHOT_REF_DOC } from "./headless-engine.mjs";
-import { ONE_TIME_PILL_HINT, runJsonRpcStdioServer } from "./jsonrpc-stdio.mjs";
+import { createLiveViewHintController, runJsonRpcStdioServer } from "./jsonrpc-stdio.mjs";
 
 const SHARED_OPERATING_RULES = `Operating rules:
 - Begin by calling \`get_app_state\` to observe the target app before acting in a new turn.
@@ -27,18 +29,28 @@ Live Side-Pane Mini-Window:
 
 ${SHARED_OPERATING_RULES}`;
 
-const T3_SERVER_INSTRUCTIONS = `Computer Use tools let you interact with macOS apps in the background WITHOUT bringing windows to the front or stealing user focus.
+export function buildLocalHttpServerInstructions(host = "t3") {
+  const hostName = getHostDisplayName(host);
+  return `Computer Use tools let you interact with macOS apps in the background WITHOUT bringing windows to the front or stealing user focus.
 
 Live Side-Pane Mini-Window:
-- A local live mini-window HTTP stream runs in the background. On the FIRST turn where you use Computer Use, include the local HTTP live mini-window link from the tool output once in your reply (do not emit \`sidecar://\` links in T3 Code).
+- A local live mini-window HTTP stream runs in the background. On the FIRST turn where you use Computer Use, include the local HTTP live mini-window link from the tool output once in your reply (do not emit \`sidecar://\` links in ${hostName}).
 
 ${SHARED_OPERATING_RULES}`;
+}
+
+const T3_SERVER_INSTRUCTIONS = buildLocalHttpServerInstructions("t3");
+
+export function getServerInstructions({ host = "antigravity" } = {}) {
+  return isLocalHttpPreviewHost(host)
+    ? buildLocalHttpServerInstructions(host)
+    : SERVER_INSTRUCTIONS;
+}
 
 export function getStaticFallbackTools({ host = "antigravity" } = {}) {
-  const pillSuffix =
-    host === "t3"
-      ? "\nSide-pane live view: include the local HTTP live mini-window link from the first tool result once in your reply."
-      : `\nSide-pane live view: include ${SIDECAR_PILL_MARKDOWN} once in your first reply using Computer Use so the user can open the right-hand live mini-window.`;
+  const pillSuffix = isLocalHttpPreviewHost(host)
+    ? "\nSide-pane live view: include the local HTTP live mini-window link from the first tool result once in your reply."
+    : `\nSide-pane live view: include ${SIDECAR_PILL_MARKDOWN} once in your first reply using Computer Use so the user can open the right-hand live mini-window.`;
   const refSuffix = `\n${SNAPSHOT_REF_DOC}`;
   return [
     {
@@ -60,6 +72,12 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
           max_tree_nodes: { type: "integer" },
           max_tree_depth: { type: "integer" },
           window_placement: { type: "string" },
+          allow_launch: {
+            type: "boolean",
+            default: false,
+            description:
+              "Launch the target app in the background if it is not running. Defaults to false (read-only observation).",
+          },
         },
       },
     },
@@ -77,6 +95,12 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
           limit: { type: "integer" },
           max_nodes: { type: "integer" },
           window_id: { type: "number" },
+          allow_launch: {
+            type: "boolean",
+            default: false,
+            description:
+              "Launch the target app in the background if it is not running. Defaults to false (only queries already-running apps).",
+          },
         },
       },
     },
@@ -248,14 +272,12 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
 
 export async function runMcpServer() {
   const broker = new BrokerRpcClient();
-  let cachedT3Hint = null;
+  const hintCtrl = createLiveViewHintController({ broker });
 
   runJsonRpcStdioServer({
     serverInfo: { name: "codex-style-computer-use", version: "1.1.6" },
     instructions: (_params, clientInfo) =>
-      detectMcpHost(process.env, clientInfo) === "t3"
-        ? T3_SERVER_INSTRUCTIONS
-        : SERVER_INSTRUCTIONS,
+      getServerInstructions({ host: detectMcpHost(process.env, clientInfo) }),
     onListTools: async (_params, _req, { clientInfo } = {}) => {
       const host = detectMcpHost(process.env, clientInfo);
       try {
@@ -266,7 +288,7 @@ export async function runMcpServer() {
       } catch {}
       return { tools: getStaticFallbackTools({ host }) };
     },
-    onCallTool: async (params, _req, { attachPillHint, signal, clientInfo }) => {
+    onCallTool: async (params, _req, { signal, clientInfo }) => {
       if (signal?.aborted) {
         return {
           isError: true,
@@ -274,23 +296,53 @@ export async function runMcpServer() {
         };
       }
       const host = detectMcpHost(process.env, clientInfo);
-      const rawResult = await broker.request(
-        "tools/call",
-        {
-          name: params.name,
-          arguments: params.arguments || {},
-          source: "ai",
-        },
-        { signal }
-      );
-      if (host === "t3") {
-        if (!cachedT3Hint && rawResult && !rawResult.isError) {
-          const info = await broker.request("sidecar/info", {}, { timeoutMs: 1500 }).catch(() => null);
-          cachedT3Hint = buildT3OneTimePillHint(info?.webPort, info?.uiToken);
+      let rawResult;
+      try {
+        rawResult = await broker.request(
+          "tools/call",
+          {
+            name: params.name,
+            arguments: params.arguments || {},
+            source: "ai",
+          },
+          { signal }
+        );
+      } catch (err) {
+        if (signal?.aborted || err?.aborted) {
+          return {
+            isError: true,
+            ...(err?.deliveryState === "sent_unknown"
+              ? { deliveryState: "sent_unknown", safeToRetry: false }
+              : {}),
+            content: [{ type: "text", text: "[CANCELLED] 请求已取消。" }],
+          };
         }
-        return attachPillHint(rawResult, cachedT3Hint || buildT3OneTimePillHint(0, ""));
+        if (isWriteOutcomeUnknown(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return {
+            isError: true,
+            code: "WRITE_OUTCOME_UNKNOWN",
+            deliveryState: "sent_unknown",
+            safeToRetry: false,
+            fatal: true,
+            content: [
+              {
+                type: "text",
+                text: `${msg}\n[Delivery: sent_unknown | ErrorCode: WRITE_OUTCOME_UNKNOWN | SafeToRetry: false]`,
+              },
+            ],
+          };
+        }
+        throw err;
       }
-      return attachPillHint(rawResult, ONE_TIME_PILL_HINT);
+
+      if (!rawResult || rawResult.isError) {
+        return rawResult;
+      }
+      const info = isLocalHttpPreviewHost(host)
+        ? await hintCtrl.resolveSidecarInfo({ host, signal })
+        : null;
+      return hintCtrl.attachHint(rawResult, { host, info });
     },
     onClose: () => broker.close(),
   });

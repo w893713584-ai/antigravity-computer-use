@@ -1,0 +1,835 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import path from "node:path";
+import test from "node:test";
+
+import { BrokerRpcClient } from "../src/broker-client.mjs";
+import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
+import {
+  PROJECT_ROOT,
+  REPL_MAX_RESULT_BYTES,
+  SIDECAR_PILL_MARKDOWN,
+  UI_HTML_PATH,
+  buildLocalHttpOneTimePillHint,
+  detectBrokerHostContext,
+  detectMcpHost,
+  formatLocalHttpLiveViewUrl,
+  isLocalHttpPreviewHost,
+  resolvePreviewScope,
+} from "../src/constants.mjs";
+import { getServerInstructions, getStaticFallbackTools } from "../src/mcp-server.mjs";
+import {
+  getReplServerInstructions,
+  getReplToolDefinitions,
+  truncateMcpResultTo256KiB,
+} from "../src/repl-schema.mjs";
+import { installCodexComputerUse } from "../scripts/installer-lib.mjs";
+import { runPermissionGuide } from "../scripts/open-permissions.mjs";
+
+function makeShortTmpDir(prefix = "cua-d8-") {
+  return mkdtempSync(path.join("/tmp", prefix));
+}
+
+function makeMiniJpeg(markerByte = 0x11) {
+  return Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x03, 0x20, 0x05, 0x00, 0x01, 0x01, markerByte, 0x00,
+    0xff, 0xd9,
+  ]).toString("base64");
+}
+
+function startStdioMcpProcess(scriptRelPath, env = {}) {
+  const child = spawn(process.execPath, [path.join(PROJECT_ROOT, scriptRelPath)], {
+    env: { ...process.env, ...env },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let buf = "";
+  const waiters = new Map();
+  const responses = [];
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buf += chunk;
+    for (;;) {
+      const nl = buf.indexOf("\n");
+      if (nl < 0) break;
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const msg = JSON.parse(line);
+      responses.push(msg);
+      const w = waiters.get(String(msg.id));
+      if (w) {
+        waiters.delete(String(msg.id));
+        clearTimeout(w.timer);
+        w.resolve(msg);
+      }
+    }
+  });
+  let nextId = 1;
+  const call = (method, params = {}, timeoutMs = 8000) => {
+    const id = nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiters.delete(String(id));
+        reject(new Error(`MCP stdio ${method} (id=${id}) timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      waiters.set(String(id), { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  };
+  const close = async () => {
+    try {
+      child.stdin.end();
+    } catch {}
+    await new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) return resolve();
+      const t = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        resolve();
+      }, 1500);
+      child.once("exit", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+  };
+  return { child, call, close, responses };
+}
+
+function createFakeUdsBroker(socketPath, handler) {
+  const sockets = new Set();
+  const server = net.createServer((conn) => {
+    sockets.add(conn);
+    conn.setEncoding("utf8");
+    let buf = "";
+    conn.on("close", () => sockets.delete(conn));
+    conn.on("data", (chunk) => {
+      buf += chunk;
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        Promise.resolve(handler(msg, conn)).then((res) => {
+          if (res === undefined || msg.id === undefined) return;
+          if (!conn.destroyed && conn.writable) {
+            conn.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, ...res })}\n`);
+          }
+        });
+      }
+    });
+  });
+  return {
+    server,
+    async start() {
+      rmSync(socketPath, { force: true });
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(socketPath, resolve);
+      });
+    },
+    destroyAllClients() {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {}
+      }
+      sockets.clear();
+    },
+    async close() {
+      this.destroyAllClients();
+      await new Promise((resolve) => server.close(() => resolve()));
+      rmSync(socketPath, { force: true });
+    },
+  };
+}
+
+function openSseStream(urlStr) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = http.get(
+      { hostname: u.hostname, port: u.port, path: `${u.pathname}${u.search}` },
+      (res) => {
+        const events = [];
+        let buf = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          buf += chunk;
+          for (;;) {
+            const sep = buf.indexOf("\n\n");
+            if (sep < 0) break;
+            const block = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+            let event = "message";
+            let data = "";
+            for (const line of block.split("\n")) {
+              if (line.startsWith("event:")) event = line.slice(6).trim();
+              else if (line.startsWith("data:")) data += line.slice(5).trim();
+            }
+            if (data) {
+              try {
+                events.push({ event, data: JSON.parse(data) });
+              } catch {
+                events.push({ event, data });
+              }
+            }
+          }
+        });
+        resolve({
+          statusCode: res.statusCode,
+          events,
+          close() {
+            try {
+              req.destroy();
+              res.destroy();
+            } catch {}
+          },
+        });
+      }
+    );
+    req.on("error", reject);
+  });
+}
+
+test("Defect #1 & #2 & #3: Paseo host detection, local HTTP preview instructions/tools, host TCC context, and installer GEMINI.md preservation", async () => {
+  // #1: Paseo host detection across env vars, bundle ID, XPC service, clientInfo, explicit override
+  assert.equal(detectMcpHost({ AGY_CUA_HOST: "paseo" }), "paseo");
+  assert.equal(detectMcpHost({ PASEO_AGENT_ID: "agent-123" }), "paseo");
+  assert.equal(detectMcpHost({ PASEO_HOME: "/Users/test/.paseo" }), "paseo");
+  assert.equal(detectMcpHost({ PASEO_WORKSPACE_ID: "ws-1" }), "paseo");
+  assert.equal(detectMcpHost({ __CFBundleIdentifier: "sh.paseo.desktop" }), "paseo");
+  assert.equal(
+    detectMcpHost({ XPC_SERVICE_NAME: "application.sh.paseo.desktop.12345" }),
+    "paseo"
+  );
+  assert.equal(detectMcpHost({}, { name: "paseo-desktop" }), "paseo");
+  assert.equal(isLocalHttpPreviewHost("paseo"), true);
+  assert.equal(isLocalHttpPreviewHost("t3"), true);
+  assert.equal(isLocalHttpPreviewHost("antigravity"), false);
+
+  // Scoped URL & hint formatting
+  const scope = resolvePreviewScope({ PASEO_AGENT_ID: "agent-xyz" }, "fallback-id");
+  assert.equal(scope, "paseo:agent-xyz");
+  const paseoUrl = formatLocalHttpLiveViewUrl(60111, "tok_paseo", scope);
+  assert.equal(paseoUrl, "http://127.0.0.1:60111/?token=tok_paseo&scope=paseo%3Aagent-xyz");
+  const paseoHint = buildLocalHttpOneTimePillHint(60111, "tok_paseo", {
+    host: "paseo",
+    previewScope: scope,
+  });
+  assert.match(paseoHint, /in Paseo/);
+  assert.ok(paseoHint.includes(paseoUrl));
+  assert.equal(paseoHint.includes("sidecar://"), false);
+
+  // Instructions and tool descriptions must never emit sidecar:// for Paseo
+  const mcpInst = getServerInstructions({ host: "paseo" });
+  assert.match(mcpInst, /in Paseo/);
+  assert.equal(mcpInst.includes(SIDECAR_PILL_MARKDOWN), false);
+  const replInst = getReplServerInstructions({ host: "paseo" });
+  assert.match(replInst, /in Paseo/);
+  assert.equal(replInst.includes(SIDECAR_PILL_MARKDOWN), false);
+  const fallbackTools = getStaticFallbackTools({ host: "paseo" });
+  assert.equal(fallbackTools.some((t) => t.description.includes("sidecar://")), false);
+  const replTools = getReplToolDefinitions({ host: "paseo" });
+  assert.equal(replTools.some((t) => t.description.includes("sidecar://")), false);
+
+  // #2: Broker host TCC context & permission guide/UI Paseo coverage
+  const paseoHostCtx = detectBrokerHostContext({ PASEO_AGENT_ID: "agent-1" });
+  assert.equal(paseoHostCtx.host, "paseo");
+  assert.equal(paseoHostCtx.hostAppName, "Paseo.app");
+  assert.equal(paseoHostCtx.standalone, true);
+
+  const uiHtml = readFileSync(UI_HTML_PATH, "utf8");
+  assert.match(uiHtml, /Paseo/);
+  assert.match(uiHtml, /previewScope/);
+
+  const tmpDir = makeShortTmpDir("cua-perm-paseo-");
+  try {
+    const helperApp = path.join(tmpDir, "CUADesktopHelper.app");
+    const helperBinDir = path.join(helperApp, "Contents", "MacOS");
+    mkdirSync(helperBinDir, { recursive: true });
+    writeFileSync(path.join(helperBinDir, "CUADesktopHelper"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const logs = [];
+    await runPermissionGuide({
+      platform: "darwin",
+      helperAppPath: helperApp,
+      register: false,
+      open: false,
+      paseoInstalled: true,
+      env: { PASEO_AGENT_ID: "agent-1" },
+      log: (line) => logs.push(String(line)),
+      execFileAsyncFn: async () => ({
+        stdout: JSON.stringify({
+          ok: true,
+          accessibility: true,
+          screenRecording: true,
+          inputMonitoring: false,
+        }),
+      }),
+    });
+    assert.ok(
+      logs.some((l) => l.includes("Paseo.app")),
+      "permissions:guide must remind Paseo users about Paseo.app TCC permissions"
+    );
+
+    // #3: Installer preserves Paseo / T3 local HTTP rule in ~/.gemini/config/GEMINI.md
+    const fakeHome = path.join(tmpDir, "home");
+    const geminiCfg = path.join(fakeHome, ".gemini", "config");
+    const fakeInstallDir = path.join(fakeHome, ".gemini", "codex-style-computer-use");
+    const fakeOcuBinDir = path.join(
+      fakeInstallDir,
+      "node_modules",
+      "open-computer-use",
+      "dist",
+      "Open Computer Use.app",
+      "Contents",
+      "MacOS"
+    );
+    mkdirSync(geminiCfg, { recursive: true });
+    mkdirSync(fakeOcuBinDir, { recursive: true });
+    writeFileSync(path.join(fakeOcuBinDir, "OpenComputerUse"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    writeFileSync(
+      path.join(geminiCfg, "GEMINI.md"),
+      "<!-- BEGIN CODEX-STYLE-COMPUTER-USE -->\nold block\n<!-- END CODEX-STYLE-COMPUTER-USE -->\n"
+    );
+    await installCodexComputerUse({
+      sourceRoot: PROJECT_ROOT,
+      homeDir: fakeHome,
+      installDir: fakeInstallDir,
+      skipDoctor: true,
+      skipProcessKill: true,
+      skipNativeSelfTest: true,
+      liveRpcFn: async () => false,
+      log: () => {},
+    });
+    const installedGeminiMd = readFileSync(path.join(geminiCfg, "GEMINI.md"), "utf8");
+    assert.match(installedGeminiMd, /Paseo \/ T3 Code/);
+    assert.match(installedGeminiMd, /本地 HTTP 实时小窗链接/);
+    assert.match(installedGeminiMd, /sidecar:\/\/computer-use-preview\//);
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Defect #4 & #8: sidecar/info failure recovery, broker restart port/token refresh, and oversized 256KiB first JS result preserves pill link", async () => {
+  // Unit-level 256 KiB truncation preservation check
+  const bigText = "A".repeat(REPL_MAX_RESULT_BYTES + 20_000);
+  const pillText = buildLocalHttpOneTimePillHint(60111, "tok1", {
+    host: "paseo",
+    previewScope: "paseo:a1",
+  });
+  const clamped = truncateMcpResultTo256KiB(
+    { isError: false, content: [{ type: "text", text: bigText }] },
+    REPL_MAX_RESULT_BYTES,
+    { pinnedTailItems: [{ type: "text", text: pillText }] }
+  );
+  assert.ok(Buffer.byteLength(JSON.stringify(clamped), "utf8") <= REPL_MAX_RESULT_BYTES);
+  assert.ok(
+    clamped.content.some((c) => c.type === "text" && c.text.includes(pillText)),
+    "Pinned one-time pill hint MUST survive 256 KiB truncation"
+  );
+
+  // End-to-end stdio test against fake broker for BOTH mcp-server.mjs and mcp-repl-server.mjs
+  const dir = makeShortTmpDir("cua-d48-");
+  const sockPath = path.join(dir, "broker.sock");
+  let sidecarFailFirst = true;
+  let currentWebPort = 61001;
+  let currentToken = "tok-v1";
+  let currentBootId = "boot-1";
+  const seenLiveUrlsInRepl = [];
+
+  let broker = createFakeUdsBroker(sockPath, async (msg) => {
+    if (msg.method === "sidecar/info") {
+      if (sidecarFailFirst) {
+        sidecarFailFirst = false;
+        return { error: { code: -32000, message: "simulated cold-start busy" } };
+      }
+      return {
+        result: {
+          webPort: currentWebPort,
+          uiToken: currentToken,
+          brokerBootId: currentBootId,
+          previewScope: msg.params?.previewScope || "scope-test",
+        },
+      };
+    }
+    if (msg.method === "tools/call") {
+      return {
+        result: {
+          isError: false,
+          content: [{ type: "text", text: `ok:${msg.params?.name}` }],
+        },
+      };
+    }
+    if (msg.method === "repl/run") {
+      if (msg.params?.liveViewUrl || msg.params?.t3LiveUrl) {
+        seenLiveUrlsInRepl.push(msg.params.liveViewUrl || msg.params.t3LiveUrl);
+      }
+      const huge = msg.params?.code === "HUGE";
+      return {
+        result: {
+          isError: false,
+          content: [{ type: "text", text: huge ? "X".repeat(REPL_MAX_RESULT_BYTES + 16_000) : "ok:js" }],
+        },
+      };
+    }
+    return { result: { ok: true } };
+  });
+
+  await broker.start();
+
+  const mcp = startStdioMcpProcess("src/mcp-server.mjs", {
+    AGY_CUA_BROKER_SOCK: sockPath,
+    AGY_CUA_HOST: "paseo",
+    AGY_CUA_PREVIEW_SCOPE: "paseo:sess1",
+  });
+  const repl = startStdioMcpProcess("src/mcp-repl-server.mjs", {
+    AGY_CUA_BROKER_SOCK: sockPath,
+    AGY_CUA_HOST: "paseo",
+    AGY_CUA_PREVIEW_SCOPE: "paseo:sess1",
+  });
+
+  try {
+    await mcp.call("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "paseo" } });
+    await repl.call("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "paseo" } });
+
+    // 1. Structured MCP: Call 1 sidecar/info fails -> gets fallback WITHOUT locking cache
+    const mcpCall1 = await mcp.call("tools/call", { name: "list_apps", arguments: {} });
+    const text1 = mcpCall1.result.content.map((c) => c.text).join("\n");
+    assert.match(text1, /running in Paseo background mode/);
+    assert.equal(text1.includes("sidecar://"), false);
+
+    // 2. Structured MCP: Call 2 sidecar/info succeeds -> BACKFILLS the real Paseo HTTP URL!
+    const mcpCall2 = await mcp.call("tools/call", { name: "list_apps", arguments: {} });
+    const text2 = mcpCall2.result.content.map((c) => c.text).join("\n");
+    assert.ok(
+      text2.includes("http://127.0.0.1:61001/?token=tok-v1&scope=paseo%3Asess1"),
+      `Expected backfilled URL on call 2, got: ${text2}`
+    );
+
+    // 3. Structured MCP: Call 3 on same broker -> does NOT repeat URL
+    const mcpCall3 = await mcp.call("tools/call", { name: "list_apps", arguments: {} });
+    const text3 = mcpCall3.result.content.map((c) => c.text).join("\n");
+    assert.equal(text3.includes("http://127.0.0.1:61001/"), false);
+
+    // 4. REPL MCP: First JS call has pre-run sidecar/info failure AND returns >256 KiB output ->
+    //    post-run sidecar/info recovery MUST fetch URL AND preserve it inside 256 KiB!
+    sidecarFailFirst = true;
+    const replHuge = await repl.call("tools/call", { name: "js", arguments: { code: "HUGE" } });
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(replHuge.result), "utf8") <= REPL_MAX_RESULT_BYTES,
+      "Oversized JS result must still respect 256 KiB limit"
+    );
+    const replHugeText = replHuge.result.content.map((c) => c.text).join("\n");
+    assert.ok(
+      replHugeText.includes("http://127.0.0.1:61001/?token=tok-v1&scope=paseo%3Asess1"),
+      `Expected live link to survive 256 KiB truncation, got tail: ${replHugeText.slice(-300)}`
+    );
+
+    // 5. Simulate broker restart on a NEW webPort & uiToken!
+    currentWebPort = 62002;
+    currentToken = "tok-v2";
+    currentBootId = "boot-2";
+    broker.destroyAllClients();
+    await new Promise((r) => setTimeout(r, 80));
+
+    // Both MCP servers must refresh cache and emit the NEW URL (and REPL must pass NEW URL to repl/run!)
+    const mcpAfterRestart = await mcp.call("tools/call", { name: "list_apps", arguments: {} });
+    const mcpRestartText = mcpAfterRestart.result.content.map((c) => c.text).join("\n");
+    assert.ok(
+      mcpRestartText.includes("http://127.0.0.1:62002/?token=tok-v2&scope=paseo%3Asess1"),
+      `Expected refreshed URL after broker restart in mcp-server, got: ${mcpRestartText}`
+    );
+
+    const replAfterRestart = await repl.call("tools/call", { name: "js", arguments: { code: "OK" } });
+    const replRestartText = replAfterRestart.result.content.map((c) => c.text).join("\n");
+    assert.ok(
+      replRestartText.includes("http://127.0.0.1:62002/?token=tok-v2&scope=paseo%3Asess1"),
+      `Expected refreshed URL after broker restart in mcp-repl-server, got: ${replRestartText}`
+    );
+    assert.equal(
+      seenLiveUrlsInRepl[seenLiveUrlsInRepl.length - 1],
+      "http://127.0.0.1:62002/?token=tok-v2&scope=paseo%3Asess1",
+      "mcp-repl-server must pass refreshed liveViewUrl to repl/run after broker restart"
+    );
+  } finally {
+    await mcp.close();
+    await repl.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Defect #5: Two concurrent sessions maintain isolated mini-window preview targets, frames, and SSE streams", async () => {
+  const dir = makeShortTmpDir("cua-d5-");
+  const sockPath = path.join(dir, "broker.sock");
+  const token = "scope-secret-token";
+  const jpegA = makeMiniJpeg(0x11);
+  const jpegB = makeMiniJpeg(0x22);
+
+  const peer = {
+    agentInstanceId: "fake-peer-scope",
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps", description: "List apps", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "get_app_state",
+            description: "Get app state",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+          {
+            name: "query",
+            description: "Query AX",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+        ],
+      };
+    },
+    async callTool(name, args = {}) {
+      if (name === "list_apps") {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: "AppAlpha — com.example.alpha [running]\nAppBeta — com.example.beta [running]",
+            },
+          ],
+        };
+      }
+      if (name === "get_app_state") {
+        const isA = String(args.app || "").includes("alpha");
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: isA
+                ? `App=com.example.alpha (pid ${process.pid})\nWindow: "Alpha Window", App: AppAlpha.\n\t1 button A`
+                : `App=com.example.beta (pid ${process.pid})\nWindow: "Beta Window", App: AppBeta.\n\t1 button B`,
+            },
+            { type: "image", mimeType: "image/jpeg", data: isA ? jpegA : jpegB },
+          ],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: token,
+    socketPath: sockPath,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    axBridge: { enabled: false, setSyntheticEventTag() {}, close: async () => {} },
+    desktopHelperClient: null,
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+  });
+
+  const { webPort } = await broker.start();
+  const clientA = new BrokerRpcClient({
+    socketPath: sockPath,
+    autoSpawn: false,
+    previewScope: "paseo:session-A",
+  });
+  const clientB = new BrokerRpcClient({
+    socketPath: sockPath,
+    autoSpawn: false,
+    previewScope: "paseo:session-B",
+  });
+
+  let sseA = null;
+  let sseB = null;
+  try {
+    sseA = await openSseStream(
+      `http://127.0.0.1:${webPort}/api/events?token=${token}&scope=${encodeURIComponent("paseo:session-A")}`
+    );
+    sseB = await openSseStream(
+      `http://127.0.0.1:${webPort}/api/events?token=${token}&scope=${encodeURIComponent("paseo:session-B")}`
+    );
+
+    // Session A observes AppAlpha
+    const resA = await clientA.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.example.alpha" },
+      source: "ai",
+    });
+    assert.equal(resA.isError, false);
+
+    // Session B observes AppBeta
+    const resB = await clientB.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.example.beta" },
+      source: "ai",
+    });
+    assert.equal(resB.isError, false);
+
+    await new Promise((r) => setTimeout(r, 80));
+
+    // HTTP /api/state?scope=... must remain completely isolated!
+    const stateAHttp = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Asession-A`)
+    ).json();
+    const stateBHttp = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Asession-B`)
+    ).json();
+    assert.equal(stateAHttp.activeApp, "com.example.alpha");
+    assert.equal(stateAHttp.windowTitle, "Alpha Window");
+    assert.equal(stateBHttp.activeApp, "com.example.beta");
+    assert.equal(stateBHttp.windowTitle, "Beta Window");
+
+    // UDS RPC state/get must also reflect each client's own preview scope!
+    const stateARpc = await clientA.request("state/get", {});
+    const stateBRpc = await clientB.request("state/get", {});
+    assert.equal(stateARpc.activeApp, "com.example.alpha");
+    assert.equal(stateBRpc.activeApp, "com.example.beta");
+
+    // HTTP /api/frame.jpg?scope=... must serve each session's own JPEG bytes!
+    const frameA = Buffer.from(
+      await (
+        await fetch(`http://127.0.0.1:${webPort}/api/frame.jpg?token=${token}&scope=paseo%3Asession-A`)
+      ).arrayBuffer()
+    );
+    const frameB = Buffer.from(
+      await (
+        await fetch(`http://127.0.0.1:${webPort}/api/frame.jpg?token=${token}&scope=paseo%3Asession-B`)
+      ).arrayBuffer()
+    );
+    assert.deepEqual(frameA, Buffer.from(jpegA, "base64"));
+    assert.deepEqual(frameB, Buffer.from(jpegB, "base64"));
+
+    // Session A's SSE stream must NEVER receive Session B's activeApp!
+    const leakedToA = sseA.events.filter(
+      (e) =>
+        (e.event === "state" && e.data?.activeApp === "com.example.beta") ||
+        (e.event === "action" && e.data?.targetApp === "com.example.beta")
+    );
+    assert.deepEqual(leakedToA, [], "Session B state/action events must NEVER leak into Session A SSE");
+  } finally {
+    sseA?.close();
+    sseB?.close();
+    await clientA.close();
+    await clientB.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Defect #6: Observational get_app_state and query never launch stopped apps when allow_launch is false or omitted", async () => {
+  const dir = makeShortTmpDir("cua-d6-");
+  const sockPath = path.join(dir, "broker.sock");
+  const peerCalls = [];
+
+  const peer = {
+    agentInstanceId: "fake-peer-d6",
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps", description: "List apps", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "get_app_state",
+            description: "Get app state",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+          {
+            name: "query",
+            description: "Query AX",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+        ],
+      };
+    },
+    async callTool(name, args = {}) {
+      peerCalls.push({ name, args });
+      if (name === "list_apps") {
+        return {
+          isError: false,
+          content: [{ type: "text", text: "Finder — com.apple.finder [running]" }],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: '{"matches":[]}' }] };
+    },
+    close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "d6-tok",
+    socketPath: sockPath,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    axBridge: { enabled: false, setSyntheticEventTag() {}, close: async () => {} },
+    desktopHelperClient: null,
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+  });
+
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sockPath, autoSpawn: false });
+
+  try {
+    // 1. tools/list advertises allow_launch (default false) on get_app_state & query
+    const toolsList = await client.request("tools/list", { host: "paseo" });
+    const getAppStateTool = toolsList.tools.find((t) => t.name === "get_app_state");
+    const queryTool = toolsList.tools.find((t) => t.name === "query");
+    assert.equal(getAppStateTool.inputSchema.properties.allow_launch.default, false);
+    assert.equal(queryTool.inputSchema.properties.allow_launch.default, false);
+    assert.equal(getAppStateTool.description.includes("sidecar://"), false);
+
+    // 2. get_app_state with allow_launch: false on stopped app -> returns error immediately, never calls peer get_app_state
+    const r1 = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.nonexistent.NotRunningApp", allow_launch: false },
+      source: "ai",
+    });
+    assert.equal(r1.isError, true);
+    assert.match(r1.content[0].text, /not running/i);
+
+    // 3. get_app_state with omitted allow_launch on stopped app -> also read-only, never launches
+    const r2 = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.nonexistent.NotRunningApp" },
+      source: "ai",
+    });
+    assert.equal(r2.isError, true);
+    assert.match(r2.content[0].text, /not running/i);
+
+    // 4. query with allow_launch: false and omitted on stopped app -> never launches, never calls peer query
+    const r3 = await client.request("tools/call", {
+      name: "query",
+      arguments: { app: "com.nonexistent.NotRunningApp", text: "OK", allow_launch: false },
+      source: "ai",
+    });
+    assert.equal(r3.isError, true);
+    assert.match(r3.content[0].text, /not running/i);
+
+    const r4 = await client.request("tools/call", {
+      name: "query",
+      arguments: { app: "com.nonexistent.NotRunningApp", text: "OK" },
+      source: "ai",
+    });
+    assert.equal(r4.isError, true);
+    assert.match(r4.content[0].text, /not running/i);
+
+    // Only list_apps checks should have hit actionPeer — zero get_app_state / query dispatches!
+    assert.equal(
+      peerCalls.some((c) => c.name === "get_app_state" || c.name === "query"),
+      false,
+      `Expected no get_app_state/query dispatch to native peer when app is stopped, saw: ${JSON.stringify(peerCalls)}`
+    );
+
+    // 5. Running app with allow_launch: false strips allow_launch before hitting native peer
+    await client.request("tools/call", {
+      name: "query",
+      arguments: { app: "com.apple.finder", text: "Go", allow_launch: false },
+      source: "ai",
+    });
+    const lastQueryCall = peerCalls.filter((c) => c.name === "query").pop();
+    assert.ok(lastQueryCall);
+    assert.equal("allow_launch" in lastQueryCall.args, false);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Defect #7: Disconnect after mutating click or js dispatch marks WRITE_OUTCOME_UNKNOWN / sent_unknown without replaying", async () => {
+  const dir = makeShortTmpDir("cua-d7-");
+  const sockPath = path.join(dir, "broker.sock");
+  let clickCount = 0;
+  let jsCount = 0;
+
+  const broker = createFakeUdsBroker(sockPath, (msg, conn) => {
+    if (msg.method === "sidecar/info") {
+      return { result: { webPort: 61234, uiToken: "tok" } };
+    }
+    if (msg.method === "tools/call" && msg.params?.name === "click") {
+      clickCount += 1;
+      // Drop connection AFTER receiving the mutating request
+      conn.destroy();
+      return undefined;
+    }
+    if (msg.method === "repl/run") {
+      jsCount += 1;
+      conn.destroy();
+      return undefined;
+    }
+    return { result: { ok: true } };
+  });
+  await broker.start();
+
+  // Direct BrokerRpcClient check
+  const directClient = new BrokerRpcClient({ socketPath: sockPath, autoSpawn: false });
+  const mcp = startStdioMcpProcess("src/mcp-server.mjs", {
+    AGY_CUA_BROKER_SOCK: sockPath,
+    AGY_CUA_HOST: "paseo",
+  });
+  const repl = startStdioMcpProcess("src/mcp-repl-server.mjs", {
+    AGY_CUA_BROKER_SOCK: sockPath,
+    AGY_CUA_HOST: "paseo",
+  });
+
+  try {
+    await assert.rejects(
+      () =>
+        directClient.request("tools/call", {
+          name: "click",
+          arguments: { app: "com.apple.finder", x: 10, y: 10 },
+          source: "ai",
+        }),
+      (err) =>
+        err?.code === "WRITE_OUTCOME_UNKNOWN" &&
+        err?.deliveryState === "sent_unknown" &&
+        err?.dispatched === true &&
+        err?.safeToRetry === false &&
+        /WRITE_OUTCOME_UNKNOWN/.test(err.message)
+    );
+    assert.equal(clickCount, 1, "Dispatched mutating click must NEVER replay on disconnect");
+
+    // Structured MCP stdio server must return structured WRITE_OUTCOME_UNKNOWN error result
+    await mcp.call("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "paseo" } });
+    const mcpClickRes = await mcp.call("tools/call", {
+      name: "click",
+      arguments: { app: "com.apple.finder", x: 10, y: 10 },
+    });
+    assert.equal(clickCount, 2, "MCP click must be dispatched once without replay");
+    assert.equal(mcpClickRes.result?.isError, true);
+    assert.equal(mcpClickRes.result?.code, "WRITE_OUTCOME_UNKNOWN");
+    assert.equal(mcpClickRes.result?.deliveryState, "sent_unknown");
+    assert.equal(mcpClickRes.result?.safeToRetry, false);
+    assert.match(mcpClickRes.result.content[0].text, /WRITE_OUTCOME_UNKNOWN/);
+    assert.match(mcpClickRes.result.content[0].text, /sent_unknown/);
+
+    // REPL MCP stdio server must return structured WRITE_OUTCOME_UNKNOWN error result
+    await repl.call("initialize", { protocolVersion: "2025-06-18", clientInfo: { name: "paseo" } });
+    const replJsRes = await repl.call("tools/call", {
+      name: "js",
+      arguments: { code: "await cua.listApps()" },
+    });
+    assert.equal(jsCount, 1, "MCP js must be dispatched once without replay");
+    assert.equal(replJsRes.result?.isError, true);
+    assert.equal(replJsRes.result?.code, "WRITE_OUTCOME_UNKNOWN");
+    assert.equal(replJsRes.result?.deliveryState, "sent_unknown");
+    assert.equal(replJsRes.result?.safeToRetry, false);
+    assert.match(replJsRes.result.content[0].text, /WRITE_OUTCOME_UNKNOWN/);
+    assert.match(replJsRes.result.content[0].text, /sent_unknown/);
+  } finally {
+    await directClient.close();
+    await mcp.close();
+    await repl.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

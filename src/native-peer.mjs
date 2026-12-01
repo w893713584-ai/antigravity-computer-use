@@ -15,7 +15,10 @@ let nextPeerNamespaceSeq = 1;
 function isReadOnlyMcpRequest(method, params) {
   if (method === "tools/list" || method === "ping") return true;
   if (method === "tools/call" && READ_ONLY_TOOLS.has(params?.name)) {
-    if (params?.name === "get_app_state" && params?.arguments?.allow_launch === true) {
+    if (
+      (params?.name === "get_app_state" || params?.name === "query") &&
+      params?.arguments?.allow_launch === true
+    ) {
       return false;
     }
     return true;
