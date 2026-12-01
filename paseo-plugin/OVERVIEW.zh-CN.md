@@ -1,0 +1,24 @@
+# 后台无感 Computer Use
+
+在 Paseo 中提供 macOS 后台无感桌面自动化控制与按会话隔离的实时小窗预览面板，让 Agent 可以在后台观察与操作目标应用窗口，不置顶窗口、不抢占用户焦点。
+
+## 工作方式
+
+插件通过本机 Unix Domain Socket（`~/.config/ocu/agy-cua.sock`）和回环地址（`127.0.0.1`）连接本地 `codex-style-computer-use` Broker。每个 Paseo 会话都会分配独立的预览作用域（`paseo:<agentId>`），避免多个并发会话的小窗画面互相串扰。
+
+在每个 Agent 的 **Computer Use** 面板中，可以查看当前会话对应的实时小窗、随时暂停或恢复 AI 桌面操作、按需启动本地 Broker，并一键打开 macOS 隐私与安全性设置页排查权限。
+
+在插件设置中开启自动 MCP 注入后，`agent.open.before` 钩子会为匹配到的交互式 Agent 注入本地 stdio `mcp-server.mjs`（以及可选的沙盒 JS REPL `mcp-repl-server.mjs`），自动传递 `AGY_CUA_HOST=paseo` 与 `AGY_CUA_PREVIEW_SCOPE=paseo:<agentId>`。
+
+## 环境准备
+
+- 宿主机需为 macOS 14（Sonoma）及以上版本，且 Paseo 版本不低于 0.18.2。
+- 需按仓库 README 提前准备好本地 `open-computer-use` 原生运行库（`Open Computer Use.app`）；插件运行期间不会自动下载或安装任何外部软件。
+- 在 macOS「系统设置 → 隐私与安全性」中为 `Paseo.app` 与 `Open Computer Use.app` 授予**辅助功能**与**录屏与系统录音**权限（若使用增强型人工接管传感器，还需为 `CUADesktopHelper.app` 授予**辅助功能**、**录屏与系统录音**及**输入监控**权限）。
+- 自动 MCP 注入默认关闭，以免与用户已手动配置的 MCP 服务冲突；需要为 Claude、Codex、OpenCode 等自动注入时，可在 **设置 → 插件 → Computer Use** 中按需开启。
+
+## 功能、数据流向与限制
+
+- **Agent 面板与命令中心**：在 Agent 内新增 **Computer Use** 标签页，集中展示 Broker 运行状态、当前观察窗口、接管模式（`enhanced` / `baseline`）、一键暂停/恢复开关、会话隔离实时小窗及权限跳转按钮。
+- **数据流向**：插件仅与本机 Broker Socket 及 `127.0.0.1` 本地预览服务通信，不向外部发起任何网络请求。桌面自动化工具返回的窗口截图与无障碍树内容会作为工具结果发送给当前会话所选的 AI 模型服务商。
+- **平台限制**：仅支持 macOS 宿主机；在非 macOS 宿主机上会安全加载并显示平台提示，不会改动 Agent 启动配置。

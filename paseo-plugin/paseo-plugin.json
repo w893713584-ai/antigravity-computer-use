@@ -1,0 +1,14 @@
+{
+  "id": "computer-use-background",
+  "name": "Background Computer Use",
+  "description": "Non-intrusive background macOS desktop automation with a per-agent live preview panel and human takeover controls.",
+  "translations": {
+    "zh-CN": {
+      "name": "后台无感 Computer Use",
+      "description": "macOS 后台无感桌面自动化：不置顶不抢焦点，提供按会话隔离的实时小窗预览与人工接管刹车控制。"
+    }
+  },
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
