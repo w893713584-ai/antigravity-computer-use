@@ -30,6 +30,7 @@ import {
 } from "./focus-policy-guard.mjs";
 import {
   createSecurityPromptError,
+  hasActiveSecurityPromptChannel,
 } from "./security-prompt-guard.mjs";
 import { TakeoverAbortedError } from "./takeover-controller.mjs";
 import {
@@ -615,6 +616,16 @@ export class BackgroundActionExecutor {
     return this.takeoverController.trackNativeWrite(operation, promise, { routeKey });
   }
 
+  #runTrackedActWrite(operation, routeKey, dispatchFn) {
+    let promise;
+    try {
+      promise = Promise.resolve(dispatchFn());
+    } catch (err) {
+      promise = Promise.reject(err);
+    }
+    return this.#trackWrite(operation, promise, routeKey);
+  }
+
   #rethrowIfAborted(err) {
     if (err?.aborted) throw err;
     if (err?.deliveryState === "sent_unknown" || err?.code === "WRITE_OUTCOME_UNKNOWN") {
@@ -681,13 +692,11 @@ export class BackgroundActionExecutor {
   }
 
   #hasActiveSecurityPromptChannel() {
-    return Boolean(
-      this.explicitSecurityPromptGuard ||
-        typeof this.desktopHelperClient?.probeSecurityPrompts === "function" ||
-        (this.axBridge &&
-          this.axBridge.enabled !== false &&
-          typeof this.axBridge.probeSecurityPrompts === "function")
-    );
+    return hasActiveSecurityPromptChannel({
+      explicitSecurityPromptGuard: this.explicitSecurityPromptGuard,
+      desktopHelperClient: this.desktopHelperClient,
+      axBridge: this.axBridge,
+    });
   }
 
   async #prepareLocalSecurityBeforeWrite(target, operation) {
@@ -722,7 +731,7 @@ export class BackgroundActionExecutor {
       toolName !== "query" &&
       toolName !== "find_text" &&
       toolName !== "get_frontmost_app";
-    if (!this.securityPromptGuard || !isMutating) {
+    if (!this.securityPromptGuard || !isMutating || !this.#hasActiveSecurityPromptChannel()) {
       return {
         prepareDispatch: null,
         beforeWriteCheck: baseBeforeWrite,
@@ -1616,11 +1625,18 @@ export class BackgroundActionExecutor {
         operation
       );
       if (!selGate.ok) {
-        return { ok: false, outcomeUnknown: false, result: selGate.errorResult };
+        return {
+          ok: false,
+          outcomeUnknown: true,
+          result: normalizeUnknownOutcomeResult(
+            selGate.errorResult,
+            "Text insertion was blocked after the field was cleared."
+          ),
+        };
       }
-      selGate.beforeWriteCheck();
       let axInsAborted = null;
       try {
+        selGate.beforeWriteCheck();
         axIns = await this.#trackWrite(
           operation,
           this.selectedTextInsertFn(preMeta.pid, targetValue, {
@@ -3296,27 +3312,26 @@ export class BackgroundActionExecutor {
         : meta?.tinyWindowOverride?.wid || meta?.windowId || null;
     const routeScope = this.#resolveRouteScope(meta, { windowId: wid });
     const isPinnedWin = Number(windowId) > 0;
-    const localScrollGate = await this.#prepareLocalSecurityBeforeWrite(
-      {
-        routeKind: "scroll",
-        pid,
-        windowId: wid || null,
-        requiresForegroundFocus: false,
-      },
-      operation
-    );
-    if (!localScrollGate.ok) {
-      return {
-        delivered: false,
-        fatal: true,
-        code: localScrollGate.errorResult.code,
-        deliveryState: localScrollGate.errorResult.deliveryState || "not_sent",
-        route: formatDeliveryRoute("scroll", "ax_scrollbar"),
-        reason: localScrollGate.errorResult.reason,
-        securityPrompt: localScrollGate.errorResult.securityPrompt,
-      };
-    }
-    const beforeWriteCheck = localScrollGate.beforeWriteCheck;
+    const prepareScrollGate = () =>
+      this.#prepareLocalSecurityBeforeWrite(
+        {
+          routeKind: "scroll",
+          pid,
+          windowId: wid || null,
+          requiresForegroundFocus: false,
+        },
+        operation
+      );
+    const scrollGateFail = (routeMethod, errorResult) => ({
+      delivered: false,
+      fatal: true,
+      code: errorResult.code,
+      deliveryState: errorResult.deliveryState || "not_sent",
+      route: formatDeliveryRoute("scroll", routeMethod),
+      reason: errorResult.reason,
+      securityPrompt: errorResult.securityPrompt,
+      _promptRefusalRecorded: Boolean(errorResult._promptRefusalRecorded),
+    });
     const unknownScrollResult = (routeMethod, reason) => ({
       delivered: false,
       outcomeUnknown: true,
@@ -3334,18 +3349,25 @@ export class BackgroundActionExecutor {
       typeof this.axScrollFallbackFn === "function" &&
       !this.focusPolicyGuard.isMethodBlocked(aliases, "scroll", "ax_scrollbar", { routeScope })
     ) {
-      beforeWriteCheck();
-      const axRes = await this.#trackWrite(
+      const axGate = await prepareScrollGate();
+      if (!axGate.ok) {
+        return scrollGateFail("ax_scrollbar", axGate.errorResult);
+      }
+      const axBeforeWrite = axGate.beforeWriteCheck;
+      const axRes = await this.#runTrackedActWrite(
         operation,
-        this.axScrollFallbackFn(pid, null, direction, pages, {
-          axBridge: this.axBridge,
-          snapshotId,
-          elementIndex: "0",
-          wid: windowId,
-          requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
-          beforeWriteCheck,
-        }),
-        "scroll:ax_scrollbar"
+        "scroll:ax_scrollbar",
+        () => {
+          axBeforeWrite();
+          return this.axScrollFallbackFn(pid, null, direction, pages, {
+            axBridge: this.axBridge,
+            snapshotId,
+            elementIndex: "0",
+            wid: windowId,
+            requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
+            beforeWriteCheck: axBeforeWrite,
+          });
+        }
       ).catch((err) => {
         this.#rethrowIfAborted(err);
         if (this.#isSecurityPromptFailure(err)) {
@@ -3368,6 +3390,7 @@ export class BackgroundActionExecutor {
           route: formatDeliveryRoute("scroll", "ax_scrollbar"),
           reason: axRes.reason || axRes.code,
           securityPrompt: axRes.securityPrompt,
+          _promptRefusalRecorded: Boolean(axRes._promptRefusalRecorded),
         };
       }
       if (isWriteOutcomeUnknown(axRes)) {
@@ -3382,7 +3405,6 @@ export class BackgroundActionExecutor {
         liveWindowObs,
         windowTitle: meta?.windowTitle || "",
       });
-      beforeWriteCheck();
       const scrollProof = evaluateScreenshotMetaProof(meta, {
         pid,
         expectedPeerInstanceId: this.actionPeer?.agentInstanceId || null,
@@ -3398,30 +3420,38 @@ export class BackgroundActionExecutor {
         !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", { routeScope });
       const winBounds =
         meta?.windowBounds || meta?.tinyWindowOverride?.bounds || null;
-      const winRes = await this.#trackWrite(
+      const winScrollGate = await prepareScrollGate();
+      if (!winScrollGate.ok) {
+        return scrollGateFail("window_post_scroll", winScrollGate.errorResult);
+      }
+      const winBeforeWrite = winScrollGate.beforeWriteCheck;
+      const winRes = await this.#runTrackedActWrite(
         operation,
-        this.windowScrollFn(pid, {
-          axBridge: this.axBridge,
-          direction,
-          pages,
-          wid,
-          requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
-          expectedProcessToken: meta?.processToken || null,
-          windowBounds: winBounds
-            ? {
-                x: winBounds.x ?? 0,
-                y: winBounds.y ?? 0,
-                width: winBounds.w ?? winBounds.width,
-                height: winBounds.h ?? winBounds.height,
-              }
-            : null,
-          windowTitle: meta?.windowTitle || "",
-          localPoint,
-          allowAppPostFallback,
-          syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-          beforeWriteCheck,
-        }),
-        "scroll:window_post_scroll"
+        "scroll:window_post_scroll",
+        () => {
+          winBeforeWrite();
+          return this.windowScrollFn(pid, {
+            axBridge: this.axBridge,
+            direction,
+            pages,
+            wid,
+            requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
+            expectedProcessToken: meta?.processToken || null,
+            windowBounds: winBounds
+              ? {
+                  x: winBounds.x ?? 0,
+                  y: winBounds.y ?? 0,
+                  width: winBounds.w ?? winBounds.width,
+                  height: winBounds.h ?? winBounds.height,
+                }
+              : null,
+            windowTitle: meta?.windowTitle || "",
+            localPoint,
+            allowAppPostFallback,
+            syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+            beforeWriteCheck: winBeforeWrite,
+          });
+        }
       ).catch((err) => {
         this.#rethrowIfAborted(err);
         if (this.#isSecurityPromptFailure(err)) {
@@ -3447,6 +3477,7 @@ export class BackgroundActionExecutor {
           route: formatDeliveryRoute("scroll", winRes?.method || "window_post_scroll"),
           reason: winRes.reason || winRes.code,
           securityPrompt: winRes.securityPrompt,
+          _promptRefusalRecorded: Boolean(winRes._promptRefusalRecorded),
         };
       }
       if (isWriteOutcomeUnknown(winRes)) {
@@ -3463,22 +3494,25 @@ export class BackgroundActionExecutor {
         routeScope
       )
     ) {
-      beforeWriteCheck();
+      const peerBaseCheck = () => this.#beforeWrite(operation, false);
       const callTimeout = Number(timeoutMs) > 0 ? Math.max(50, Math.min(8000, timeoutMs)) : undefined;
       const scrollArgs = { app, direction, pages };
       const scrollGate = this.#buildPeerPromptGateOptions(
         "scroll",
         scrollArgs,
         { preMeta: meta, requiredWindowId: wid > 0 ? wid : null },
-        beforeWriteCheck
+        peerBaseCheck
       );
-      const nativeRes = await this.#trackWrite(
+      const nativeRes = await this.#runTrackedActWrite(
         operation,
-        this.actionPeer.callTool("scroll", scrollArgs, callTimeout, {
-          prepareDispatch: scrollGate.prepareDispatch,
-          beforeWriteCheck: scrollGate.beforeWriteCheck,
-        }),
-        "scroll:native"
+        "scroll:native",
+        () => {
+          peerBaseCheck();
+          return this.actionPeer.callTool("scroll", scrollArgs, callTimeout, {
+            prepareDispatch: scrollGate.prepareDispatch,
+            beforeWriteCheck: scrollGate.beforeWriteCheck,
+          });
+        }
       ).catch((err) => {
         this.#rethrowIfAborted(err);
         if (this.#isSecurityPromptFailure(err)) {
@@ -3498,6 +3532,7 @@ export class BackgroundActionExecutor {
           route: formatDeliveryRoute("scroll", "native"),
           reason: nativeRes.reason || nativeRes.code,
           securityPrompt: nativeRes.securityPrompt,
+          _promptRefusalRecorded: Boolean(nativeRes._promptRefusalRecorded),
         };
       }
       if (nativeRes && !nativeRes.isError) {
@@ -3535,25 +3570,6 @@ export class BackgroundActionExecutor {
     operation = null,
   } = {}) {
     const aliases = app ? this.registry.aliasesFor(app, meta) : [];
-    let localClickGatePromise = null;
-    const ensureLocalBeforeWrite = async () => {
-      if (!localClickGatePromise) {
-        localClickGatePromise = this.#prepareLocalSecurityBeforeWrite(
-          {
-            routeKind: "click",
-            pid,
-            windowId: effectiveWid || null,
-            pointPt:
-              logicalWinBounds && finalLocalPoint
-                ? { x: logicalWinBounds.x + finalLocalPoint.x, y: logicalWinBounds.y + finalLocalPoint.y }
-                : null,
-            requiresForegroundFocus: false,
-          },
-          operation
-        );
-      }
-      return localClickGatePromise;
-    };
     const rawBounds = normalizeElementBounds(match?.bounds || match?.frame);
     const initialLocalPoint = rawBounds
       ? { x: rawBounds.x + rawBounds.w / 2, y: rawBounds.y + rawBounds.h / 2 }
@@ -3668,6 +3684,33 @@ export class BackgroundActionExecutor {
       !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", { routeScope });
 
     let failureReason = null;
+    const prepareClickGate = () =>
+      this.#prepareLocalSecurityBeforeWrite(
+        {
+          routeKind: "click",
+          pid,
+          windowId: effectiveWid || null,
+          pointPt:
+            logicalWinBounds && finalLocalPoint
+              ? { x: logicalWinBounds.x + finalLocalPoint.x, y: logicalWinBounds.y + finalLocalPoint.y }
+              : null,
+          requiresForegroundFocus: false,
+        },
+        operation
+      );
+    const clickGateFail = (routeMethod, errorResult) => ({
+      delivered: false,
+      clicksSent: 0,
+      aborted: false,
+      code: errorResult.code,
+      deliveryState: errorResult.deliveryState || "not_sent",
+      fatal: true,
+      routeKey: formatDeliveryRoute("click", routeMethod),
+      routeScope,
+      failureReason: errorResult.reason,
+      securityPrompt: errorResult.securityPrompt,
+      _promptRefusalRecorded: Boolean(errorResult._promptRefusalRecorded),
+    });
 
     if (
       actMethods.includes("accessibility") &&
@@ -3678,45 +3721,36 @@ export class BackgroundActionExecutor {
       if (signal?.aborted) {
         return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
       }
-      const pressGate = await ensureLocalBeforeWrite();
+      const pressGate = await prepareClickGate();
       if (!pressGate.ok) {
-        return {
-          delivered: false,
-          clicksSent: 0,
-          aborted: false,
-          code: pressGate.errorResult.code,
-          deliveryState: pressGate.errorResult.deliveryState || "not_sent",
-          fatal: true,
-          routeKey: formatDeliveryRoute("click", "accessibility"),
-          routeScope,
-          failureReason: pressGate.errorResult.reason,
-          securityPrompt: pressGate.errorResult.securityPrompt,
-        };
+        return clickGateFail("accessibility", pressGate.errorResult);
       }
-      const beforeWriteCheck = pressGate.beforeWriteCheck;
-      beforeWriteCheck();
-      const pressRes = await this.#trackWrite(
+      const pressBeforeWrite = pressGate.beforeWriteCheck;
+      const pressRes = await this.#runTrackedActWrite(
         operation,
-        this.axBridge.pressActionTarget(pid, {
-          pressTargetId: resolvedTarget?.pressTargetId || null,
-          snapshotId,
-          elementIndex: match?.index !== undefined ? String(match.index) : null,
-          elementMeta: elemMeta,
-          localPoint: finalLocalPoint,
-          wid: effectiveWid,
-          requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
-          windowTitle: windowTitle || meta?.windowTitle || "",
-          windowBounds: logicalWinBounds
-            ? {
-                x: logicalWinBounds.x,
-                y: logicalWinBounds.y,
-                width: logicalWinBounds.w,
-                height: logicalWinBounds.h,
-              }
-            : null,
-          beforeWriteCheck,
-        }),
-        "click:accessibility"
+        "click:accessibility",
+        () => {
+          pressBeforeWrite();
+          return this.axBridge.pressActionTarget(pid, {
+            pressTargetId: resolvedTarget?.pressTargetId || null,
+            snapshotId,
+            elementIndex: match?.index !== undefined ? String(match.index) : null,
+            elementMeta: elemMeta,
+            localPoint: finalLocalPoint,
+            wid: effectiveWid,
+            requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
+            windowTitle: windowTitle || meta?.windowTitle || "",
+            windowBounds: logicalWinBounds
+              ? {
+                  x: logicalWinBounds.x,
+                  y: logicalWinBounds.y,
+                  width: logicalWinBounds.w,
+                  height: logicalWinBounds.h,
+                }
+              : null,
+            beforeWriteCheck: pressBeforeWrite,
+          });
+        }
       ).catch((err) => {
         this.#rethrowIfAborted(err);
         if (this.#isSecurityPromptFailure(err)) {
@@ -3761,6 +3795,7 @@ export class BackgroundActionExecutor {
           routeScope,
           failureReason: pressRes.reason || pressRes.code,
           securityPrompt: pressRes.securityPrompt,
+          _promptRefusalRecorded: Boolean(pressRes._promptRefusalRecorded),
         };
       }
       if (
@@ -3785,51 +3820,42 @@ export class BackgroundActionExecutor {
       if (signal?.aborted) {
         return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
       }
-      const winPostGate = await ensureLocalBeforeWrite();
+      const winPostGate = await prepareClickGate();
       if (!winPostGate.ok) {
-        return {
-          delivered: false,
-          clicksSent: 0,
-          aborted: false,
-          code: winPostGate.errorResult.code,
-          deliveryState: winPostGate.errorResult.deliveryState || "not_sent",
-          fatal: true,
-          routeKey: formatDeliveryRoute("click", "window_post"),
-          routeScope,
-          failureReason: winPostGate.errorResult.reason,
-          securityPrompt: winPostGate.errorResult.securityPrompt,
-        };
+        return clickGateFail("window_post", winPostGate.errorResult);
       }
-      const beforeWriteCheck = winPostGate.beforeWriteCheck;
-      beforeWriteCheck();
-      const winRes = await this.#trackWrite(
+      const winBeforeWrite = winPostGate.beforeWriteCheck;
+      const winRes = await this.#runTrackedActWrite(
         operation,
-        this.windowClickFn(pid, {
-          axBridge: this.axBridge,
-          snapshotId,
-          elementIndex: match?.index !== undefined ? String(match.index) : null,
-          elementMeta: elemMeta,
-          localPoint: finalLocalPoint,
-          expectedWindowSize: windowSize,
-          windowTitle: windowTitle || meta?.windowTitle || "",
-          wid: effectiveWid,
-          requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
-          expectedProcessToken: meta?.processToken || null,
-          windowBounds: logicalWinBounds
-            ? {
-                x: logicalWinBounds.x,
-                y: logicalWinBounds.y,
-                width: logicalWinBounds.w,
-                height: logicalWinBounds.h,
-              }
-            : null,
-          button: mouseButton,
-          clickCount,
-          allowAppPostFallback,
-          syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-          beforeWriteCheck,
-        }),
-        "click:window_post"
+        "click:window_post",
+        () => {
+          winBeforeWrite();
+          return this.windowClickFn(pid, {
+            axBridge: this.axBridge,
+            snapshotId,
+            elementIndex: match?.index !== undefined ? String(match.index) : null,
+            elementMeta: elemMeta,
+            localPoint: finalLocalPoint,
+            expectedWindowSize: windowSize,
+            windowTitle: windowTitle || meta?.windowTitle || "",
+            wid: effectiveWid,
+            requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
+            expectedProcessToken: meta?.processToken || null,
+            windowBounds: logicalWinBounds
+              ? {
+                  x: logicalWinBounds.x,
+                  y: logicalWinBounds.y,
+                  width: logicalWinBounds.w,
+                  height: logicalWinBounds.h,
+                }
+              : null,
+            button: mouseButton,
+            clickCount,
+            allowAppPostFallback,
+            syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+            beforeWriteCheck: winBeforeWrite,
+          });
+        }
       ).catch((err) => {
         this.#rethrowIfAborted(err);
         if (this.#isSecurityPromptFailure(err)) {
@@ -3862,6 +3888,7 @@ export class BackgroundActionExecutor {
           routeScope,
           failureReason: winRes.reason || winRes.code,
           securityPrompt: winRes.securityPrompt,
+          _promptRefusalRecorded: Boolean(winRes._promptRefusalRecorded),
         };
       }
       if (isWriteOutcomeUnknown(winRes)) {

@@ -28,6 +28,25 @@ export const SECURITY_PROMPT_MAX_ENTRIES = 32;
 export const DEFAULT_PROMPT_STATE_TTL_MS = 125;
 export const DEFAULT_PROMPT_PROBE_TIMEOUT_MS = 150;
 
+export function hasActiveSecurityPromptChannel({
+  explicitSecurityPromptGuard = false,
+  desktopHelperClient = null,
+  axBridge = null,
+} = {}) {
+  const axConfigured = Boolean(
+    axBridge &&
+      typeof axBridge.probeSecurityPrompts === "function" &&
+      (typeof axBridge.configuredEnabled === "boolean"
+        ? axBridge.configuredEnabled
+        : axBridge.enabled !== false)
+  );
+  return Boolean(
+    explicitSecurityPromptGuard ||
+      typeof desktopHelperClient?.probeSecurityPrompts === "function" ||
+      axConfigured
+  );
+}
+
 const KIND_SET = new Set(SECURITY_PROMPT_KINDS);
 const REASON_SET = new Set(SECURITY_PROMPT_REASONS);
 

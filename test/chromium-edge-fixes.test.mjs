@@ -1649,7 +1649,18 @@ test("M4 AXWebArea observation layering and JXA handleInvokeMenu safety & refusa
     toString: () => "[id __NSCFConstantString]",
     valueOf: () => s,
   });
-  const saveNs = { kind: "el", role: wrapNsStr("AXMenuItem"), title: wrapNsStr("Save\u2026"), enabled: true, actions: ["AXPress"] };
+  const nsRoleNs = wrapNsStr("AXMenuItem");
+  let leafRoleGets = 0;
+  const saveNs = {
+    kind: "el",
+    get role() {
+      leafRoleGets += 1;
+      return nsRoleNs;
+    },
+    title: wrapNsStr("Save\u2026"),
+    enabled: true,
+    actions: ["AXPress"],
+  };
   const fileNsMenu = { kind: "el", role: wrapNsStr("AXMenu"), title: "", children: [saveNs] };
   const fileNsBar = { kind: "el", role: wrapNsStr("AXMenuBarItem"), title: wrapNsStr("File"), enabled: true, children: [fileNsMenu] };
   activeMenuBar = { kind: "el", role: wrapNsStr("AXMenuBar"), title: "", children: [fileNsBar] };
@@ -1657,6 +1668,8 @@ test("M4 AXWebArea observation layering and JXA handleInvokeMenu safety & refusa
   vmMenu.sandbox.ObjC.unwrap = (v) => (v && typeof v.valueOf === "function" && typeof v === "object" ? v.valueOf() : v);
   const nsOkMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
   assert.equal(nsOkMenu.delivered, true);
+  // Post-review #7: 1 AXRole read during menu walk + 1 during final pre-press check (zero extra readStr IPC)
+  assert.equal(leafRoleGets, 2);
 
   // 8. Review #2 regression guard: PersistentAxBridge.postWindowKey/Text propagate requiresForegroundFocus=true by default
   const stubBridge = new PersistentAxBridge({ enabled: true });

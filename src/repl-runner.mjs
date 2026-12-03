@@ -679,6 +679,17 @@ export class StrictReplSessionManager {
               ...(!allowWake ? { allow_renderer_wake: false } : {}),
             };
             callInFlightMutating = !isStrictlyReadOnlyToolCall("get_app_state", getAppArgs);
+            if (callInFlightMutating) {
+              const curMeta = this.#broker?.registry?.getMeta?.(reqApp);
+              lastMutatingTarget = {
+                bundleId: curMeta?.bundleId || (reqApp.includes(".") ? reqApp : null),
+                pid: curMeta?.pid || null,
+                processToken: curMeta?.processToken || null,
+                windowId: curMeta?.windowId || null,
+              };
+              lastMutatingRoute = "get_app_state";
+              lastMutatingQueryTerm = "";
+            }
             const stateRes = await this.#broker.executeToolCall(
               "get_app_state",
               getAppArgs,

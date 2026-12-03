@@ -910,12 +910,20 @@ test("M4 read-write boundaries: allow_renderer_wake=false reconnects on broker d
     const replTools = getReplToolDefinitions({ host: "paseo" });
     assert.equal(replTools.some((t) => /invoke_menu|invokeMenu/.test(JSON.stringify(t))), false);
 
-    // 5. Review #7: cua.getApp hitting WRITE_OUTCOME_UNKNOWN terminates REPL child and wipes state
+    // 5. Review #7 & Post-Review #5: cua.getApp hitting WRITE_OUTCOME_UNKNOWN terminates REPL child,
+    // wipes state, and attributes receipt to get_app_state (never an earlier mutation on AppA)
     const { StrictReplSessionManager } = await import("../src/repl-runner.mjs");
     const { TakeoverController } = await import("../src/takeover-controller.mjs");
     const mockBroker = {
       takeoverController: new TakeoverController(),
-      registry: { getMeta: () => ({ pid: process.pid, bundleId: "com.apple.finder", processToken: `${process.pid}:1`, windowId: 1 }) },
+      registry: {
+        getMeta: (targetApp) => ({
+          pid: process.pid,
+          bundleId: targetApp || "com.apple.finder",
+          processToken: `${process.pid}:1`,
+          windowId: targetApp === "com.example.AppA" ? 91 : 1,
+        }),
+      },
       async executeToolCall(name) {
         if (name === "get_app_state") {
           return {
@@ -938,11 +946,17 @@ test("M4 read-write boundaries: allow_renderer_wake=false reconnects on broker d
       const tInit = await replMgr.run("m4-getapp-unk", { code: `var survivingBinding = 42; nodeRepl.write("ok");` });
       assert.equal(tInit.isError, false);
       const tUnk = await replMgr.run("m4-getapp-unk", {
-        code: `try { await cua.getApp("com.apple.finder"); nodeRepl.write("SURVIVED"); } catch (e) { nodeRepl.write("CAUGHT"); }`,
+        code: [
+          `const appA = await cua.getApp("com.example.AppA", { initialState: false });`,
+          `await appA.pressKey("Return");`,
+          `try { await cua.getApp("com.apple.finder"); nodeRepl.write("SURVIVED"); } catch (e) { nodeRepl.write("CAUGHT"); }`,
+        ].join("\n"),
       });
       assert.equal(tUnk.isError, true);
       assert.match(tUnk.content.map((c) => c.text).join("\n"), /WRITE_OUTCOME_UNKNOWN/);
       assert.equal(tUnk.content.some((c) => /SURVIVED|CAUGHT/.test(c.text)), false);
+      assert.equal(tUnk.structuredContent?.route, "get_app_state");
+      assert.equal(tUnk.structuredContent?.target?.bundleId, "com.apple.finder");
       const tAfter = await replMgr.run("m4-getapp-unk", { code: `nodeRepl.write(typeof survivingBinding);` });
       assert.equal(tAfter.content[0].text, "undefined");
     } finally {

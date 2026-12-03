@@ -150,7 +150,10 @@ export class AtomicActExecutor {
     if (opts?.deliveryState === "sent_unknown") {
       this.actionMetrics?.recordDispatchUnknown();
     }
-    if (opts?.code === "SECURITY_PROMPT_PROTECTED" || opts?.code === "SECURITY_PROMPT_UNVERIFIED") {
+    if (
+      (opts?.code === "SECURITY_PROMPT_PROTECTED" || opts?.code === "SECURITY_PROMPT_UNVERIFIED") &&
+      !opts?._promptRefusalRecorded
+    ) {
       this.actionMetrics?.recordPromptRefusal();
     }
     return built;
@@ -1184,6 +1187,7 @@ export class AtomicActExecutor {
             deliveryState: scrollRes.deliveryState || "not_sent",
             fatal: Boolean(scrollRes.fatal) || isSecPrompt,
             securityPrompt: scrollRes.securityPrompt || null,
+            _promptRefusalRecorded: Boolean(scrollRes._promptRefusalRecorded),
             message: `滚动揭示未能发送 (${scrollRes.reason || "unavailable"})，已中止操作。`,
             sent: false,
             clicksSent: 0,
@@ -1401,6 +1405,7 @@ export class AtomicActExecutor {
         ...(clickRes.deliveryState ? { deliveryState: clickRes.deliveryState } : {}),
         fatal: sentUnknown || isSecPrompt || Boolean(clickRes.fatal),
         securityPrompt: clickRes.securityPrompt || null,
+        _promptRefusalRecorded: Boolean(clickRes._promptRefusalRecorded),
         message: sentUnknown
           ? `目标点击写入结果未知 (${clickRes.failureReason || "write_outcome_unknown"})，已阻断后续操作。`
           : `目标点击未能发送 (${clickRes.failureReason || "unavailable"})。`,
@@ -1429,7 +1434,11 @@ export class AtomicActExecutor {
       processToken: postClickMeta?.processToken || null,
       windowId: dispatchWindowId || postClickMeta?.windowId || null,
     });
+    const expectRemainingMs = Math.max(0, deadlineAt - Date.now());
     const requiredStableSamples =
+      timeoutMs >= 100 &&
+      expectRemainingMs >= 100 &&
+      Number(dispatchWindowId) > 0 &&
       typeof this.readWindowObservation === "function" &&
       this.getAxBridge?.()?.enabled !== false &&
       this.getAxBridge?.()?.observeWindow &&

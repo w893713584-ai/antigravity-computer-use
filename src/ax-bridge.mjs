@@ -341,8 +341,7 @@ function readAttr(el, name) {
   return readAttrWithCode(el, name).val;
 }
 
-function readStr(el, name) {
-  var obj = readAttr(el, name);
+function unwrapStr(obj) {
   if (!obj) return "";
   try {
     var raw = ObjC.unwrap(obj);
@@ -350,6 +349,10 @@ function readStr(el, name) {
   } catch (e) {
     return "";
   }
+}
+
+function readStr(el, name) {
+  return unwrapStr(readAttr(el, name));
 }
 
 function readBool(el, name) {
@@ -4795,7 +4798,7 @@ function handleInvokeMenu(params) {
       wid: reqWid
     };
   }
-  if (readStr(leafEl, "AXRole") !== "AXMenuItem") {
+  if (unwrapStr(recheckRole.val) !== "AXMenuItem") {
     return {
       delivered: false,
       verified: false,
@@ -4992,6 +4995,10 @@ export class PersistentAxBridge {
     if (this.isRunning) {
       void this.request("set_synthetic_tag", { syntheticTag: this.#syntheticEventTag }, { timeoutMs: 800 }).catch(() => {});
     }
+  }
+
+  get configuredEnabled() {
+    return this.#enabled;
   }
 
   get enabled() {

@@ -75,7 +75,7 @@ import { BackgroundActionExecutor, appendResultFooter, attachDeliveryReceipt } f
 import { AtomicActExecutor, buildActToolResult } from "./act-executor.mjs";
 import { BIND_HOST, SidecarWebAdapter } from "./sidecar-web-adapter.mjs";
 import { DesktopHelperClient } from "./desktop-helper-client.mjs";
-import { SecurityPromptGuard } from "./security-prompt-guard.mjs";
+import { SecurityPromptGuard, hasActiveSecurityPromptChannel } from "./security-prompt-guard.mjs";
 import {
   mapToActionPixel,
   mapToWindowPoint,
@@ -1641,14 +1641,11 @@ export class ComputerUseBrokerServer {
       return { supported: false, changed: false, enabled: false, skippedReason: "paused" };
     }
     const pauseEpoch = this.takeoverController?.pauseEpoch ?? null;
-    const hasSecurityPromptChannel = Boolean(
-      this.#explicitSecurityPromptGuard ||
-        (this.desktopHelperClient &&
-          typeof this.desktopHelperClient.probeSecurityPrompts === "function") ||
-        (this.axBridge &&
-          this.axBridge.enabled !== false &&
-          typeof this.axBridge.probeSecurityPrompts === "function")
-    );
+    const hasSecurityPromptChannel = hasActiveSecurityPromptChannel({
+      explicitSecurityPromptGuard: this.#explicitSecurityPromptGuard,
+      desktopHelperClient: this.desktopHelperClient,
+      axBridge: this.axBridge,
+    });
     let permit = null;
     if (this.securityPromptGuard && hasSecurityPromptChannel && operation?.isAi) {
       try {
@@ -4408,6 +4405,15 @@ export class ComputerUseBrokerServer {
             },
           }
         : uiCallOpts;
+      const formatUiCallResult = (callRes, includeState = false) => ({
+        ok: !callRes?.isError,
+        ...(callRes?.code ? { code: callRes.code } : {}),
+        ...(callRes?.fatal ? { fatal: true } : {}),
+        ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+        ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
+        error: callRes?.isError ? extractResultText(callRes) : null,
+        ...(includeState ? { state: this.webAdapter.publicState(cleanScope) } : {}),
+      });
       if (data.kind === "click") {
         const normX = Number(data.normX);
         const normY = Number(data.normY);
@@ -4476,15 +4482,7 @@ export class ComputerUseBrokerServer {
                 },
               }
             );
-            return {
-              ok: !callRes?.isError,
-              ...(callRes?.code ? { code: callRes.code } : {}),
-              ...(callRes?.fatal ? { fatal: true } : {}),
-              ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-              ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-              error: callRes?.isError ? extractResultText(callRes) : null,
-              state: this.webAdapter.publicState(cleanScope),
-            };
+            return formatUiCallResult(callRes, true);
           }
           if (activeGeom.deliveryRoute === "ocu_pixel") {
             let meta = this.registry.getMeta(app);
@@ -4577,15 +4575,7 @@ export class ComputerUseBrokerServer {
                 },
               }
             );
-            return {
-              ok: !callRes?.isError,
-              ...(callRes?.code ? { code: callRes.code } : {}),
-              ...(callRes?.fatal ? { fatal: true } : {}),
-              ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-              ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-              error: callRes?.isError ? extractResultText(callRes) : null,
-              state: this.webAdapter.publicState(cleanScope),
-            };
+            return formatUiCallResult(callRes, true);
           }
           return {
             ok: false,
@@ -4644,15 +4634,6 @@ export class ComputerUseBrokerServer {
           },
           uiCallOpts
         );
-        const formatUiCallResult = (callRes, includeState = false) => ({
-          ok: !callRes?.isError,
-          ...(callRes?.code ? { code: callRes.code } : {}),
-          ...(callRes?.fatal ? { fatal: true } : {}),
-          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-          error: callRes?.isError ? extractResultText(callRes) : null,
-          ...(includeState ? { state: this.webAdapter.publicState(cleanScope) } : {}),
-        });
         return formatUiCallResult(callRes, true);
       }
 
@@ -4693,15 +4674,7 @@ export class ComputerUseBrokerServer {
               },
             }
           );
-          return {
-            ok: !callRes?.isError,
-            ...(callRes?.code ? { code: callRes.code } : {}),
-            ...(callRes?.fatal ? { fatal: true } : {}),
-            ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-            ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-            error: callRes?.isError ? extractResultText(callRes) : null,
-            state: this.webAdapter.publicState(cleanScope),
-          };
+          return formatUiCallResult(callRes, true);
         }
 
         const meta = this.registry.getMeta(app);
@@ -4734,14 +4707,7 @@ export class ComputerUseBrokerServer {
           },
           uiCallOpts
         );
-        return {
-          ok: !callRes?.isError,
-          ...(callRes?.code ? { code: callRes.code } : {}),
-          ...(callRes?.fatal ? { fatal: true } : {}),
-          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-          error: callRes?.isError ? extractResultText(callRes) : null,
-        };
+        return formatUiCallResult(callRes, false);
       }
 
       if (data.kind === "type_text") {
@@ -4751,14 +4717,7 @@ export class ComputerUseBrokerServer {
           { app, text: String(data.text || "") },
           keyboardCallOpts
         );
-        return {
-          ok: !callRes?.isError,
-          ...(callRes?.code ? { code: callRes.code } : {}),
-          ...(callRes?.fatal ? { fatal: true } : {}),
-          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-          error: callRes?.isError ? extractResultText(callRes) : null,
-        };
+        return formatUiCallResult(callRes, false);
       }
 
       if (data.kind === "press_key") {
@@ -4768,14 +4727,7 @@ export class ComputerUseBrokerServer {
           { app, key: String(data.key || "") },
           keyboardCallOpts
         );
-        return {
-          ok: !callRes?.isError,
-          ...(callRes?.code ? { code: callRes.code } : {}),
-          ...(callRes?.fatal ? { fatal: true } : {}),
-          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
-          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
-          error: callRes?.isError ? extractResultText(callRes) : null,
-        };
+        return formatUiCallResult(callRes, false);
       }
 
       throw new Error(`Unsupported interaction kind: ${data.kind}`);

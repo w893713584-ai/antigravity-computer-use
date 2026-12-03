@@ -1278,3 +1278,435 @@ test("M4 invoke_menu end-to-end broker routing, security/focused refusals, sent_
     rmSync(sock, { force: true });
   }
 });
+
+test("Post-review fixes (#1-#4, #6, #8): bypass unknown, act fallback permit refresh/metrics, channel consistency, UI metadata, tight vanish budget", async () => {
+  const { ActionMetricsRegistry } = await import("../src/action-metrics.mjs");
+  const {
+    SecurityPromptGuard,
+    createSecurityPromptError,
+    hasActiveSecurityPromptChannel,
+  } = await import("../src/security-prompt-guard.mjs");
+  const { TakeoverController } = await import("../src/takeover-controller.mjs");
+
+  // #1: set_value bypass blocking after cmd+a + BackSpace must report WRITE_OUTCOME_UNKNOWN / sent_unknown
+  {
+    const metrics = new ActionMetricsRegistry();
+    const registry = new AppSnapshotRegistry();
+    const noteEl = {
+      index: "1",
+      role: "AXTextField",
+      rawText: "NoteBody",
+      isSecure: false,
+      bounds: { x: 20, y: 20, w: 300, h: 40 },
+    };
+    registry.recordMeta(
+      "com.apple.Notes",
+      {
+        bundleId: "com.apple.Notes",
+        pid: process.pid,
+        windowId: 501,
+        windowTitle: "Notes",
+        windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+        windowCount: 1,
+        singleWindowProven: true,
+        elements: new Map([["1", noteEl]]),
+      },
+      { fromActionPeer: true, includeAx: true, includeScreenshot: true, actionDims: { width: 800, height: 600 }, processToken: `${process.pid}:bypass1` }
+    );
+    const fpg = new FocusPolicyGuard();
+    fpg.recordSteal("com.apple.Notes", "set_value:native");
+    let promptActive = false;
+    let insertCalls = 0;
+    const guard = new SecurityPromptGuard({
+      probeJxa: async () => ({
+        status: "complete",
+        seq: promptActive ? 2 : 1,
+        frontmostPid: 9999,
+        entries: promptActive
+          ? [{ pid: process.pid, windowId: 501, kind: "tcc", boundsPt: { x: 0, y: 0, width: 100, height: 100 } }]
+          : [],
+      }),
+    });
+    const exec = new BackgroundActionExecutor({
+      registry,
+      actionPeer: { agentInstanceId: "p1", async callTool() { throw new Error("unexpected peer"); } },
+      focusPolicyGuard: fpg,
+      takeoverController: new TakeoverController(),
+      securityPromptGuard: guard,
+      explicitSecurityPromptGuard: true,
+      actionMetrics: metrics,
+      axBridge: { enabled: true, async checkPermissions() { return { accessibility: true }; }, async pressActionTarget() { return { delivered: true, method: "accessibility" }; } },
+      windowClickFn: async () => ({ delivered: true, method: "window_post" }),
+      editableFocusFn: async () => ({ editable: true, role: "AXTextField" }),
+      windowKeyFn: async (_pid, key) => {
+        if (key === "BackSpace") {
+          promptActive = true;
+          await new Promise((r) => setTimeout(r, 140));
+        }
+        return { delivered: true, method: "window_key" };
+      },
+      selectedTextInsertFn: async () => {
+        insertCalls += 1;
+        return { delivered: true, method: "ax_selected_text" };
+      },
+      postActionDelayMs: 0,
+    });
+    const out = await exec.dispatch({
+      name: "set_value",
+      app: "com.apple.Notes",
+      cleanArgs: { app: "com.apple.Notes", window_id: 501, element_index: "1", value: "测试中文" },
+      parsedRef: { ok: true, hasElementRef: true, rawIndex: "1", qualified: false },
+      validatedElement: noteEl,
+      windowDelivery: { pinned: true, windowId: 501, requiredWindowId: 501 },
+    });
+    assert.equal(out.result.isError, true);
+    assert.equal(out.result.code, "WRITE_OUTCOME_UNKNOWN");
+    assert.equal(out.result.deliveryState, "sent_unknown");
+    assert.equal(out.result.structuredContent?.dispatch, "sent_unknown");
+    assert.equal(insertCalls, 0);
+  }
+
+  // #2 & #3 & #8: act >125ms AX->window_post fallback refreshes permit; sync SecurityPromptError returns actResultV1 & counts 1x; tight vanish budget passes on 1 sample
+  {
+    const sock = path.join(tmpdir(), `cua-act-postrev-${process.pid}-${Date.now()}.sock`);
+    let probeCalls = 0;
+    let promptBlocked = false;
+    let throwInBeforeWrite = false;
+    let pressDelayMs = 145;
+    let pressReturn = { delivered: false, reason: "ax_press_unavailable" };
+
+    const peer = {
+      agentInstanceId: "p-act",
+      async listTools() { return { tools: [] }; },
+      async callTool(name) {
+        if (name === "list_apps") {
+          return { isError: false, content: [{ type: "text", text: "Google Chrome — com.google.Chrome [running]" }] };
+        }
+        if (name === "query") {
+          return {
+            isError: false,
+            content: [{
+              type: "text",
+              text: JSON.stringify({
+                app: "com.google.Chrome",
+                window_id: 602,
+                window_title: "Doc",
+                matches: [{ index: "1", role: "AXButton", text: "Submit", window_id: 602, bounds: { x: 20, y: 20, w: 80, h: 24 } }],
+              }),
+            }],
+          };
+        }
+        if (name === "get_app_state") {
+          return {
+            isError: false,
+            content: [{ type: "text", text: `App=com.google.Chrome (pid ${process.pid})\nWindow: "Doc", App: Google Chrome.\n1 AXButton Submit [20,20 80x24]` }],
+          };
+        }
+        return { isError: true, content: [{ type: "text", text: "peer_click_blocked" }] };
+      },
+      close() {},
+    };
+    const axBridge = {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async findRunningApp() {
+        return { alive: true, pid: process.pid, bundleId: "com.google.Chrome", processToken: `${process.pid}:act1` };
+      },
+      async getProcessInfo(pid) {
+        return { alive: true, guiApp: true, pid, bundleId: "com.google.Chrome", processToken: `${pid}:act1` };
+      },
+      async probeSecurityPrompts() {
+        probeCalls += 1;
+        return {
+          status: "complete",
+          seq: probeCalls,
+          frontmostPid: 9999,
+          entries: promptBlocked
+            ? [{ pid: process.pid, windowId: 602, kind: "security_agent", boundsPt: { x: 0, y: 0, width: 80, height: 80 } }]
+            : [],
+        };
+      },
+      async resolveActionTarget(_pid, opts) {
+        return {
+          resolved: true,
+          wid: opts?.wid || 602,
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          role: "AXButton",
+          hasAxPress: true,
+          hops: 0,
+          localBounds: { x: 20, y: 20, w: 80, h: 24 },
+          centerLocalPoint: { x: 60, y: 32 },
+        };
+      },
+      async pressActionTarget() {
+        if (pressDelayMs > 0) await new Promise((r) => setTimeout(r, pressDelayMs));
+        if (throwInBeforeWrite) {
+          throw createSecurityPromptError("SECURITY_PROMPT_PROTECTED", "latched during write");
+        }
+        return pressReturn;
+      },
+      async observeWindow() {
+        return {
+          target: { bundleId: "com.google.Chrome", pid: process.pid, processToken: `${process.pid}:act1`, windowId: 602 },
+          title: "Doc",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXButton", text: "Done" }],
+          elements: [buildElementDescriptor({ role: "AXButton", title: "Done" })],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    };
+    const broker = new ComputerUseBrokerServer({
+      webPort: 0,
+      socketPath: sock,
+      infoPath: null,
+      actionPeer: peer,
+      streamPeer: peer,
+      launchHelperOnStart: false,
+      axBridge,
+      permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+      runningAppIdentityFn: async () => ({ pid: process.pid, bundleId: "com.google.Chrome", displayName: "Google Chrome", processToken: `${process.pid}:act1` }),
+      processIdentityFn: async (pid) => ({ pid, processToken: `${pid}:act1` }),
+      focusController: {
+        async getFrontmostApp() { return { pid: 100, bundleId: "com.google.antigravity" }; },
+        async restoreFrontmostApp() { return true; },
+        sweepDelaysMs: [],
+      },
+    });
+    await broker.start();
+    try {
+      broker.registry.recordMeta(
+        "com.google.Chrome",
+        {
+          bundleId: "com.google.Chrome",
+          pid: process.pid,
+          windowId: 602,
+          windowTitle: "Doc",
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          windowCount: 1,
+          singleWindowProven: true,
+          elementsText: "1 AXButton Submit [20,20 80x24]",
+        },
+        { fromActionPeer: true, includeAx: true, includeScreenshot: true, actionDims: { width: 800, height: 600 }, processToken: `${process.pid}:act1` }
+      );
+      broker.actionExecutor.windowClickFn = async (_pid, opts) => {
+        opts.beforeWriteCheck?.();
+        return { delivered: true, method: "window_post", wid: 602 };
+      };
+
+      // #2: Fallback after >145ms AX attempt obtains fresh permit instead of permit_expired
+      const okFallback = await broker.executeToolCall(
+        "act",
+        { app: "com.google.Chrome", window_id: 602, target: { text: "Submit" }, reveal: { max_scroll_steps: 0 }, expect: { text_disappears: ["Modal"] }, timeout_ms: 600 },
+        { source: "ai" }
+      );
+      assert.equal(okFallback.isError, false, `Expected fallback act success, got: ${okFallback.content?.[0]?.text}`);
+      const okPayload = JSON.parse(okFallback.content[0].text);
+      assert.equal(okPayload.status, "ok");
+      assert.equal(okFallback.structuredContent?.effect, "verified");
+      assert.ok(probeCalls >= 2, "Expected fresh probe for window_post fallback after >125ms AX failure");
+
+      // #8: Tight 80ms vanish budget passes cleanly on 1 stable observation
+      pressDelayMs = 0;
+      pressReturn = { delivered: true, method: "accessibility" };
+      const tightVanish = await broker.executeToolCall(
+        "act",
+        { app: "com.google.Chrome", window_id: 602, target: { text: "Submit" }, reveal: { max_scroll_steps: 0 }, expect: { text_disappears: ["Modal"] }, timeout_ms: 80 },
+        { source: "ai" }
+      );
+      assert.equal(tightVanish.isError, false, `Expected tight vanish budget to pass: ${tightVanish.content?.[0]?.text}`);
+      assert.equal(JSON.parse(tightVanish.content[0].text).verified, true);
+      assert.equal(tightVanish.structuredContent?.effect, "verified");
+
+      // #3: Gate refusal in act counts promptRefusals exactly once
+      const beforeGate = broker.actionMetrics.snapshot().promptRefusals;
+      promptBlocked = true;
+      const gateBlocked = await broker.executeToolCall(
+        "act",
+        { app: "com.google.Chrome", window_id: 602, target: { text: "Submit" }, reveal: { max_scroll_steps: 0 }, expect: { text_disappears: ["Modal"] }, timeout_ms: 500 },
+        { source: "ai" }
+      );
+      assert.equal(gateBlocked.isError, true);
+      assert.equal(gateBlocked.code, "SECURITY_PROMPT_PROTECTED");
+      assert.equal(broker.actionMetrics.snapshot().promptRefusals - beforeGate, 1);
+
+      // #2 + #3: Sync SecurityPromptError thrown inside write counts 1x and returns structured actResultV1 without throwing
+      await new Promise((r) => setTimeout(r, 140));
+      promptBlocked = false;
+      throwInBeforeWrite = true;
+      const beforeSync = broker.actionMetrics.snapshot().promptRefusals;
+      const syncBlocked = await broker.executeToolCall(
+        "act",
+        { app: "com.google.Chrome", window_id: 602, target: { text: "Submit" }, reveal: { max_scroll_steps: 0 }, expect: { text_disappears: ["Modal"] }, timeout_ms: 500 },
+        { source: "ai" }
+      );
+      assert.equal(syncBlocked.isError, true);
+      assert.equal(syncBlocked.code, "SECURITY_PROMPT_PROTECTED");
+      const syncPayload = JSON.parse(syncBlocked.content[0].text.replace(/^\[[A-Z0-9_]+\]\s*/u, ""));
+      assert.equal(syncPayload.status, "cancelled");
+      assert.equal(syncBlocked.structuredContent?.code, "SECURITY_PROMPT_PROTECTED");
+      assert.equal(broker.actionMetrics.snapshot().promptRefusals - beforeSync, 1);
+    } finally {
+      await broker.close();
+      rmSync(sock, { force: true });
+    }
+  }
+
+  // #4: Consistent active-channel rule (disabled test AxBridge skips both local & peer; closed enabled AxBridge fails closed)
+  {
+    const disabledAx = new PersistentAxBridge({ enabled: false });
+    const closedEnabledAx = new PersistentAxBridge({ enabled: true, spawnFn: () => { throw new Error("no spawn"); } });
+    await closedEnabledAx.close();
+    assert.equal(hasActiveSecurityPromptChannel({ axBridge: disabledAx }), false);
+    assert.equal(hasActiveSecurityPromptChannel({ axBridge: closedEnabledAx }), true);
+
+    const guard = new SecurityPromptGuard({ probeHelper: async () => undefined, probeJxa: async () => undefined });
+    const reg = new AppSnapshotRegistry();
+    reg.recordMeta("com.apple.TextEdit", { bundleId: "com.apple.TextEdit", pid: process.pid, windowId: 700, windowCount: 1, singleWindowProven: true }, { fromActionPeer: true, processToken: `${process.pid}:c1` });
+
+    // Local + peer agree when channel disabled (test setup)
+    const testExec = new BackgroundActionExecutor({
+      registry: reg,
+      actionPeer: { agentInstanceId: "p-ch", async callTool(_n, _a, _t, opts) { await opts?.prepareDispatch?.(); return { isError: false, content: [{ type: "text", text: "ok" }] }; } },
+      focusPolicyGuard: new FocusPolicyGuard(),
+      securityPromptGuard: guard,
+      explicitSecurityPromptGuard: false,
+      axBridge: disabledAx,
+      postActionDelayMs: 0,
+    });
+    const peerRes = await testExec.dispatch({
+      name: "press_key",
+      app: "com.apple.TextEdit",
+      cleanArgs: { app: "com.apple.TextEdit", key: "Return", key_method: "sky_key" },
+      parsedRef: { ok: true, hasElementRef: false },
+    });
+    assert.equal(peerRes.result.isError, false);
+
+    // Closed enabled PersistentAxBridge must STILL enforce fail-closed SecurityPromptGuard on local point click
+    const closedExec = new BackgroundActionExecutor({
+      registry: reg,
+      actionPeer: { agentInstanceId: "p-ch", async callTool() { throw new Error("unexpected peer"); } },
+      focusPolicyGuard: new FocusPolicyGuard(),
+      securityPromptGuard: guard,
+      explicitSecurityPromptGuard: false,
+      axBridge: closedEnabledAx,
+      pointClickFn: async () => ({ delivered: true, method: "window_post" }),
+      postActionDelayMs: 0,
+    });
+    reg.recordMeta(
+      "com.apple.TextEdit",
+      {
+        bundleId: "com.apple.TextEdit",
+        pid: process.pid,
+        windowId: 700,
+        windowBounds: { x: 0, y: 0, w: 400, h: 300 },
+        windowCount: 1,
+        singleWindowProven: true,
+      },
+      {
+        fromActionPeer: true,
+        includeAx: true,
+        includeScreenshot: true,
+        actionDims: { width: 400, height: 300 },
+        processToken: `${process.pid}:c1`,
+        peerInstanceId: "p-ch",
+        tinyWindowOverride: {
+          wid: 700,
+          bounds: { x: 0, y: 0, width: 400, height: 300 },
+          imgWidth: 400,
+          imgHeight: 300,
+          peerInstanceId: "p-ch",
+        },
+      }
+    );
+    const closedClick = await closedExec.dispatch({
+      name: "click",
+      app: "com.apple.TextEdit",
+      cleanArgs: { app: "com.apple.TextEdit", x: 100, y: 100 },
+      parsedRef: { ok: true, hasElementRef: false },
+    });
+    assert.equal(closedClick.result.isError, true);
+    assert.equal(closedClick.result.code, "SECURITY_PROMPT_UNVERIFIED");
+    assert.equal(closedClick.result.deliveryState, "not_sent");
+  }
+
+  // #6: #handleInteract forwards code/fatal/deliveryState across scroll/type_text/press_key consistently
+  {
+    const sock = path.join(tmpdir(), `cua-ui-fwd-${process.pid}-${Date.now()}.sock`);
+    const peer = {
+      agentInstanceId: "peer-ui-fwd",
+      async listTools() { return { tools: [] }; },
+      async callTool(name, _args, _timeout, opts) {
+        if (name === "list_apps") {
+          return { isError: false, content: [{ type: "text", text: "TextEdit — com.apple.TextEdit [running]" }] };
+        }
+        if (name === "get_app_state") {
+          return { isError: false, content: [{ type: "text", text: `App=com.apple.TextEdit (pid ${process.pid})\n` }] };
+        }
+        await opts?.prepareDispatch?.();
+        opts?.beforeWriteCheck?.();
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+      close() {},
+    };
+    const broker = new ComputerUseBrokerServer({
+      webPort: 0,
+      uiToken: "ui-tok",
+      socketPath: sock,
+      actionPeer: peer,
+      streamPeer: peer,
+      launchHelperOnStart: false,
+      runningAppIdentityFn: async () => ({ pid: process.pid, bundleId: "com.apple.TextEdit", displayName: "TextEdit", processToken: `${process.pid}:ui1` }),
+      processIdentityFn: async (pid) => ({ pid, processToken: `${pid}:ui1` }),
+      axBridge: {
+        enabled: true,
+        async checkPermissions() { return { accessibility: true }; },
+        async probeSecurityPrompts() {
+          return {
+            status: "complete",
+            seq: 1,
+            frontmostPid: 9999,
+            entries: [{ pid: process.pid, windowId: 800, kind: "tcc", boundsPt: { x: 0, y: 0, width: 100, height: 100 } }],
+          };
+        },
+        async close() {},
+      },
+      focusController: {
+        async getFrontmostApp() { return { pid: 100, bundleId: "com.google.antigravity" }; },
+        async restoreFrontmostApp() { return true; },
+        sweepDelaysMs: [],
+      },
+    });
+    await broker.start();
+    try {
+      const uiPort = broker.webAdapter.webPort;
+      for (const kind of ["scroll", "type_text", "press_key"]) {
+        const resp = await fetch(`http://127.0.0.1:${uiPort}/api/interact`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Sidecar-Token": "ui-tok" },
+          body: JSON.stringify({
+            app: "com.apple.TextEdit",
+            brokerBootId: broker.brokerBootId,
+            kind,
+            ...(kind === "scroll" ? { direction: "down", pages: 0.3 } : kind === "type_text" ? { text: "hi" } : { key: "Return" }),
+          }),
+        });
+        const body = await resp.json();
+        assert.equal(body.ok, false);
+        assert.equal(body.code, "SECURITY_PROMPT_PROTECTED");
+        assert.equal(body.fatal, true);
+        assert.equal(body.deliveryState, "not_sent");
+      }
+    } finally {
+      await broker.close();
+      rmSync(sock, { force: true });
+    }
+  }
+});
