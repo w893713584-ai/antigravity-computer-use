@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import process from "node:process";
+import { buildActionReceipt, formatShortReceiptFooter } from "./action-receipt.mjs";
+import { attachDeliveryReceipt } from "./action-executor.mjs";
 import { isWriteOutcomeUnknown } from "./ax-bridge.mjs";
 import {
   SIDECAR_PILL_MARKDOWN,
@@ -78,6 +80,12 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
             description:
               "Launch the target app in the background if it is not running. Defaults to false (read-only observation).",
           },
+          allow_renderer_wake: {
+            type: "boolean",
+            default: true,
+            description:
+              "Allow one-time AXManualAccessibility wake per process generation for Chromium/Electron apps. Pass false for strictly read-only observation.",
+          },
         },
       },
     },
@@ -100,6 +108,12 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
             default: false,
             description:
               "Launch the target app in the background if it is not running. Defaults to false (only queries already-running apps).",
+          },
+          allow_renderer_wake: {
+            type: "boolean",
+            default: true,
+            description:
+              "Allow one-time AXManualAccessibility wake per process generation for Chromium/Electron apps. Pass false for strictly read-only queries.",
           },
         },
       },
@@ -164,7 +178,7 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
           click_count: { type: "integer", minimum: 1, maximum: 3 },
           click_method: {
             type: "string",
-            enum: ["auto", "sky_click", "window_post", "app_post", "accessibility", "global"],
+            enum: ["auto", "sky_click", "window_post", "app_post", "accessibility"],
           },
         },
       },
@@ -208,7 +222,7 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
         properties: {
           app: { type: "string" },
           key: { type: "string" },
-          key_method: { type: "string", enum: ["auto", "sky_key", "window_key", "global"] },
+          key_method: { type: "string", enum: ["auto", "sky_key", "window_key"] },
         },
       },
     },
@@ -221,7 +235,7 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
         properties: {
           app: { type: "string" },
           text: { type: "string" },
-          key_method: { type: "string", enum: ["auto", "sky_key", "window_key", "global"] },
+          key_method: { type: "string", enum: ["auto", "sky_key", "window_key"] },
         },
       },
     },
@@ -264,6 +278,26 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
           app: { type: "string" },
           element_index: { type: ["string", "integer"] },
           action: { type: "string" },
+        },
+      },
+    },
+    {
+      name: "invoke_menu",
+      description:
+        "Invoke a native macOS menu bar item in the target app's focused window via live AXPress without opening menus, raising windows, or falling back to hotkeys.",
+      inputSchema: {
+        type: "object",
+        additionalProperties: false,
+        required: ["app", "window_id", "path"],
+        properties: {
+          app: { type: "string" },
+          window_id: { type: "integer", minimum: 1 },
+          path: {
+            type: "array",
+            minItems: 2,
+            maxItems: 6,
+            items: { type: "string", minLength: 1 },
+          },
         },
       },
     },
@@ -319,19 +353,27 @@ export async function runMcpServer() {
         }
         if (isWriteOutcomeUnknown(err)) {
           const msg = err instanceof Error ? err.message : String(err);
-          return {
-            isError: true,
-            code: "WRITE_OUTCOME_UNKNOWN",
-            deliveryState: "sent_unknown",
-            safeToRetry: false,
-            fatal: true,
-            content: [
-              {
-                type: "text",
-                text: `${msg}\n[Delivery: sent_unknown | ErrorCode: WRITE_OUTCOME_UNKNOWN | SafeToRetry: false]`,
-              },
-            ],
-          };
+          const v1 = buildActionReceipt({
+            dispatch: "sent_unknown",
+            effect: "not_checked",
+            route: params?.name || undefined,
+          });
+          return attachDeliveryReceipt(
+            {
+              isError: true,
+              code: "WRITE_OUTCOME_UNKNOWN",
+              deliveryState: "sent_unknown",
+              safeToRetry: false,
+              fatal: true,
+              content: [
+                {
+                  type: "text",
+                  text: `${msg}\n${formatShortReceiptFooter(v1)}`,
+                },
+              ],
+            },
+            v1
+          );
         }
         throw err;
       }

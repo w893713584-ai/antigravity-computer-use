@@ -147,7 +147,7 @@ test("Slice 1 (P0): Reference-origin tiered validation preserves query bounds/wi
   assert.equal(mutatedFail.ok, false, "Unpinned ref must fail on affirmative element_destroyed_in_background");
   assert.equal(mutatedFail.errorCode, "STALE_REF");
 
-  // Broker end-to-end check: query -> unpinned click(1000001) never triggers whole-tree bindSnapshot and succeeds
+  // Broker end-to-end check covers unpinned clicks and strict pinned window routing.
   const sock = path.join(tmpdir(), `cua-slice1-${process.pid}-${Date.now()}.sock`);
   const brokerBindCalls = [];
   const brokerPeer = {
@@ -252,9 +252,10 @@ test("Slice 1 (P0): Reference-origin tiered validation preserves query bounds/wi
     });
     assert.equal(
       Boolean(pinnedClickRes.isError),
-      false,
-      "Click on fresh pinned OCU query ref @sN:1000001 must succeed without STALE_REF"
+      true,
+      "A pinned query ref without a proven window transport must be refused"
     );
+    assert.doesNotMatch(String(pinnedClickRes.content?.[0]?.text || ""), /STALE_REF/);
     assert.equal(
       brokerBindCalls.includes(qPayload.snapshot_id),
       false,
@@ -463,6 +464,7 @@ test("Slice 2 (P1): Coordinate seam, JXA batched traversal (>420 nodes / >80 chi
         return -25212;
       },
       AXIsProcessTrusted: () => true,
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
       NSBundle: { bundleWithPath: () => ({ load: true }) },
       NSProcessInfo: {
         processInfo: {
@@ -1754,7 +1756,7 @@ test("Slice 4 (Post-Review Regressions): Independent overlap preservation, cross
     await tailServer.close();
   }
 
-  // 4g) Untrusted JXA osascript skips window_post & explicit window_id uses element_index sky_click
+  // 4g) An explicit window target requires a trusted window-bound click route.
   const untrustedSock = path.join(tmpdir(), `cua-untrusted-jxa-${process.pid}-${Date.now()}.sock`);
   let jxaClickCalls = 0;
   let jxaScrollCalls = 0;
@@ -1962,18 +1964,10 @@ test("Slice 4 (Post-Review Regressions): Independent overlap preservation, cross
       { source: "ai" }
     );
     assert.equal(jxaClickCalls, 0, "Untrusted JXA window_post must be skipped so it never silently drops clicks");
-    assert.deepEqual(peerClickArgs, {
-      app: "com.lemon.lvpro",
-      click_method: "sky_click",
-      element_index: "1000035",
-      mouse_button: "left",
-      click_count: 1,
-    });
-    assert.equal(actUntrustedRes.isError, false, `Expected act to succeed via element_index sky_click, got: ${actUntrustedRes.content?.[0]?.text}`);
-    const actUntrustedPayload = JSON.parse(actUntrustedRes.content[0].text);
-    assert.equal(actUntrustedPayload.verified, true);
-    assert.equal(actUntrustedPayload.clicksSent, 1);
-    assert.equal(actUntrustedPayload.route, "click:sky_click");
+    assert.equal(peerClickArgs, null);
+    assert.equal(actUntrustedRes.isError, true);
+    const actUntrustedPayload = JSON.parse(actUntrustedRes.content[0].text.replace(/^\[[^\]]+\]\s*/, ""));
+    assert.equal(actUntrustedPayload.clicksSent, 0);
 
     const scrollFallbackRes = await untrustedServer.actionExecutor.executeActScroll({
       app: "com.lemon.lvpro",

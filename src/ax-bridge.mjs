@@ -6,6 +6,95 @@ import { BROWSER_TITLE_SUFFIX_PATTERN, MAX_LINE_BUFFER_BYTES } from "./constants
 const execFileAsync = promisify(execFile);
 const DEFAULT_CALL_TIMEOUT_MS = 2500;
 
+const MAX_INVOKE_MENU_PATH_SEGMENTS = 6;
+const MIN_INVOKE_MENU_PATH_SEGMENTS = 2;
+const MAX_INVOKE_MENU_SEGMENT_BYTES = 128;
+
+/**
+ * Normalize a macOS menu title/label for unique exact sibling matching:
+ * Unicode NFC + trim + unify ASCII `...` and Unicode ellipsis `…`.
+ */
+export function normalizeMenuLabel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().normalize("NFC").replace(/\.\.\./gu, "\u2026");
+}
+
+/**
+ * Validate closed-schema arguments for `invoke_menu`:
+ * `{ app: non-empty string, window_id: positive safe int, path: string[2..6] }`.
+ */
+export function validateInvokeMenuArgs(rawArgs) {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    return {
+      ok: false,
+      code: "INVALID_ARGS",
+      message: "invoke_menu requires an argument object { app, window_id, path }.",
+    };
+  }
+  const allowedKeys = new Set(["app", "window_id", "path"]);
+  for (const k of Object.keys(rawArgs)) {
+    if (!allowedKeys.has(k)) {
+      return {
+        ok: false,
+        code: "INVALID_ARGS",
+        message: `invoke_menu received unsupported parameter '${k}'.`,
+      };
+    }
+  }
+  if (typeof rawArgs.app !== "string" || !rawArgs.app.trim()) {
+    return {
+      ok: false,
+      code: "INVALID_ARGS",
+      message: "invoke_menu requires a non-empty string 'app'.",
+    };
+  }
+  if (!Number.isSafeInteger(rawArgs.window_id) || rawArgs.window_id <= 0) {
+    return {
+      ok: false,
+      code: "INVALID_ARGS",
+      message: "invoke_menu requires a positive integer 'window_id'.",
+    };
+  }
+  if (
+    !Array.isArray(rawArgs.path) ||
+    rawArgs.path.length < MIN_INVOKE_MENU_PATH_SEGMENTS ||
+    rawArgs.path.length > MAX_INVOKE_MENU_PATH_SEGMENTS
+  ) {
+    return {
+      ok: false,
+      code: "INVALID_ARGS",
+      message: `invoke_menu requires 'path' with ${MIN_INVOKE_MENU_PATH_SEGMENTS}..${MAX_INVOKE_MENU_PATH_SEGMENTS} non-empty menu segments.`,
+    };
+  }
+  const cleanPath = [];
+  for (let i = 0; i < rawArgs.path.length; i += 1) {
+    const seg = rawArgs.path[i];
+    if (typeof seg !== "string" || !seg.trim()) {
+      return {
+        ok: false,
+        code: "INVALID_ARGS",
+        message: `invoke_menu path[${i}] must be a non-empty string.`,
+      };
+    }
+    if (Buffer.byteLength(seg, "utf8") > MAX_INVOKE_MENU_SEGMENT_BYTES) {
+      return {
+        ok: false,
+        code: "INVALID_ARGS",
+        message: `invoke_menu path[${i}] exceeds ${MAX_INVOKE_MENU_SEGMENT_BYTES} UTF-8 bytes.`,
+      };
+    }
+    cleanPath.push(seg);
+  }
+  return {
+    ok: true,
+    value: {
+      app: rawArgs.app.trim(),
+      window_id: rawArgs.window_id,
+      path: cleanPath,
+    },
+  };
+}
+
 /**
  * Return whether an adapter or bridge response indicates an uncertain `sent_unknown` write.
  */
@@ -25,9 +114,14 @@ export function isWriteOutcomeUnknown(res) {
 export function throwIfSentUnknown(res, label = "AX bridge write") {
   if (res?.deliveryState === "sent_unknown") {
     const err = new Error(`${label} (${res.reason || "sent_unknown"})`);
-    err.code = "WRITE_OUTCOME_UNKNOWN";
+    err.code = res.code || "WRITE_OUTCOME_UNKNOWN";
     err.deliveryState = "sent_unknown";
     err.dispatched = true;
+    err.partial = Boolean(res.partial);
+    err.fatal = Boolean(res.fatal);
+    if (res.securityPrompt) err.securityPrompt = res.securityPrompt;
+    err.reason = res.reason || "sent_unknown";
+    err.detail = res;
     throw err;
   }
   return res;
@@ -103,7 +197,7 @@ ObjC.bindFunction("CFCopyDescription", ["id", ["void*"]]);
 ObjC.bindFunction("CFRunLoopRunInMode", ["int", ["void*", "double", "bool"]]);
 var hasAxGetWindowFn = false;
 try {
-  ObjC.bindFunction("_AXUIElementGetWindow", ["int", ["void*", "unsigned int*"]]);
+  ObjC.bindFunction("_AXUIElementGetWindow", ["int", ["id", "unsigned int*"]]);
   hasAxGetWindowFn = typeof $._AXUIElementGetWindow === "function";
 } catch (e) {}
 try {
@@ -184,6 +278,27 @@ var EDITABLE_ROLES = {
   AXSecureTextField: true
 };
 var SAFE_INSERT_ROLES = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"];
+var TERMINAL_BUNDLE_ID_SET = {
+  "co.zeit.hyper": true,
+  "com.apple.Terminal": true,
+  "com.github.wez.wezterm": true,
+  "com.googlecode.iterm2": true,
+  "com.mitchellh.ghostty": true,
+  "dev.warp.Warp-Stable": true,
+  "dev.zed.Zed.Helper": true,
+  "io.alacritty": true,
+  "net.kovidgoyal.kitty": true,
+  "org.alacritty": true
+};
+function tokOfApp(a) {
+  if (!a || a.isNil() || !a.launchDate || a.launchDate.isNil()) return null;
+  return Number(a.processIdentifier) + ":" + Number(a.launchDate.timeIntervalSince1970).toFixed(6);
+}
+function tokMatchStr(a, b) {
+  if (!a || !b) return false;
+  var pa = String(a).split(":"), pb = String(b).split(":");
+  return pa[0] === pb[0] && Math.abs(Number(pa[1]) - Number(pb[1])) <= 2.0;
+}
 
 var retainedOrder = [];
 var retainedSnapshots = {};
@@ -205,7 +320,7 @@ function pumpRunLoop() {
 }
 
 function castOutRefAndRelease(outRef) {
-  if (!outRef) return null;
+  if (outRef === null || outRef === undefined) return null;
   var obj = ObjC.castRefToObject(outRef);
   try {
     $.CFRelease(outRef);
@@ -216,7 +331,7 @@ function castOutRefAndRelease(outRef) {
 function readAttrWithCode(el, name) {
   var out = Ref();
   var code = Number($.AXUIElementCopyAttributeValue(el, $(name), out));
-  if (code !== 0 || !out[0]) {
+  if (code !== 0 || out[0] === null || out[0] === undefined) {
     return { code: code, val: null };
   }
   return { code: 0, val: castOutRefAndRelease(out[0]) };
@@ -239,7 +354,8 @@ function readStr(el, name) {
 
 function readBool(el, name) {
   var obj = readAttr(el, name);
-  if (!obj) return null;
+  if (obj === null || obj === undefined) return null;
+  if (typeof obj === "boolean") return obj;
   try {
     return Boolean(ObjC.unwrap(obj));
   } catch (e) {
@@ -591,18 +707,41 @@ function handleFrontmostApp() {
 function handleRestoreFrontmost(params) {
   var pid = Number(params.pid || 0);
   if (!pid || pid <= 0) return { ok: false, reason: "invalid_pid", definitive: true };
-  function tokOf(a) {
-    if (!a || a.isNil() || !a.launchDate || a.launchDate.isNil()) return null;
-    return Number(a.processIdentifier) + ":" + Number(a.launchDate.timeIntervalSince1970).toFixed(6);
-  }
-  function tokMatch(a, b) {
-    if (!a || !b) return true;
-    var pa = String(a).split(":"), pb = String(b).split(":");
-    return pa[0] === pb[0] && Math.abs(Number(pa[1]) - Number(pb[1])) <= 2.0;
-  }
+  var guarded = Boolean(params.guarded);
   var expFrontPid = Number(params.expectedFrontmostPid || 0);
   var expFrontTok = params.expectedFrontmostProcessToken ? String(params.expectedFrontmostProcessToken) : "";
   var expRestoreTok = params.expectedRestoreProcessToken ? String(params.expectedRestoreProcessToken) : "";
+  if (guarded && (!expFrontPid || expFrontPid <= 0)) {
+    return { ok: false, reason: "missing_expected_frontmost", definitive: true };
+  }
+  if (guarded) {
+    if (typeof $.CGEventSourceSecondsSinceLastEventType !== "function") {
+      return { ok: false, reason: "gesture_probe_unavailable", definitive: true };
+    }
+    var hidState = typeof $.kCGEventSourceStateHIDSystemState === "number" ? $.kCGEventSourceStateHIDSystemState : 1;
+    var rawLookbackMs = Number(params.humanGestureLookbackMs);
+    var lookbackSec = Math.max(0.05, Math.min(10.0, (Number.isFinite(rawLookbackMs) && rawLookbackMs > 0 ? rawLookbackMs : 900) / 1000));
+    var sinceLeft = Number($.CGEventSourceSecondsSinceLastEventType(hidState, 1));
+    var sinceRight = Number($.CGEventSourceSecondsSinceLastEventType(hidState, 3));
+    var sinceOther = Number($.CGEventSourceSecondsSinceLastEventType(hidState, 25));
+    var sinceFlags = Number($.CGEventSourceSecondsSinceLastEventType(hidState, 12));
+    if (
+      !Number.isFinite(sinceLeft) ||
+      !Number.isFinite(sinceRight) ||
+      !Number.isFinite(sinceOther) ||
+      !Number.isFinite(sinceFlags)
+    ) {
+      return { ok: false, reason: "gesture_probe_invalid", definitive: true };
+    }
+    if (
+      sinceLeft < lookbackSec ||
+      sinceRight < lookbackSec ||
+      sinceOther < lookbackSec ||
+      sinceFlags < lookbackSec
+    ) {
+      return { ok: false, reason: "human_gesture_recent", definitive: true };
+    }
+  }
   if (expFrontPid > 0 || expFrontTok) {
     var cur = $.NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!cur || cur.isNil()) {
@@ -611,7 +750,7 @@ function handleRestoreFrontmost(params) {
     if (expFrontPid > 0 && Number(cur.processIdentifier) !== expFrontPid) {
       return { ok: false, reason: "foreground_changed", definitive: true };
     }
-    if (expFrontTok && !tokMatch(tokOf(cur), expFrontTok)) {
+    if (expFrontTok && !tokMatchStr(tokOfApp(cur), expFrontTok)) {
       return { ok: false, reason: "foreground_changed", definitive: true };
     }
   }
@@ -619,11 +758,28 @@ function handleRestoreFrontmost(params) {
   if (!app || app.isNil() || Boolean(app.terminated)) {
     return { ok: false, reason: "restore_target_exited", definitive: true };
   }
-  if (expRestoreTok && !tokMatch(tokOf(app), expRestoreTok)) {
+  if (expRestoreTok && !tokMatchStr(tokOfApp(app), expRestoreTok)) {
     return { ok: false, reason: "restore_target_restarted", definitive: true };
   }
+  var guardRes = evaluateJxaSecurityPromptGuard({
+    routeKind: "focus_restore",
+    pid: pid,
+    requiresForegroundFocus: true
+  });
+  if (!guardRes.ok) {
+    return {
+      ok: false,
+      delivered: false,
+      deliveryState: "not_sent",
+      fatal: true,
+      code: guardRes.code,
+      reason: guardRes.reason,
+      securityPrompt: guardRes.securityPrompt,
+      definitive: true
+    };
+  }
   var ok = Boolean(app.activateWithOptions(2));
-  return { ok: ok, definitive: true };
+  return ok ? { ok: true, definitive: true } : { ok: false, reason: "activate_failed", definitive: true };
 }
 
 function handleFindRunningApp(params) {
@@ -1222,39 +1378,172 @@ function handleInsertSelectedText(params) {
   var pid = Number(params.pid || 0);
   var text = String(params.text || "");
   if (!pid || pid <= 0 || !text.length) {
-    return { delivered: false, verified: false, reason: "invalid_args" };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "invalid_args" };
+  }
+  var runApp = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+  if (!runApp || runApp.isNil() || Boolean(runApp.terminated)) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "target_not_running" };
+  }
+  var expTok = params.expectedProcessToken ? String(params.expectedProcessToken) : "";
+  if (expTok && !tokMatchStr(tokOfApp(runApp), expTok)) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "process_changed" };
+  }
+  var liveBid = runApp.bundleIdentifier && !runApp.bundleIdentifier.isNil()
+    ? String(ObjC.unwrap(runApp.bundleIdentifier))
+    : "";
+  var expBid = params.expectedBundleId ? String(params.expectedBundleId) : "";
+  if (expBid && liveBid && liveBid !== expBid) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      reason: "bundle_id_mismatch",
+      bundleId: liveBid
+    };
+  }
+  if (liveBid && TERMINAL_BUNDLE_ID_SET[liveBid] === true) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      reason: "terminal_app",
+      bundleId: liveBid
+    };
   }
   var appEl = createAppElement(pid, 0.75);
-  var focused = readAttr(appEl, "AXFocusedUIElement");
-  if (!focused) {
-    return { delivered: false, verified: false, reason: "no_focused_element" };
+  var focusedOut = readAttrWithCode(appEl, "AXFocusedUIElement");
+  if (focusedOut.code !== 0 || !focusedOut.val) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      reason: focusedOut.code === -25211 ? "ax_api_disabled" : "no_focused_element",
+      code: focusedOut.code
+    };
   }
+  var focused = focusedOut.val;
   var role = readStr(focused, "AXRole");
   if (SAFE_INSERT_ROLES.indexOf(role) < 0) {
-    return { delivered: false, verified: false, reason: "unsupported_role", role: role };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "unsupported_role", role: role };
   }
   if (readStr(focused, "AXSubrole") === "AXSecureTextField") {
-    return { delivered: false, verified: false, reason: "secure_field", role: role };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "secure_field", role: role };
   }
   var reqWid = Number(params.wid || 0);
-  if (reqWid > 0 && hasAxGetWindowFn) {
+  if (reqWid > 0) {
+    if (!hasAxGetWindowFn) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "focused_window_unproven" };
+    }
     var fOwned = verifyElementWindowOwnership(focused, null, reqWid);
     if (fOwned.effectiveWid > 0 && fOwned.effectiveWid !== reqWid) {
-      return { delivered: false, verified: false, reason: "focused_window_mismatch", wid: fOwned.effectiveWid };
+      return {
+        delivered: false,
+        verified: false,
+        deliveryState: "not_sent",
+        reason: "focused_window_mismatch",
+        wid: fOwned.effectiveWid
+      };
+    }
+    if (!(fOwned.effectiveWid > 0)) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "focused_window_unproven" };
     }
   }
   var settableRef = Ref();
-  if (Number($.AXUIElementIsAttributeSettable(focused, $("AXSelectedText"), settableRef)) !== 0 || !settableRef[0]) {
-    return { delivered: false, verified: false, reason: "not_settable", role: role };
+  var canSetErr = Number($.AXUIElementIsAttributeSettable(focused, $("AXSelectedText"), settableRef));
+  if (canSetErr === -25201) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_illegal_argument", code: canSetErr, role: role };
   }
-  var beforeVal = readStr(focused, "AXValue");
-  var setErr = Number($.AXUIElementSetAttributeValue(focused, $("AXSelectedText"), $(text)));
-  if (setErr !== 0) {
-    return { delivered: false, verified: false, reason: "ax_set_error", code: setErr };
+  if (canSetErr === -25202) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_invalid_ui_element", code: canSetErr, role: role };
   }
-  var afterVal = readStr(focused, "AXValue");
-  var verified = afterVal.indexOf(text) >= 0 || afterVal !== beforeVal;
-  return { delivered: true, verified: Boolean(verified), reason: verified ? "ok" : "unverified" };
+  if (canSetErr === -25211) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_api_disabled", code: canSetErr, role: role };
+  }
+  if (canSetErr !== 0 || !settableRef[0]) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "not_settable", code: canSetErr, role: role };
+  }
+  var beforeRes = readAttrWithCode(focused, "AXValue");
+  var hasBeforeVal = beforeRes.code === 0 && beforeRes.val !== null;
+  var beforeVal = "";
+  if (hasBeforeVal) {
+    try {
+      var rawBefore = ObjC.unwrap(beforeRes.val);
+      if (rawBefore === undefined || rawBefore === null) {
+        hasBeforeVal = false;
+      } else {
+        beforeVal = String(rawBefore);
+      }
+    } catch (eBefore) {
+      hasBeforeVal = false;
+    }
+  }
+  var focusedWinId = getAxWindowId(focused) || (Number(params.wid || 0) > 0 ? Number(params.wid) : 0);
+  var guardRes = evaluateJxaSecurityPromptGuard({
+    routeKind: "ax",
+    pid: pid,
+    windowId: focusedWinId
+  });
+  if (!guardRes.ok) {
+    return guardRes;
+  }
+  var writeEntered = false;
+  var setErr = 0;
+  try {
+    writeEntered = true;
+    setErr = Number($.AXUIElementSetAttributeValue(focused, $("AXSelectedText"), $(text)));
+  } catch (eWrite) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: writeEntered ? "sent_unknown" : "not_sent",
+      reason: writeEntered ? "ax_set_exception" : "ax_prewrite_exception",
+      role: role
+    };
+  }
+  if (setErr === 0) {
+    var verified = false;
+    try {
+      var afterRes = readAttrWithCode(focused, "AXValue");
+      if (hasBeforeVal && afterRes.code === 0 && afterRes.val !== null) {
+        var rawAfter = ObjC.unwrap(afterRes.val);
+        if (rawAfter !== undefined && rawAfter !== null) {
+          var afterVal = String(rawAfter);
+          verified = afterVal !== beforeVal;
+        }
+      }
+    } catch (eAfter) {
+      verified = false;
+    }
+    return {
+      delivered: true,
+      verified: Boolean(verified),
+      deliveryState: "delivered",
+      reason: verified ? "ok" : "unverified"
+    };
+  }
+  if (setErr === -25205) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_attribute_unsupported", code: setErr, role: role };
+  }
+  if (setErr === -25208) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_not_implemented", code: setErr, role: role };
+  }
+  if (setErr === -25201) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_illegal_argument", code: setErr, role: role };
+  }
+  if (setErr === -25202) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_invalid_ui_element", code: setErr, role: role };
+  }
+  if (setErr === -25211) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_api_disabled", code: setErr, role: role };
+  }
+  return {
+    delivered: false,
+    verified: false,
+    deliveryState: "sent_unknown",
+    reason: setErr === -25200 ? "ax_failure" : (setErr === -25204 ? "ax_cannot_complete" : "ax_set_unknown_error"),
+    code: setErr,
+    role: role
+  };
 }
 
 function findScrollBarFromElementOrWindow(resolved, barAttr, targetId) {
@@ -1312,13 +1601,25 @@ function handleScroll(params) {
     params.elementIndex,
     params.elementMeta || null,
     params.windowTitle || "",
-    params.wid || 0
+    params.wid || params.requiredWindowId || 0
   );
-  if (Number(params.wid || 0) > 0 && (resolved.el || resolved.winEl) && hasAxGetWindowFn) {
+  var reqWid = Number(params.requiredWindowId || 0);
+  var effScrollWid = Number(params.wid || 0);
+  if (reqWid > 0) {
+    if (!resolved.el && !resolved.winEl) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN" };
+    }
+    var reqOwn = requireExactElementWindowOwnership(resolved.el, resolved.winEl || null, reqWid);
+    if (!reqOwn.ok) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN" };
+    }
+    effScrollWid = reqOwn.effectiveWid;
+  } else if (Number(params.wid || 0) > 0 && (resolved.el || resolved.winEl) && hasAxGetWindowFn) {
     var scrollOwned = verifyElementWindowOwnership(resolved.el, resolved.winEl || null, params.wid);
     if (scrollOwned.effectiveWid > 0 && scrollOwned.effectiveWid !== Number(params.wid)) {
-      return { delivered: false, verified: false, reason: "element_window_mismatch" };
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "element_window_mismatch" };
     }
+    if (scrollOwned.effectiveWid > 0) effScrollWid = scrollOwned.effectiveWid;
   }
   var bar = findScrollBarFromElementOrWindow(
     resolved,
@@ -1327,6 +1628,14 @@ function handleScroll(params) {
   );
   if (!bar) {
     return { delivered: false, verified: false, reason: "no_scrollbar" };
+  }
+  var scrollGuard = evaluateJxaSecurityPromptGuard({
+    routeKind: "ax",
+    pid: pid,
+    windowId: effScrollWid > 0 ? effScrollWid : 0
+  });
+  if (!scrollGuard.ok) {
+    return scrollGuard;
   }
 
 ` + AX_SCROLLBAR_PERFORM_JXA + String.raw`
@@ -1342,20 +1651,37 @@ function handleContextMenu(params) {
     params.elementIndex,
     params.elementMeta || null,
     params.windowTitle || "",
-    params.wid || 0
+    params.wid || params.requiredWindowId || 0
   );
   if (!resolved.el) {
     return { delivered: false, verified: false, reason: "element_not_found" };
   }
-  if (Number(params.wid || 0) > 0 && hasAxGetWindowFn) {
+  var reqWid = Number(params.requiredWindowId || 0);
+  var effMenuWid = Number(params.wid || 0);
+  if (reqWid > 0) {
+    var reqMenuOwn = requireExactElementWindowOwnership(resolved.el, resolved.winEl || null, reqWid);
+    if (!reqMenuOwn.ok) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN" };
+    }
+    effMenuWid = reqMenuOwn.effectiveWid;
+  } else if (Number(params.wid || 0) > 0 && hasAxGetWindowFn) {
     var menuOwned = verifyElementWindowOwnership(resolved.el, resolved.winEl || null, params.wid);
     if (menuOwned.effectiveWid > 0 && menuOwned.effectiveWid !== Number(params.wid)) {
-      return { delivered: false, verified: false, reason: "element_window_mismatch" };
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "element_window_mismatch" };
     }
+    if (menuOwned.effectiveWid > 0) effMenuWid = menuOwned.effectiveWid;
   }
   var actions = getActionNames(resolved.el);
   if (actions.indexOf("AXShowMenu") < 0) {
     return { delivered: false, verified: false, reason: "not_advertised" };
+  }
+  var menuGuard = evaluateJxaSecurityPromptGuard({
+    routeKind: "ax",
+    pid: pid,
+    windowId: effMenuWid > 0 ? effMenuWid : 0
+  });
+  if (!menuGuard.ok) {
+    return menuGuard;
   }
   var err = Number($.AXUIElementPerformAction(resolved.el, $("AXShowMenu")));
   return { delivered: err === 0, verified: err === 0, reason: err === 0 ? "ok" : "ax_error" };
@@ -1630,25 +1956,31 @@ function handleWindowScroll(params) {
     return { delivered: false, verified: false, deliveryState: "not_sent", reason: "scroll_wheel_unavailable" };
   }
 
+  var reqWid = Number(params.requiredWindowId || 0);
   var win = resolveTargetCgWindow(
     pid,
     params.windowTitle || "",
-    params.wid || null,
+    reqWid > 0 ? reqWid : (params.wid || null),
     params.windowBounds || null,
     null
   );
   if (!win || win.w <= 0 || win.h <= 0) {
     return { delivered: false, verified: false, deliveryState: "not_sent", reason: "window_not_found" };
   }
+  if (reqWid > 0 && win.wid !== reqWid) {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN", wid: win.wid };
+  }
 
   var useSkyLight = Boolean(hasSkyLightWindowPost && win.wid > 0);
-  if (!useSkyLight && params.allowAppPostFallback !== true) {
+  if (!useSkyLight && (reqWid > 0 || params.allowAppPostFallback !== true)) {
     return {
       delivered: false,
       verified: false,
       deliveryState: "not_sent",
       method: null,
-      reason: !hasSkyLightWindowPost ? "skylight_unavailable" : "window_id_unavailable"
+      reason: reqWid > 0
+        ? "WINDOW_ROUTE_UNPROVEN"
+        : (!hasSkyLightWindowPost ? "skylight_unavailable" : "window_id_unavailable")
     };
   }
   if (!isJxaEventPostTrusted()) {
@@ -1678,6 +2010,20 @@ function handleWindowScroll(params) {
   }
   var screenX = win.x + localX;
   var screenY = win.y + localY;
+  var wScrollGuard = evaluateJxaSecurityPromptGuard({
+    routeKind: "window_scroll",
+    pid: pid,
+    windowId: win.wid,
+    pointPt: { x: screenX, y: screenY }
+  });
+  if (!wScrollGuard.ok) {
+    return wScrollGuard;
+  }
+  var scrollProcessToken = getJxaProcessToken(pid);
+  if (!scrollProcessToken) return { delivered: false, deliveryState: "not_sent", reason: "PROCESS_IDENTITY_UNPROVEN" };
+  if (params.expectedProcessToken && !sameProcessTokenLoose(params.expectedProcessToken, scrollProcessToken, pid)) {
+    return { delivered: false, deliveryState: "not_sent", reason: "PROCESS_TOKEN_MISMATCH" };
+  }
 
   var dir = String(params.direction || "down").toLowerCase();
   var isVertical = dir === "up" || dir === "down" || (dir !== "left" && dir !== "right");
@@ -1751,6 +2097,11 @@ function handleWindowScroll(params) {
     }
 
     for (var i = 0; i < steps; i++) {
+      var stepWin = resolveTargetCgWindow(pid, params.windowTitle || "", win.wid, null, null);
+      var stepGuard = evaluateJxaSecurityPromptGuard({ routeKind: "window_scroll", pid: pid, windowId: win.wid, pointPt: { x: screenX, y: screenY } });
+      if (!stepWin || stepWin.wid !== win.wid || !sameProcessTokenLoose(scrollProcessToken, getJxaProcessToken(pid), pid) || !stepGuard.ok) {
+        return { delivered: false, verified: false, deliveryState: anyPosted ? "sent_unknown" : "not_sent", fatal: true, code: stepGuard.code || "WINDOW_ROUTE_UNPROVEN", reason: stepGuard.reason || "WINDOW_ROUTE_UNPROVEN", securityPrompt: stepGuard.securityPrompt };
+      }
       var stepDy = i === steps - 1 ? totalDy - sentDy : Math.round(totalDy / steps);
       var stepDx = i === steps - 1 ? totalDx - sentDx : Math.round(totalDx / steps);
       sentDy += stepDy;
@@ -1798,6 +2149,358 @@ function getAxWindowId(el) {
     }
   } catch (e) {}
   return 0;
+}
+
+function findExactWindowElementByWid(appEl, reqWid) {
+  if (!(reqWid > 0)) return { winEl: null, axReadError: false };
+  var focusedWin = readAttr(appEl, "AXFocusedWindow");
+  if (focusedWin && getAxWindowId(focusedWin) === reqWid) {
+    return { winEl: focusedWin, axReadError: false };
+  }
+  var mainWin = readAttr(appEl, "AXMainWindow");
+  if (mainWin && getAxWindowId(mainWin) === reqWid) {
+    return { winEl: mainWin, axReadError: false };
+  }
+  var winsRes = readAttrWithCode(appEl, "AXWindows");
+  if (winsRes.code !== 0 || !winsRes.val) {
+    var unexpected = winsRes.code !== -25205 && winsRes.code !== -25208 && winsRes.code !== -25212;
+    return { winEl: null, axReadError: unexpected };
+  }
+  var count = winsRes.val.count ? Number(winsRes.val.count) : 0;
+  for (var i = 0; i < count; i++) {
+    var cand = winsRes.val.objectAtIndex(i);
+    if (getAxWindowId(cand) === reqWid) {
+      return { winEl: cand, axReadError: false };
+    }
+  }
+  return { winEl: null, axReadError: false };
+}
+
+function isObserveSecureField(axRole, roleDesc, subrole) {
+  if (axRole === "AXSecureTextField" || subrole === "AXSecureTextField") return true;
+  var combo = String(axRole || "") + " " + String(roleDesc || "") + " " + String(subrole || "");
+  return /SecureTextField|secure\s+text\s+field|password|安全文本|密码/i.test(combo);
+}
+
+function isObserveNonFatalAxCode(code) {
+  return code === 0 || code === -25205 || code === -25208 || code === -25212;
+}
+
+function handleObserveWindow(params) {
+  var pid = Number(params.pid || 0);
+  var reqWid = Number(params.wid || params.windowId || 0);
+  var expectedToken = params.processToken ? String(params.processToken) : null;
+  var maxNodes = Math.max(1, Math.min(2000, Number(params.maxNodes) || 800));
+  var maxObservations = Math.max(1, Math.min(1000, Number(params.maxObservations) || 500));
+  var budgetSec = Math.max(0.05, Math.min(2.0, (Number(params.budgetMs) || 450) / 1000));
+  var maxBytes = 240 * 1024;
+  var reasonMap = {};
+  var orderedReasons = [
+    "node_limit",
+    "time_limit",
+    "row_limit",
+    "byte_limit",
+    "ax_read_error",
+    "window_mismatch",
+    "process_changed",
+    "unrealized_content",
+    "untrusted_source",
+  ];
+  function buildReasons() {
+    var out = [];
+    for (var ri = 0; ri < orderedReasons.length; ri++) {
+      if (reasonMap[orderedReasons[ri]]) out.push(orderedReasons[ri]);
+    }
+    return out;
+  }
+
+  var preIdent = pid > 0 ? resolveJxaPidIdentity(pid) : { alive: false, bundleId: null, processToken: null };
+  var outTarget = {
+    bundleId: (params.bundleId ? String(params.bundleId) : null) || preIdent.bundleId || null,
+    pid: pid > 0 ? pid : null,
+    processToken: preIdent.processToken || expectedToken || null,
+    windowId: reqWid > 0 ? reqWid : null,
+  };
+
+  if (typeof $.AXIsProcessTrusted === "function" && !$.AXIsProcessTrusted()) {
+    reasonMap.untrusted_source = true;
+    return {
+      target: outTarget,
+      title: null,
+      source: "native_ax",
+      sourceTrusted: false,
+      walk_complete: false,
+      elements_complete: false,
+      observations_truncated: false,
+      elements: [],
+      incompleteReasons: buildReasons(),
+    };
+  }
+
+  if (
+    !(pid > 0) ||
+    !preIdent.alive ||
+    (expectedToken && !sameProcessTokenLoose(expectedToken, preIdent.processToken, pid))
+  ) {
+    reasonMap.process_changed = true;
+    return {
+      target: outTarget,
+      title: null,
+      source: "native_ax",
+      sourceTrusted: true,
+      walk_complete: false,
+      elements_complete: false,
+      observations_truncated: false,
+      elements: [],
+      incompleteReasons: buildReasons(),
+    };
+  }
+
+  if (!(reqWid > 0)) {
+    reasonMap.window_mismatch = true;
+    return {
+      target: outTarget,
+      title: null,
+      source: "native_ax",
+      sourceTrusted: true,
+      walk_complete: false,
+      elements_complete: false,
+      observations_truncated: false,
+      elements: [],
+      incompleteReasons: buildReasons(),
+    };
+  }
+
+  var appEl = createAppElement(pid, Math.min(0.75, Math.max(0.25, budgetSec)));
+  var foundWin = findExactWindowElementByWid(appEl, reqWid);
+  if (foundWin.axReadError) {
+    reasonMap.ax_read_error = true;
+  }
+  if (!foundWin.winEl) {
+    reasonMap.window_mismatch = true;
+    return {
+      target: outTarget,
+      title: null,
+      source: "native_ax",
+      sourceTrusted: true,
+      walk_complete: false,
+      elements_complete: false,
+      observations_truncated: false,
+      elements: [],
+      incompleteReasons: buildReasons(),
+    };
+  }
+
+  var winEl = foundWin.winEl;
+  var titleRes = readAttrWithCode(winEl, "AXTitle");
+  if (!isObserveNonFatalAxCode(titleRes.code)) {
+    reasonMap.ax_read_error = true;
+  }
+  var winTitle = "";
+  if (titleRes.code === 0 && titleRes.val) {
+    try {
+      var uTitle = ObjC.unwrap(titleRes.val);
+      if (uTitle !== undefined && uTitle !== null) winTitle = String(uTitle);
+    } catch (e) {}
+  }
+
+  var observations = [];
+  var elements = [];
+  var observationsTruncated = false;
+  var elementsTruncated = false;
+  var byteCount = 256;
+  var visited = 0;
+  var startUptime = Number($.NSProcessInfo.processInfo.systemUptime || 0);
+  var stack = [{ el: winEl, inWebArea: false }];
+
+  function readObserveStr(el, attrName) {
+    var r = readAttrWithCode(el, attrName);
+    if (!isObserveNonFatalAxCode(r.code)) {
+      reasonMap.ax_read_error = true;
+    }
+    if (r.code !== 0 || !r.val) return "";
+    try {
+      var raw = ObjC.unwrap(r.val);
+      return raw === undefined || raw === null ? "" : String(raw);
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function pushObservationRow(row) {
+    var est = JSON.stringify(row).length + 2;
+    if (observations.length >= maxObservations) {
+      observationsTruncated = true;
+      reasonMap.row_limit = true;
+      return false;
+    }
+    if (byteCount + est > maxBytes) {
+      observationsTruncated = true;
+      reasonMap.byte_limit = true;
+      return false;
+    }
+    byteCount += est;
+    observations.push(row);
+    return true;
+  }
+
+  function pushElementRow(row) {
+    var est = JSON.stringify(row).length + 2;
+    if (byteCount + est > maxBytes) {
+      elementsTruncated = true;
+      reasonMap.byte_limit = true;
+      return false;
+    }
+    byteCount += est;
+    elements.push(row);
+    return true;
+  }
+
+  while (stack.length > 0 && visited < maxNodes) {
+    if (visited > 0 && (visited & 7) === 0) {
+      var elapsed = Number($.NSProcessInfo.processInfo.systemUptime || 0) - startUptime;
+      if (elapsed >= budgetSec) {
+        reasonMap.time_limit = true;
+        break;
+      }
+    }
+    var curNode = stack.pop();
+    var cur = curNode.el;
+    visited += 1;
+
+    var axRole = readObserveStr(cur, "AXRole");
+    var inWebArea = Boolean(curNode.inWebArea) || axRole === "AXWebArea";
+    var roleDesc = readObserveStr(cur, "AXRoleDescription");
+    var subrole = readObserveStr(cur, "AXSubrole");
+    var title = readObserveStr(cur, "AXTitle");
+    var desc = readObserveStr(cur, "AXDescription");
+    var help = readObserveStr(cur, "AXHelp");
+    var ident = readObserveStr(cur, "AXIdentifier") || readObserveStr(cur, "AXDOMIdentifier");
+    var isSecure = isObserveSecureField(axRole, roleDesc, subrole);
+    var enabledVal = null;
+    var enabledRes = readAttrWithCode(cur, "AXEnabled");
+    if (enabledRes.code === 0 && enabledRes.val) {
+      try { enabledVal = Boolean(ObjC.unwrap(enabledRes.val)); } catch (e) {}
+    }
+
+    var valueStr = "";
+    if (!isSecure) {
+      var valRes = readAttrWithCode(cur, "AXValue");
+      if (valRes.code === 0 && valRes.val) {
+        try {
+          var rawVal = ObjC.unwrap(valRes.val);
+          if (typeof rawVal === "string" || typeof rawVal === "number" || typeof rawVal === "boolean") {
+            valueStr = String(rawVal);
+          }
+        } catch (e) {}
+      }
+    }
+
+    if (axRole === "AXWebArea") {
+      reasonMap.unrealized_content = true;
+    } else if (axRole === "AXTable" || axRole === "AXOutline" || axRole === "AXList" || axRole === "AXCollectionView") {
+      var rowsAttr = readAttrWithCode(cur, "AXRows");
+      var visRowsAttr = readAttrWithCode(cur, "AXVisibleRows");
+      var rowCount = rowsAttr.code === 0 && rowsAttr.val && rowsAttr.val.count ? Number(rowsAttr.val.count) : 0;
+      var visCount = visRowsAttr.code === 0 && visRowsAttr.val && visRowsAttr.val.count ? Number(visRowsAttr.val.count) : 0;
+      if (rowCount > visCount && visCount >= 0) {
+        reasonMap.unrealized_content = true;
+      }
+    }
+
+    if (isSecure) {
+      pushObservationRow({
+        kind: "redacted",
+        role: axRole || "AXSecureTextField",
+        redacted: true,
+        ...(title ? { title: title } : {}),
+        ...(desc ? { description: desc } : {}),
+      });
+      pushElementRow({
+        role: axRole || "AXSecureTextField",
+        redacted: true,
+        ...(inWebArea ? { webSurface: true } : {}),
+        ...(title ? { title: title } : {}),
+        ...(desc ? { description: desc } : {}),
+        ...(ident ? { identifier: ident } : {}),
+        ...(enabledVal !== null ? { enabled: enabledVal } : {}),
+      });
+    } else {
+      var labelText = title || desc || valueStr || help || "";
+      if (axRole !== "AXWindow" && (axRole === "AXStaticText" || labelText)) {
+        var obsKind = inWebArea ? "web_text" : axRole === "AXStaticText" ? "text" : "control";
+        pushObservationRow({
+          kind: obsKind,
+          role: axRole || "AXUnknown",
+          ...(labelText ? { text: labelText } : {}),
+          ...(title ? { title: title } : {}),
+          ...(desc ? { description: desc } : {}),
+          ...(valueStr ? { value: valueStr } : {}),
+          ...(ident ? { identifier: ident } : {}),
+        });
+      }
+      if (axRole && axRole !== "AXWindow" && axRole !== "AXStaticText" && (ident || title || desc || valueStr || EDITABLE_ROLES[axRole] || axRole === "AXButton" || axRole === "AXScrollBar")) {
+        var bounds = readBounds(cur);
+        pushElementRow({
+          role: axRole,
+          ...(inWebArea ? { webSurface: true } : {}),
+          ...(title ? { title: title } : {}),
+          ...(desc ? { description: desc } : {}),
+          ...(valueStr ? { value: valueStr } : {}),
+          ...(ident ? { identifier: ident } : {}),
+          ...(enabledVal !== null ? { enabled: enabledVal } : {}),
+          ...(bounds ? { bounds: { x: bounds.x, y: bounds.y, width: bounds.w, height: bounds.h } } : {}),
+        });
+      }
+    }
+
+    if (axRole !== "AXStaticText" && axRole !== "AXImage") {
+      var chRes = readAttrWithCode(cur, "AXChildren");
+      if (!isObserveNonFatalAxCode(chRes.code)) {
+        reasonMap.ax_read_error = true;
+      }
+      if (chRes.code === 0 && chRes.val && chRes.val.count) {
+        var chCount = Number(chRes.val.count);
+        for (var ci = Math.min(chCount, maxNodes) - 1; ci >= 0; ci--) {
+          stack.push({ el: chRes.val.objectAtIndex(ci), inWebArea: inWebArea });
+        }
+      }
+    }
+  }
+
+  if (stack.length > 0 && visited >= maxNodes && !reasonMap.time_limit) {
+    reasonMap.node_limit = true;
+  }
+
+  var postIdent = resolveJxaPidIdentity(pid);
+  var postWid = getAxWindowId(winEl);
+  if (
+    !postIdent.alive ||
+    (expectedToken && !sameProcessTokenLoose(expectedToken, postIdent.processToken, pid)) ||
+    (preIdent.processToken && !sameProcessTokenLoose(preIdent.processToken, postIdent.processToken, pid))
+  ) {
+    reasonMap.process_changed = true;
+  }
+  if (!(postWid > 0) || postWid !== reqWid) {
+    reasonMap.window_mismatch = true;
+  }
+
+  var reasons = buildReasons();
+  var walkComplete = !reasonMap.node_limit && !reasonMap.time_limit && !reasonMap.ax_read_error && !reasonMap.window_mismatch && !reasonMap.process_changed;
+  var elementsComplete = walkComplete && !elementsTruncated && !reasonMap.byte_limit && !reasonMap.unrealized_content;
+
+  return {
+    target: outTarget,
+    title: winTitle || null,
+    source: "native_ax",
+    sourceTrusted: true,
+    walk_complete: walkComplete,
+    elements_complete: elementsComplete,
+    observations: observations,
+    observations_truncated: observationsTruncated || Boolean(reasonMap.row_limit || reasonMap.byte_limit),
+    elements: elements,
+    incompleteReasons: reasons,
+  };
 }
 
 function resolveOwningAxWindow(el, preferredWinEl) {
@@ -2335,6 +3038,24 @@ function handlePressActionTarget(params) {
       wid: win.wid
     };
   }
+  var reqPressWid = Number(params.requiredWindowId || 0);
+  if (reqPressWid > 0) {
+    if (win.wid !== reqPressWid) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN", wid: win.wid };
+    }
+    var reqPressOwn = requireExactElementWindowOwnership(pressEl, null, reqPressWid);
+    if (!reqPressOwn.ok) {
+      return { delivered: false, verified: false, deliveryState: "not_sent", reason: "WINDOW_ROUTE_UNPROVEN", wid: win.wid };
+    }
+  }
+  var pressGuard = evaluateJxaSecurityPromptGuard({
+    routeKind: "ax",
+    pid: pid,
+    windowId: win.wid
+  });
+  if (!pressGuard.ok) {
+    return pressGuard;
+  }
 
   try {
     if (typeof $.AXUIElementSetMessagingTimeout === "function") {
@@ -2563,13 +3284,25 @@ function handleWindowClick(params) {
     return { delivered: false, deliveryState: "not_sent", reason: "missing_target" };
   }
 
+  var reqClickWid = Number(params.requiredWindowId || 0);
   var useSkyLight = Boolean(hasSkyLightWindowPost && win.wid > 0);
-  if (!useSkyLight && params.allowAppPostFallback !== true) {
+  if (reqClickWid > 0 && win.wid !== reqClickWid) {
     return {
       delivered: false,
       deliveryState: "not_sent",
       method: null,
-      reason: !hasSkyLightWindowPost ? "skylight_unavailable" : "window_id_unavailable"
+      reason: "WINDOW_ROUTE_UNPROVEN",
+      wid: win.wid
+    };
+  }
+  if (!useSkyLight && (reqClickWid > 0 || params.allowAppPostFallback !== true)) {
+    return {
+      delivered: false,
+      deliveryState: "not_sent",
+      method: null,
+      reason: reqClickWid > 0
+        ? "WINDOW_ROUTE_UNPROVEN"
+        : (!hasSkyLightWindowPost ? "skylight_unavailable" : "window_id_unavailable")
     };
   }
   if (!isJxaEventPostTrusted()) {
@@ -2589,6 +3322,20 @@ function handleWindowClick(params) {
       reason: "prep_budget_exceeded",
       wid: win.wid
     };
+  }
+  var wClickGuard = evaluateJxaSecurityPromptGuard({
+    routeKind: "window_click",
+    pid: pid,
+    windowId: win.wid,
+    pointPt: { x: screenX, y: screenY }
+  });
+  if (!wClickGuard.ok) {
+    return wClickGuard;
+  }
+  var clickProcessToken = getJxaProcessToken(pid);
+  if (!clickProcessToken) return { delivered: false, deliveryState: "not_sent", reason: "PROCESS_IDENTITY_UNPROVEN" };
+  if (params.expectedProcessToken && !sameProcessTokenLoose(params.expectedProcessToken, clickProcessToken, pid)) {
+    return { delivered: false, deliveryState: "not_sent", reason: "PROCESS_TOKEN_MISMATCH" };
   }
 
   var btn = String(params.button || "left").toLowerCase();
@@ -2623,13 +3370,21 @@ function handleWindowClick(params) {
   }
 
   var mouseDownPending = false;
+  function clickStepAllowed() {
+    var currentWin = resolveTargetCgWindow(pid, params.windowTitle || "", win.wid, null, null);
+    if (!currentWin || currentWin.wid !== win.wid) return false;
+    if (!sameProcessTokenLoose(clickProcessToken, getJxaProcessToken(pid), pid)) return false;
+    return evaluateJxaSecurityPromptGuard({ routeKind: "window_click", pid: pid, windowId: win.wid, pointPt: { x: screenX, y: screenY } }).ok;
+  }
   try {
     postStep(5, 0, 0.0);
     $.NSThread.sleepForTimeInterval(0.012);
     for (var c = 1; c <= clickCount; c++) {
+      if (!clickStepAllowed()) return { delivered: false, deliveryState: "sent_unknown", fatal: true, reason: "click_target_unproven", wid: win.wid };
       var dOk = postStep(downType, c, 1.0);
       if (dOk) mouseDownPending = true;
       $.NSThread.sleepForTimeInterval(0.022);
+      if (!clickStepAllowed()) return { delivered: false, deliveryState: "sent_unknown", fatal: true, reason: "click_target_unproven", wid: win.wid };
       var uOk = postStep(upType, c, 0.0);
       if (uOk) mouseDownPending = false;
       if (dOk && uOk) completedPairs += 1;
@@ -2638,9 +3393,9 @@ function handleWindowClick(params) {
       }
     }
   } catch (postErr) {
-    if (mouseDownPending) {
-      try { postStep(upType, 1, 0.0); } catch (eu) {}
-    }
+    try {
+      if (mouseDownPending && clickStepAllowed()) postStep(upType, 1, 0.0);
+    } catch (eu) {}
     if (anyPosted) {
       return {
         delivered: false,
@@ -2786,12 +3541,11 @@ function parseKeyChord(chordStr) {
   return { keyCode: code, flags: flags };
 }
 
-function postRawKeyCode(pid, wid, keyCode, flags, syntheticTag) {
+function postRawKeyCode(pid, wid, keyCode, flags, syntheticTag, mayRelease) {
   var src = null;
   var down = null;
   var up = null;
   var anyPosted = false;
-  var upPosted = false;
   try {
     src = $.CGEventSourceCreate(0);
     down = $.CGEventCreateKeyboardEvent(src, keyCode, true);
@@ -2809,6 +3563,7 @@ function postRawKeyCode(pid, wid, keyCode, flags, syntheticTag) {
     anyPosted = true;
     $.CGEventPostToPid(pid, down);
     $.NSThread.sleepForTimeInterval(0.010);
+    if (mayRelease && !mayRelease()) return { ok: false, anyPosted: true, reason: "release_unproven" };
     var nsUp = Math.floor($.NSProcessInfo.processInfo.systemUptime * 1e9);
     $.CGEventSetTimestamp(up, nsUp);
     $.CGEventSetFlags(up, flags || 0);
@@ -2816,13 +3571,9 @@ function postRawKeyCode(pid, wid, keyCode, flags, syntheticTag) {
       $.SLEventSetIntegerValueField(up, 40, pid);
       if (wid > 0) $.SLEventSetIntegerValueField(up, 51, wid);
     }
-    upPosted = true;
     $.CGEventPostToPid(pid, up);
     return { ok: true, anyPosted: true, reason: "ok" };
   } catch (e) {
-    if (anyPosted && !upPosted && up) {
-      try { $.CGEventPostToPid(pid, up); upPosted = true; } catch (eu) {}
-    }
     return { ok: false, anyPosted: anyPosted, reason: "key_post_exception" };
   } finally {
     if (down) { try { $.CFRelease(down); } catch (e1) {} }
@@ -2856,11 +3607,62 @@ function handleWindowKey(params) {
   if (!isJxaEventPostTrusted()) {
     return { delivered: false, deliveryState: "not_sent", reason: "jxa_accessibility_untrusted", wid: wid };
   }
+  var appEl = $.AXUIElementCreateApplication(pid);
+  var requiredWid = Number(params.requiredWindowId || 0);
+  var keyVerify = verifyWindowKeyDispatch(appEl, pid, requiredWid, params.expectedProcessToken || null);
+  if (!keyVerify.ok) {
+    return {
+      delivered: false,
+      deliveryState: "not_sent",
+      reason: keyVerify.reason || "WINDOW_ROUTE_UNPROVEN",
+      wid: wid,
+      requiredWindowId: requiredWid > 0 ? requiredWid : null
+    };
+  }
+  var deliveryScope = keyVerify.deliveryScope || "pid_target";
+  var guardTarget = {
+    routeKind: "window_key",
+    pid: pid,
+    windowId: requiredWid > 0 ? requiredWid : (wid > 0 ? wid : 0),
+    requiresForegroundFocus: params.requiresForegroundFocus !== false
+  };
+  var initialGuard = evaluateJxaSecurityPromptGuard(guardTarget);
+  if (!initialGuard.ok) {
+    return initialGuard;
+  }
 
   var anyPosted = false;
   try {
     for (var j = 0; j < parsedChords.length; j++) {
-      var kr = postRawKeyCode(pid, wid, parsedChords[j].keyCode, parsedChords[j].flags, params.syntheticTag);
+      if (j > 0 && anyPosted) {
+        var stepVerify = verifyWindowKeyDispatch(appEl, pid, requiredWid, params.expectedProcessToken || null);
+        if (!stepVerify.ok) {
+          return {
+            delivered: false,
+            partial: true,
+            deliveryState: "sent_unknown",
+            reason: stepVerify.reason || "WINDOW_ROUTE_UNPROVEN",
+            wid: wid
+          };
+        }
+        var stepGuard = evaluateJxaSecurityPromptGuard(guardTarget);
+        if (!stepGuard.ok) {
+          return {
+            delivered: false,
+            partial: true,
+            deliveryState: "sent_unknown",
+            fatal: true,
+            code: stepGuard.code,
+            reason: stepGuard.reason,
+            securityPrompt: stepGuard.securityPrompt,
+            wid: wid
+          };
+        }
+      }
+      var kr = postRawKeyCode(pid, wid, parsedChords[j].keyCode, parsedChords[j].flags, params.syntheticTag, function () {
+        return verifyWindowKeyDispatch(appEl, pid, requiredWid, params.expectedProcessToken || null).ok &&
+          evaluateJxaSecurityPromptGuard(guardTarget).ok;
+      });
       if (kr.anyPosted) anyPosted = true;
       if (!kr.ok) {
         return {
@@ -2882,10 +3684,10 @@ function handleWindowKey(params) {
       wid: wid
     };
   }
-  return { delivered: true, wid: wid };
+  return { delivered: true, wid: wid, deliveryScope: deliveryScope };
 }
 
-function postUnicodeChunk(pid, wid, chunkStr, syntheticTag) {
+function postUnicodeChunk(pid, wid, chunkStr, syntheticTag, mayRelease) {
   var src = null;
   var down = null;
   var up = null;
@@ -2911,6 +3713,7 @@ function postUnicodeChunk(pid, wid, chunkStr, syntheticTag) {
     anyPosted = true;
     $.CGEventPostToPid(pid, down);
     $.NSThread.sleepForTimeInterval(0.008);
+    if (mayRelease && !mayRelease()) return { ok: false, anyPosted: true, reason: "release_unproven" };
     $.CGEventSetTimestamp(up, Math.floor($.NSProcessInfo.processInfo.systemUptime * 1e9));
     $.CGEventSetFlags(up, 0);
     $.CGEventKeyboardSetUnicodeString(up, uLen, utf16Data.bytes);
@@ -2945,6 +3748,29 @@ function handleWindowText(params) {
     return { delivered: false, deliveryState: "not_sent", reason: "window_not_found" };
   }
   var wid = win && win.wid > 0 ? win.wid : 0;
+  var appEl = $.AXUIElementCreateApplication(pid);
+  var requiredWid = Number(params.requiredWindowId || 0);
+  var keyVerify = verifyWindowKeyDispatch(appEl, pid, requiredWid, params.expectedProcessToken || null);
+  if (!keyVerify.ok) {
+    return {
+      delivered: false,
+      deliveryState: "not_sent",
+      reason: keyVerify.reason || "WINDOW_ROUTE_UNPROVEN",
+      wid: wid,
+      requiredWindowId: requiredWid > 0 ? requiredWid : null
+    };
+  }
+  var deliveryScope = keyVerify.deliveryScope || "pid_target";
+  var guardTarget = {
+    routeKind: "window_text",
+    pid: pid,
+    windowId: requiredWid > 0 ? requiredWid : (wid > 0 ? wid : 0),
+    requiresForegroundFocus: params.requiresForegroundFocus !== false
+  };
+  var initialGuard = evaluateJxaSecurityPromptGuard(guardTarget);
+  if (!initialGuard.ok) {
+    return initialGuard;
+  }
 
   var CR = String.fromCharCode(13);
   var LF = String.fromCharCode(10);
@@ -2957,15 +3783,35 @@ function handleWindowText(params) {
     if (stepRes && stepRes.anyPosted) anyPosted = true;
     return {
       delivered: false,
+      partial: anyPosted,
       deliveryState: anyPosted ? "sent_unknown" : "not_sent",
-      reason: anyPosted ? "partial_text_post" : (stepRes && stepRes.reason ? stepRes.reason : "event_create_failed"),
+      fatal: Boolean(stepRes && stepRes.fatal),
+      code: stepRes && stepRes.code ? stepRes.code : undefined,
+      securityPrompt: stepRes && stepRes.securityPrompt ? stepRes.securityPrompt : undefined,
+      reason: anyPosted
+        ? ((stepRes && stepRes.fatal) ? stepRes.reason : "partial_text_post")
+        : (stepRes && stepRes.reason ? stepRes.reason : "event_create_failed"),
       wid: wid
     };
   }
 
+  function checkPerStepSafety() {
+    var stepVerify = verifyWindowKeyDispatch(appEl, pid, requiredWid, params.expectedProcessToken || null);
+    if (!stepVerify.ok) {
+      return { reason: stepVerify.reason || "WINDOW_ROUTE_UNPROVEN" };
+    }
+    var stepGuard = evaluateJxaSecurityPromptGuard(guardTarget);
+    if (!stepGuard.ok) {
+      return stepGuard;
+    }
+    return null;
+  }
+
   function flushRun() {
     if (!cur.length) return null;
-    var r = postUnicodeChunk(pid, wid, cur, params.syntheticTag);
+    var preErr = checkPerStepSafety();
+    if (preErr) return textFail(preErr);
+    var r = postUnicodeChunk(pid, wid, cur, params.syntheticTag, function () { return !checkPerStepSafety(); });
     if (r.anyPosted) anyPosted = true;
     cur = "";
     if (!r.ok) return textFail(r);
@@ -2980,8 +3826,10 @@ function handleWindowText(params) {
         var flushErr = flushRun();
         if (flushErr) return flushErr;
         if (ch === CR && i + 1 < text.length && text.charAt(i + 1) === LF) i += 1;
+        var keyPreErr = checkPerStepSafety();
+        if (keyPreErr) return textFail(keyPreErr);
         var keyCode = ch === TAB ? 48 : 36;
-        var kRes = postRawKeyCode(pid, wid, keyCode, 0, params.syntheticTag);
+        var kRes = postRawKeyCode(pid, wid, keyCode, 0, params.syntheticTag, function () { return !checkPerStepSafety(); });
         if (kRes.anyPosted) anyPosted = true;
         if (!kRes.ok) return textFail(kRes);
         $.NSThread.sleepForTimeInterval(0.008);
@@ -3004,7 +3852,7 @@ function handleWindowText(params) {
     return textFail({ reason: "text_post_exception" });
   }
 
-  return { delivered: true, wid: wid };
+  return { delivered: true, wid: wid, deliveryScope: deliveryScope };
 }
 
 function handleDropAppSnapshots(params) {
@@ -3038,6 +3886,988 @@ function handleDropAppSnapshots(params) {
   }
   retainedResolvedOrder = nextResolvedOrder;
   return { ok: true };
+}
+
+var JXA_PROMPT_MAX_ENTRIES = 32;
+var JXA_USER_NOTIFICATION_MAX_NODES = 200;
+var JXA_USER_NOTIFICATION_BUDGET_MS = 150;
+var jxaSecurityPromptSeq = 0;
+var jxaConsentLabelCache = null;
+var jxaProcPidPathBound = false;
+
+function ensureProcPidPathBound() {
+  if (jxaProcPidPathBound) return true;
+  try {
+    if (typeof $.proc_pidpath !== "function") {
+      ObjC.bindFunction("proc_pidpath", ["int", ["int", "void*", "unsigned int"]]);
+    }
+    jxaProcPidPathBound = typeof $.proc_pidpath === "function";
+  } catch (e) {
+    jxaProcPidPathBound = false;
+  }
+  return jxaProcPidPathBound;
+}
+
+function normalizeConsentButtonText(raw) {
+  return String(raw || "")
+    .replace(/\u2019|\u2018/g, "'")
+    .replace(/\u201C|\u201D/g, '"')
+    .trim()
+    .toLowerCase();
+}
+
+function loadJxaConsentButtonLabels() {
+  if (jxaConsentLabelCache) return jxaConsentLabelCache;
+  var labels = {};
+  var count = 0;
+  var tccPrefixes = [
+    "REQUEST_ACCESS_ALLOW",
+    "REQUEST_ACCESS_DENY",
+    "REQUEST_ACCESS_DONT_ALLOW",
+    "REQUEST_ACCESS_FULL_",
+    "REQUEST_ACCESS_LIMITED_",
+    "REQUEST_ACCESS_ADD_",
+    "REQUEST_ACCESS_SESSION_",
+    "NOTIFY_BUTTON_",
+    "REQUEST_LIMITED_AUTHORIZATION_BUTTON_",
+  ];
+  var neExact = { ALLOW_BUTTON: true, DONT_ALLOW_BUTTON: true };
+  var sources = [
+    {
+      paths: [
+        "/System/Library/PrivateFrameworks/TCC.framework/Versions/A/Resources/Localizable.loctable",
+        "/System/Library/PrivateFrameworks/TCC.framework/Resources/Localizable.loctable",
+      ],
+      matchKey: function (k) {
+        for (var i = 0; i < tccPrefixes.length; i++) {
+          if (k.indexOf(tccPrefixes[i]) === 0) return true;
+        }
+        return false;
+      },
+    },
+    {
+      paths: [
+        "/System/Library/Frameworks/NetworkExtension.framework/Versions/A/Resources/Localizable.loctable",
+        "/System/Library/Frameworks/NetworkExtension.framework/Resources/Localizable.loctable",
+      ],
+      matchKey: function (k) {
+        return Boolean(neExact[k]);
+      },
+    },
+  ];
+  for (var sIdx = 0; sIdx < sources.length; sIdx++) {
+    var src = sources[sIdx];
+    for (var pIdx = 0; pIdx < src.paths.length; pIdx++) {
+      try {
+        var data = $.NSData.dataWithContentsOfFile(src.paths[pIdx]);
+        if (!data || (typeof data.isNil === "function" && data.isNil())) continue;
+        var plist = $.NSPropertyListSerialization.propertyListWithDataOptionsFormatError(data, 0, null, null);
+        if (!plist || (typeof plist.isNil === "function" && plist.isNil())) continue;
+        var localeKeys = plist.allKeys;
+        var lCount = localeKeys ? Number(localeKeys.count) : 0;
+        for (var li = 0; li < lCount; li++) {
+          var lKey = localeKeys.objectAtIndex(li);
+          var dict = plist.objectForKey(lKey);
+          if (!dict || (typeof dict.isNil === "function" && dict.isNil())) continue;
+          var dKeys = dict.allKeys;
+          var kCount = dKeys ? Number(dKeys.count) : 0;
+          for (var ki = 0; ki < kCount; ki++) {
+            var keyNs = dKeys.objectAtIndex(ki);
+            var keyStr = String(ObjC.unwrap(keyNs) || "");
+            if (!src.matchKey(keyStr)) continue;
+            var valRaw = ObjC.unwrap(dict.objectForKey(keyNs));
+            if (typeof valRaw !== "string") continue;
+            if (valRaw.indexOf("%@") >= 0 || valRaw.indexOf("%ld") >= 0 || valRaw.indexOf("%d") >= 0) continue;
+            var norm = normalizeConsentButtonText(valRaw);
+            if (norm && norm.length <= 64 && !labels[norm]) {
+              labels[norm] = true;
+              count += 1;
+            }
+          }
+        }
+        break;
+      } catch (e) {}
+    }
+  }
+  jxaConsentLabelCache = { loaded: count > 0, labels: labels };
+  return jxaConsentLabelCache;
+}
+
+function isJxaSessionScreenLocked() {
+  try {
+    var s = $.CGSessionCopyCurrentDictionary();
+    if (!s) return false;
+    var d = ObjC.castRefToObject(s);
+    if (!d) return false;
+    return Boolean(ObjC.unwrap(d.objectForKey("CGSSessionScreenIsLocked")));
+  } catch (e) {
+    return false;
+  }
+}
+
+function getJxaExecutablePath(pid) {
+  if (!(pid > 0) || !ensureProcPidPathBound()) return null;
+  try {
+    var buf = $.NSMutableData.dataWithLength(4096);
+    var len = Number($.proc_pidpath(pid, buf.mutableBytes, 4096));
+    if (len > 0) {
+      var sub = buf.subdataWithRange($.NSMakeRange(0, len));
+      var str = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(sub, $.NSUTF8StringEncoding));
+      return typeof str === "string" && str.length > 0 ? str : null;
+    }
+  } catch (e) {}
+  return null;
+}
+
+function getJxaProcessToken(pid, runApp) {
+  try {
+    var app = runApp || $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    if (app && !app.isNil() && app.launchDate && !app.launchDate.isNil()) {
+      var ts = Number(app.launchDate.timeIntervalSince1970);
+      if (Number.isFinite(ts) && ts > 0) {
+        return pid + ":" + ts.toFixed(6);
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function sameProcessTokenLoose(expectedToken, actualToken, pid) {
+  if (!expectedToken) return true;
+  if (!actualToken) return false;
+  if (String(expectedToken) === String(actualToken)) return true;
+  var expParts = String(expectedToken).split(":");
+  var actParts = String(actualToken).split(":");
+  if (Number(expParts[0]) !== Number(pid) || Number(actParts[0]) !== Number(pid)) return false;
+  var expSec = Number(expParts[1]);
+  var actSec = Number(actParts[1]);
+  if (!Number.isFinite(expSec) || !Number.isFinite(actSec)) return false;
+  return Math.abs(expSec - actSec) <= 2.0;
+}
+
+function resolveJxaPidIdentity(pid) {
+  var runApp = null;
+  var bundleId = null;
+  var execName = null;
+  try {
+    runApp = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+    if (runApp && !runApp.isNil()) {
+      if (runApp.bundleIdentifier && !runApp.bundleIdentifier.isNil()) {
+        bundleId = String(ObjC.unwrap(runApp.bundleIdentifier) || "") || null;
+      }
+      if (runApp.executableURL && !runApp.executableURL.isNil() && runApp.executableURL.lastPathComponent) {
+        execName = String(ObjC.unwrap(runApp.executableURL.lastPathComponent) || "") || null;
+      }
+    }
+  } catch (e) {}
+  if (!bundleId || !execName) {
+    var p = getJxaExecutablePath(pid);
+    if (p) {
+      if (!execName) {
+        var slashIdx = p.lastIndexOf("/");
+        execName = slashIdx >= 0 ? p.slice(slashIdx + 1) : p;
+      }
+      if (!bundleId) {
+        try {
+          var url = $.NSURL.fileURLWithPath(p);
+          for (var depth = 0; depth < 4 && url; depth++) {
+            url = url.URLByDeletingLastPathComponent;
+            var ext = url.pathExtension ? String(ObjC.unwrap(url.pathExtension) || "").toLowerCase() : "";
+            if (ext === "app" || ext === "bundle" || ext === "xpc") {
+              var b = $.NSBundle.bundleWithURL(url);
+              if (b && !b.isNil() && b.bundleIdentifier && !b.bundleIdentifier.isNil()) {
+                bundleId = String(ObjC.unwrap(b.bundleIdentifier) || "") || null;
+                break;
+              }
+            }
+          }
+        } catch (eB) {}
+      }
+    }
+  }
+  var appAlive = Boolean(
+    (runApp && !runApp.isNil() && !Boolean(runApp.terminated)) ||
+      ((!runApp || runApp.isNil()) && execName)
+  );
+  return {
+    alive: appAlive,
+    bundleId: bundleId,
+    execName: execName,
+    processToken: appAlive ? getJxaProcessToken(pid, runApp) : null,
+  };
+}
+
+function inspectJxaUserNotificationCenterWindow(pid, wid, consentCache) {
+  if (!$.AXIsProcessTrusted() || !hasAxGetWindowFn) {
+    return "unknown_consent";
+  }
+  var appEl = $.AXUIElementCreateApplication(pid);
+  var wins = readAttr(appEl, "AXWindows");
+  if (!wins || typeof wins.count === "undefined") {
+    return "unknown_consent";
+  }
+  var count = Number(wins.count);
+  var targetWin = null;
+  for (var wi = 0; wi < count; wi++) {
+    var cand = wins.objectAtIndex(wi);
+    if (getAxWindowId(cand) === wid) {
+      targetWin = cand;
+      break;
+    }
+  }
+  if (!targetWin) return "unknown_consent";
+
+  var startMs = Date.now();
+  var queue = [targetWin];
+  var visited = 0;
+  var buttonCount = 0;
+  var allButtonsReadable = true;
+  var matchedConsent = false;
+
+  while (queue.length > 0) {
+    if (Date.now() - startMs > JXA_USER_NOTIFICATION_BUDGET_MS) {
+      return "unknown_consent";
+    }
+    if (visited >= JXA_USER_NOTIFICATION_MAX_NODES) {
+      return "unknown_consent";
+    }
+    var node = queue.shift();
+    visited += 1;
+    var role = readStr(node, "AXRole");
+    if (!role) return "unknown_consent";
+    var subroleResult = readAttrWithCode(node, "AXSubrole");
+    if (subroleResult.code !== 0 && subroleResult.code !== -25205 && subroleResult.code !== -25212) return "unknown_consent";
+    var subrole = subroleResult.val ? String(ObjC.unwrap(subroleResult.val)) : "";
+    if (role === "AXSecureTextField" || subrole === "AXSecureTextField") {
+      return "tcc";
+    }
+    if (role === "AXButton") {
+      buttonCount += 1;
+      var label = readStr(node, "AXTitle") || readStr(node, "AXDescription");
+      if (label && label.trim()) {
+        var norm = normalizeConsentButtonText(label);
+        if (consentCache.labels[norm]) {
+          matchedConsent = true;
+        }
+      } else {
+        allButtonsReadable = false;
+      }
+    }
+    var childrenResult = readAttrWithCode(node, "AXChildren");
+    if (childrenResult.code !== 0 && childrenResult.code !== -25205 && childrenResult.code !== -25212) {
+      return "unknown_consent";
+    }
+    var children = childrenResult.val;
+    if (childrenResult.code === 0 && (!children || typeof children.count === "undefined")) return "unknown_consent";
+    if (children && typeof children.count !== "undefined") {
+      var cc = Number(children.count);
+      for (var ci = 0; ci < cc; ci++) {
+        queue.push(children.objectAtIndex(ci));
+      }
+    }
+  }
+
+  if (matchedConsent) return "tcc";
+  if (!consentCache.loaded || !allButtonsReadable || buttonCount <= 0) {
+    return "unknown_consent";
+  }
+  return null;
+}
+
+function classifyJxaSecurityPromptWindow(pid, wid, identity, consentCache) {
+  var bid = identity.bundleId;
+  var exec = identity.execName;
+  if (bid === "com.apple.SecurityAgent" || exec === "SecurityAgent") return "security_agent";
+  if (bid === "com.apple.accessibility.universalAccessAuthWarn" || exec === "universalAccessAuthWarn") {
+    return "accessibility_consent";
+  }
+  if (bid === "com.apple.LocalAuthentication.UIAgent" || exec === "coreautha") return "local_authentication";
+  if (bid === "com.apple.coreservices.uiagent" || exec === "CoreServicesUIAgent") return "gatekeeper";
+  if (bid === "com.apple.CoreLocationAgent" || exec === "CoreLocationAgent") return "location_consent";
+  if (bid === "com.apple.UserNotificationCenter" || exec === "UserNotificationCenter") {
+    return inspectJxaUserNotificationCenterWindow(pid, wid, consentCache);
+  }
+  return null;
+}
+
+function handleSecurityPromptProbe() {
+  jxaSecurityPromptSeq += 1;
+  var seq = jxaSecurityPromptSeq;
+  var frontPid = null;
+  try {
+    var fApp = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (fApp && !fApp.isNil()) {
+      var fp = Number(fApp.processIdentifier);
+      if (fp > 0) frontPid = fp;
+    }
+  } catch (eFront) {}
+
+  if (isJxaSessionScreenLocked()) {
+    return {
+      seq: seq,
+      status: "unknown",
+      reason: "locked",
+      frontmostPid: frontPid,
+      entries: [],
+    };
+  }
+
+  var cgRef = null;
+  try {
+    cgRef = $.CGWindowListCopyWindowInfo(
+      $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements,
+      0
+    );
+  } catch (eCg) {
+    cgRef = null;
+  }
+  if (!cgRef) {
+    return {
+      seq: seq,
+      status: "unknown",
+      reason: "inventory_unavailable",
+      frontmostPid: frontPid,
+      entries: [],
+    };
+  }
+  var cgList = null;
+  var rawArr = null;
+  try {
+    cgList = ObjC.castRefToObject(cgRef);
+    rawArr = cgList ? ObjC.deepUnwrap(cgList) : null;
+  } finally {
+    try {
+      $.CFRelease(cgRef);
+    } catch (eRel) {}
+  }
+  if (!Array.isArray(rawArr)) {
+    return {
+      seq: seq,
+      status: "unknown",
+      reason: "inventory_unavailable",
+      frontmostPid: frontPid,
+      entries: [],
+    };
+  }
+
+  var consentCache = loadJxaConsentButtonLabels();
+  var idCache = {};
+  var entries = [];
+
+  for (var i = 0; i < rawArr.length; i++) {
+    var w = rawArr[i];
+    if (!w) continue;
+    var pid = Number(w.kCGWindowOwnerPID || 0);
+    var wid = Number(w.kCGWindowNumber || 0);
+    var b = w.kCGWindowBounds;
+    if (!(pid > 0) || !(wid > 0) || !b) continue;
+    var bw = Number(b.Width || b.width || 0);
+    var bh = Number(b.Height || b.height || 0);
+    if (!(bw >= 1) || !(bh >= 1)) continue;
+    var alpha = w.kCGWindowAlpha !== undefined ? Number(w.kCGWindowAlpha) : 1.0;
+    if (!(alpha > 0.01)) continue;
+    if (w.kCGWindowIsOnscreen === false || w.kCGWindowIsOnscreen === 0) continue;
+
+    var ident = idCache[pid];
+    if (!ident) {
+      ident = resolveJxaPidIdentity(pid);
+      idCache[pid] = ident;
+    }
+
+    var kind = classifyJxaSecurityPromptWindow(pid, wid, ident, consentCache);
+    if (!kind) continue;
+
+    if (entries.length >= JXA_PROMPT_MAX_ENTRIES) {
+      return {
+        seq: seq,
+        status: "unknown",
+        reason: "budget_exceeded",
+        frontmostPid: frontPid,
+        entries: [],
+      };
+    }
+
+    entries.push({
+      pid: pid,
+      processToken: ident.processToken || null,
+      windowId: wid,
+      kind: kind,
+      boundsPt: {
+        x: Number(b.X !== undefined ? b.X : b.x || 0),
+        y: Number(b.Y !== undefined ? b.Y : b.y || 0),
+        width: bw,
+        height: bh,
+      },
+    });
+  }
+
+  return {
+    seq: seq,
+    status: "complete",
+    reason: null,
+    frontmostPid: frontPid,
+    entries: entries,
+  };
+}
+
+function pointInsideRectPt(pt, rect) {
+  if (!pt || !rect) return false;
+  var x = Number(pt.x);
+  var y = Number(pt.y);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  return x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height;
+}
+
+function evaluateJxaSecurityPromptGuard(target) {
+  var state = handleSecurityPromptProbe();
+  var entries = Array.isArray(state.entries) ? state.entries : [];
+  var t = target || {};
+  var targetPid = Number(t.pid || 0) > 0 ? Number(t.pid) : null;
+  var targetWid = Number(t.windowId || 0) > 0 ? Number(t.windowId) : null;
+  var requiresFg = Boolean(t.requiresForegroundFocus || t.globalKeyboard);
+  var pts = [];
+  if (t.pointPt) pts.push(t.pointPt);
+  if (t.dragStartPt) pts.push(t.dragStartPt);
+  if (t.dragEndPt) pts.push(t.dragEndPt);
+
+  var matched = [];
+  for (var i = 0; i < entries.length; i++) {
+    var entry = entries[i];
+    var hitReason = null;
+    if (targetWid !== null && entry.windowId === targetWid) {
+      hitReason = "target_window_id";
+    } else if (targetPid !== null && entry.pid === targetPid) {
+      hitReason = "target_pid";
+    } else if (requiresFg && state.frontmostPid !== null && entry.pid === state.frontmostPid) {
+      hitReason = "frontmost_security_prompt";
+    } else {
+      for (var pi = 0; pi < pts.length; pi++) {
+        if (pointInsideRectPt(pts[pi], entry.boundsPt)) {
+          hitReason = "coordinate_overlap";
+          break;
+        }
+      }
+    }
+    if (hitReason) {
+      matched.push({
+        pid: entry.pid,
+        windowId: entry.windowId,
+        kind: entry.kind,
+        hitReason: hitReason,
+      });
+    }
+  }
+
+  if (matched.length > 0) {
+    return {
+      ok: false,
+      delivered: false,
+      verified: false,
+      code: "SECURITY_PROMPT_PROTECTED",
+      fatal: true,
+      deliveryState: "not_sent",
+      reason: matched[0].hitReason,
+      securityPrompt: {
+        code: "SECURITY_PROMPT_PROTECTED",
+        source: "jxa",
+        seq: state.seq,
+        matchedEntries: matched,
+      },
+    };
+  }
+  if (state.status !== "complete") {
+    return {
+      ok: false,
+      delivered: false,
+      verified: false,
+      code: "SECURITY_PROMPT_UNVERIFIED",
+      fatal: true,
+      deliveryState: "not_sent",
+      reason: state.reason || "unverified",
+      securityPrompt: {
+        code: "SECURITY_PROMPT_UNVERIFIED",
+        source: "jxa",
+        seq: state.seq,
+        reason: state.reason || "unverified",
+      },
+    };
+  }
+  return { ok: true, state: state };
+}
+
+function requireExactElementWindowOwnership(el, preferredWinEl, requiredWid) {
+  var reqWid = Number(requiredWid || 0);
+  if (!(reqWid > 0)) return { ok: true, effectiveWid: 0 };
+  var own = verifyElementWindowOwnership(el, preferredWinEl, reqWid);
+  if (!own.ok || !(own.effectiveWid > 0) || own.effectiveWid !== reqWid) {
+    return { ok: false, effectiveWid: own.effectiveWid || 0, reason: "WINDOW_ROUTE_UNPROVEN" };
+  }
+  return { ok: true, effectiveWid: own.effectiveWid, ownerWin: own.ownerWin };
+}
+
+function getPidOnScreenWindowMap(pid) {
+  var cgRef = null;
+  try {
+    cgRef = $.CGWindowListCopyWindowInfo(
+      $.kCGWindowListOptionOnScreenOnly | $.kCGWindowListExcludeDesktopElements,
+      0
+    );
+  } catch (e) {
+    return { complete: false, windows: [], byId: {} };
+  }
+  if (!cgRef) return { complete: false, windows: [], byId: {} };
+  var cgList = null;
+  var rawArr = null;
+  try {
+    cgList = ObjC.castRefToObject(cgRef);
+    rawArr = cgList ? ObjC.deepUnwrap(cgList) : null;
+  } finally {
+    try {
+      $.CFRelease(cgRef);
+    } catch (eRel) {}
+  }
+  if (!Array.isArray(rawArr)) return { complete: false, windows: [], byId: {} };
+  var windows = [];
+  var byId = {};
+  for (var i = 0; i < rawArr.length; i++) {
+    var w = rawArr[i];
+    if (!w) continue;
+    var wPid = Number(w.kCGWindowOwnerPID || 0);
+    var wid = Number(w.kCGWindowNumber || 0);
+    if (wPid !== pid || !(wid > 0)) continue;
+    var b = w.kCGWindowBounds;
+    var bw = b ? Number(b.Width || b.width || 0) : 0;
+    var bh = b ? Number(b.Height || b.height || 0) : 0;
+    var alpha = w.kCGWindowAlpha !== undefined ? Number(w.kCGWindowAlpha) : 1.0;
+    if (!(bw >= 1) || !(bh >= 1) || !(alpha > 0.01)) continue;
+    if (w.kCGWindowIsOnscreen === false || w.kCGWindowIsOnscreen === 0) continue;
+    var layer = Number(w.kCGWindowLayer || 0);
+    var rec = { wid: wid, layer: layer };
+    windows.push(rec);
+    byId[wid] = rec;
+  }
+  return { complete: true, windows: windows, byId: byId };
+}
+
+function verifyTargetWindowInteractable(appEl, pid, targetWid) {
+  var reqWid = Number(targetWid || 0);
+  if (!(reqWid > 0)) return { ok: false, reason: "WINDOW_ROUTE_UNPROVEN" };
+  var wins = readAttr(appEl, "AXWindows");
+  var winEl = null;
+  if (wins && typeof wins.count !== "undefined") {
+    var wc = Number(wins.count);
+    for (var i = 0; i < wc; i++) {
+      var w = wins.objectAtIndex(i);
+      if (getAxWindowId(w) === reqWid) {
+        winEl = w;
+        break;
+      }
+    }
+  }
+  if (!winEl) {
+    return { ok: false, reason: "WINDOW_NOT_FOUND" };
+  }
+  if (readBool(winEl, "AXMinimized") === true) {
+    return { ok: false, reason: "WINDOW_MINIMIZED" };
+  }
+  var onScreen = getPidOnScreenWindowMap(pid);
+  if (!onScreen.complete) {
+    return { ok: false, reason: "WINDOW_INVENTORY_UNAVAILABLE" };
+  }
+  if (!onScreen.byId[reqWid]) {
+    return { ok: false, reason: "WINDOW_OFFSCREEN_OR_OTHER_SPACE" };
+  }
+  var focusedWin = readAttr(appEl, "AXFocusedWindow");
+  if (focusedWin) {
+    var fWid = getAxWindowId(focusedWin);
+    if (fWid > 0 && fWid !== reqWid) {
+      var fModal = readBool(focusedWin, "AXModal");
+      var fSubrole = readStr(focusedWin, "AXSubrole");
+      if (fModal === true || fSubrole === "AXDialog" || fSubrole === "AXSystemDialog") {
+        return { ok: false, reason: "WINDOW_MODAL_BLOCKED" };
+      }
+    }
+  }
+  return { ok: true, winEl: winEl, onScreen: onScreen };
+}
+
+function verifyWindowKeyDispatch(appEl, pid, requiredWid, expectedProcessToken) {
+  var ident = resolveJxaPidIdentity(pid);
+  if (expectedProcessToken && !sameProcessTokenLoose(expectedProcessToken, ident.processToken, pid)) {
+    return { ok: false, reason: "PROCESS_TOKEN_MISMATCH" };
+  }
+  var reqWid = Number(requiredWid || 0);
+  if (!(reqWid > 0)) {
+    return { ok: true, deliveryScope: "pid_target" };
+  }
+  var inter = verifyTargetWindowInteractable(appEl, pid, reqWid);
+  if (!inter.ok) {
+    return inter;
+  }
+
+  var focusedWin = readAttr(appEl, "AXFocusedWindow");
+  var focusedWid = focusedWin ? getAxWindowId(focusedWin) : 0;
+  if (focusedWid === reqWid) {
+    return { ok: true, deliveryScope: "pid_proven_window", proof: "focused_window" };
+  }
+  if (focusedWid > 0 && focusedWid !== reqWid) {
+    return { ok: false, reason: "WINDOW_FOCUS_CONFLICT" };
+  }
+
+  // Calibration Revision #2: AXFocusedWindow unavailable -> require BOTH:
+  // (a) complete on-screen window inventory with NO conflicting normal/focusable window for this PID, AND
+  // (b) live AXFocusedUIElement resolves cleanly to requiredWid.
+  var otherFocusableCount = 0;
+  for (var wi = 0; wi < inter.onScreen.windows.length; wi++) {
+    var cand = inter.onScreen.windows[wi];
+    if (cand.wid !== reqWid && cand.layer === 0) {
+      otherFocusableCount += 1;
+    }
+  }
+  if (!inter.onScreen.complete || otherFocusableCount > 0) {
+    return { ok: false, reason: "WINDOW_ROUTE_UNPROVEN" };
+  }
+  var focusEl = readAttr(appEl, "AXFocusedUIElement");
+  var own = focusEl ? requireExactElementWindowOwnership(focusEl, inter.winEl, reqWid) : { ok: false };
+  if (!own.ok) {
+    return { ok: false, reason: "WINDOW_ROUTE_UNPROVEN" };
+  }
+  return { ok: true, deliveryScope: "pid_proven_window", proof: "single_window_plus_focused_element" };
+}
+
+function normalizeJxaMenuLabel(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().normalize("NFC").replace(/\.\.\./g, "\u2026");
+}
+
+function verifyInvokeMenuContext(pid, reqWid, expectedProcessToken) {
+  if (!isJxaEventPostTrusted()) {
+    return {
+      ok: false,
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_CONTEXT_UNPROVEN",
+      reason: "jxa_accessibility_untrusted",
+      wid: reqWid || null
+    };
+  }
+  var procIdent = resolveJxaPidIdentity(pid);
+  if (!procIdent.alive || (expectedProcessToken && !sameProcessTokenLoose(expectedProcessToken, procIdent.processToken, pid))) {
+    return {
+      ok: false,
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_CONTEXT_UNPROVEN",
+      reason: "process_mismatch",
+      wid: reqWid || null
+    };
+  }
+  var appEl = $.AXUIElementCreateApplication(pid);
+  var fwRes = readAttrWithCode(appEl, "AXFocusedWindow");
+  var focusedWid = fwRes.val ? getAxWindowId(fwRes.val) : 0;
+  if (!fwRes.val || !(focusedWid > 0) || focusedWid !== reqWid) {
+    return {
+      ok: false,
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_CONTEXT_UNPROVEN",
+      reason: "focused_window_mismatch",
+      wid: focusedWid || null
+    };
+  }
+  var guard = evaluateJxaSecurityPromptGuard({
+    routeKind: "ax",
+    pid: pid,
+    windowId: reqWid
+  });
+  if (!guard.ok) {
+    return guard;
+  }
+  return {
+    ok: true,
+    appEl: appEl,
+    processToken: procIdent.processToken || null
+  };
+}
+
+function collectDirectMenuLevelItems(containerEl, state) {
+  var items = [];
+  var chRes = readAttrWithCode(containerEl, "AXChildren");
+  if (chRes.code !== 0 && !chRes.val) {
+    return { ok: false, reason: "ax_children_error", code: chRes.code, items: [] };
+  }
+  var rawCount = chRes.val ? Number(chRes.val.count || 0) : 0;
+  for (var i = 0; i < rawCount; i++) {
+    if (state.visited >= state.maxNodes || (Date.now() - state.startMs) >= state.budgetMs) {
+      return { ok: false, reason: "menu_traversal_budget_exceeded", items: items };
+    }
+    var child = chRes.val.objectAtIndex(i);
+    state.visited += 1;
+    var role = readStr(child, "AXRole");
+    if (role === "AXMenu") {
+      // Unwrap unnamed AXMenu wrapper layer between parent bar/item and sibling menu items
+      var innerRes = readAttrWithCode(child, "AXChildren");
+      if (innerRes.val) {
+        var innerCount = Number(innerRes.val.count || 0);
+        for (var j = 0; j < innerCount; j++) {
+          if (state.visited >= state.maxNodes || (Date.now() - state.startMs) >= state.budgetMs) {
+            return { ok: false, reason: "menu_traversal_budget_exceeded", items: items };
+          }
+          var innerChild = innerRes.val.objectAtIndex(j);
+          state.visited += 1;
+          items.push(innerChild);
+        }
+      }
+    } else {
+      items.push(child);
+    }
+  }
+  return { ok: true, items: items };
+}
+
+function handleInvokeMenu(params) {
+  var pid = Number(params.pid || 0);
+  var reqWid = Number(params.windowId || 0);
+  var pathSegs = Array.isArray(params.path) ? params.path : [];
+  if (!(pid > 0) || !(reqWid > 0) || pathSegs.length < 2 || pathSegs.length > 6) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "INVALID_ARGS",
+      reason: "invalid_invoke_menu_params",
+      wid: reqWid || null
+    };
+  }
+  var expectedToken = params.expectedProcessToken ? String(params.expectedProcessToken) : null;
+  var ctx = verifyInvokeMenuContext(pid, reqWid, expectedToken);
+  if (!ctx.ok) {
+    return ctx;
+  }
+
+  var mbRes = readAttrWithCode(ctx.appEl, "AXMenuBar");
+  if (!mbRes.val) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_PATH_NOT_FOUND",
+      reason: "menu_bar_unavailable",
+      wid: reqWid
+    };
+  }
+
+  var budgetMs = Number(params.budgetMs) > 0 ? Math.min(450, Number(params.budgetMs)) : 450;
+  var state = {
+    visited: 0,
+    maxNodes: 200,
+    startMs: Date.now(),
+    budgetMs: budgetMs
+  };
+  var currentContainer = mbRes.val;
+  var leafEl = null;
+
+  for (var segIdx = 0; segIdx < pathSegs.length; segIdx++) {
+    var wantNorm = normalizeJxaMenuLabel(pathSegs[segIdx]);
+    if (!wantNorm) {
+      return {
+        delivered: false,
+        verified: false,
+        deliveryState: "not_sent",
+        code: "INVALID_ARGS",
+        reason: "empty_menu_segment",
+        wid: reqWid
+      };
+    }
+    var level = collectDirectMenuLevelItems(currentContainer, state);
+    if (!level.ok) {
+      return {
+        delivered: false,
+        verified: false,
+        deliveryState: "not_sent",
+        code: "MENU_PATH_NOT_FOUND",
+        reason: level.reason || "menu_level_unreadable",
+        wid: reqWid
+      };
+    }
+    var matches = [];
+    for (var k = 0; k < level.items.length; k++) {
+      var cand = level.items[k];
+      var titleNorm = normalizeJxaMenuLabel(readStr(cand, "AXTitle"));
+      var descNorm = titleNorm ? "" : normalizeJxaMenuLabel(readStr(cand, "AXDescription"));
+      var candNorm = titleNorm || descNorm;
+      if (candNorm && candNorm === wantNorm) {
+        matches.push(cand);
+      }
+    }
+    if (matches.length === 0) {
+      return {
+        delivered: false,
+        verified: false,
+        deliveryState: "not_sent",
+        code: "MENU_PATH_NOT_FOUND",
+        reason: "segment_not_found",
+        segmentIndex: segIdx,
+        wid: reqWid
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        delivered: false,
+        verified: false,
+        deliveryState: "not_sent",
+        code: "MENU_PATH_AMBIGUOUS",
+        reason: "ambiguous_sibling_match",
+        segmentIndex: segIdx,
+        matchCount: matches.length,
+        wid: reqWid
+      };
+    }
+    var chosen = matches[0];
+    if (segIdx < pathSegs.length - 1) {
+      if (readBool(chosen, "AXEnabled") === false) {
+        return {
+          delivered: false,
+          verified: false,
+          deliveryState: "not_sent",
+          code: "MENU_DISABLED",
+          reason: "menu_branch_disabled",
+          segmentIndex: segIdx,
+          wid: reqWid
+        };
+      }
+      currentContainer = chosen;
+    } else {
+      leafEl = chosen;
+    }
+  }
+
+  var leafRole = readStr(leafEl, "AXRole");
+  if (leafRole !== "AXMenuItem") {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_ACTION_UNSUPPORTED",
+      reason: "leaf_not_menu_item",
+      role: leafRole || null,
+      wid: reqWid
+    };
+  }
+  if (readBool(leafEl, "AXEnabled") === false) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_DISABLED",
+      reason: "menu_item_disabled",
+      wid: reqWid
+    };
+  }
+  var leafActions = getActionNames(leafEl);
+  if (leafActions.indexOf("AXPress") < 0) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_ACTION_UNSUPPORTED",
+      reason: "ax_press_unsupported",
+      wid: reqWid
+    };
+  }
+
+  // Final immediate pre-press verification: identity, focused window, security prompt, enabled state.
+  var prePressCtx = verifyInvokeMenuContext(pid, reqWid, ctx.processToken || expectedToken);
+  if (!prePressCtx.ok) {
+    return prePressCtx;
+  }
+  var recheckRole = readAttrWithCode(leafEl, "AXRole");
+  if (recheckRole.code === -25202 || !recheckRole.val) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: recheckRole.code === -25202 ? "MENU_PATH_NOT_FOUND" : "MENU_ACTION_UNSUPPORTED",
+      reason: recheckRole.code === -25202 ? "menu_item_destroyed" : "leaf_not_menu_item",
+      wid: reqWid
+    };
+  }
+  if (readStr(leafEl, "AXRole") !== "AXMenuItem") {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_ACTION_UNSUPPORTED",
+      reason: "leaf_not_menu_item",
+      wid: reqWid
+    };
+  }
+  if (readBool(leafEl, "AXEnabled") === false) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_DISABLED",
+      reason: "menu_item_disabled",
+      wid: reqWid
+    };
+  }
+  if (getActionNames(leafEl).indexOf("AXPress") < 0) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      code: "MENU_ACTION_UNSUPPORTED",
+      reason: "ax_press_unsupported",
+      wid: reqWid
+    };
+  }
+
+  try {
+    if (typeof $.AXUIElementSetMessagingTimeout === "function") {
+      $.AXUIElementSetMessagingTimeout(leafEl, 0.8);
+    }
+  } catch (e) {}
+
+  var err = Number($.AXUIElementPerformAction(leafEl, $("AXPress")));
+  if (err === 0) {
+    return {
+      delivered: true,
+      verified: false,
+      deliveryState: "delivered",
+      method: "ax_press",
+      route: "invoke_menu:ax_press",
+      wid: reqWid,
+      role: "AXMenuItem",
+      reason: "ok",
+      code: 0
+    };
+  }
+  var notSentReason = AX_PERFORM_ACTION_DEFINITE_NOT_SENT[String(err)] || null;
+  if (notSentReason) {
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      method: "ax_press",
+      wid: reqWid,
+      code: notSentReason === "ax_action_unsupported" ? "MENU_ACTION_UNSUPPORTED" : "MENU_CONTEXT_UNPROVEN",
+      reason: notSentReason,
+      axCode: err
+    };
+  }
+  return {
+    delivered: false,
+    verified: false,
+    deliveryState: "sent_unknown",
+    method: "ax_press",
+    wid: reqWid,
+    reason: err === -25204 ? "ax_cannot_complete" : "ax_outcome_unknown",
+    code: err
+  };
 }
 
 var stdin = $.NSFileHandle.fileHandleWithStandardInput;
@@ -3079,6 +4909,7 @@ while (true) {
         SYNTHETIC_EVENT_TAG = Number(p.syntheticTag || 0) || 0;
         res = { ok: true, syntheticTag: SYNTHETIC_EVENT_TAG };
       } else if (method === "permissions") res = handlePermissions();
+      else if (method === "security_prompt_probe") res = handleSecurityPromptProbe(p);
       else if (method === "process_info") res = handleProcessInfo(p);
       else if (method === "find_running_app") res = handleFindRunningApp(p);
       else if (method === "frontmost_app") res = handleFrontmostApp();
@@ -3095,8 +4926,10 @@ while (true) {
       else if (method === "resolve_action_target") res = handleResolveActionTarget(p);
       else if (method === "press_action_target") res = handlePressActionTarget(p);
       else if (method === "focused_window") res = handleFocusedWindow(p);
+      else if (method === "observe_window") res = handleObserveWindow(p);
       else if (method === "window_key") res = handleWindowKey(p);
       else if (method === "window_text") res = handleWindowText(p);
+      else if (method === "invoke_menu") res = handleInvokeMenu(p);
       else if (method === "drop_snapshots") res = handleDropAppSnapshots(p);
       else throw new Error("Unknown method: " + method);
       sendReply({ id: req.id, ok: true, result: res });
@@ -3119,6 +4952,7 @@ const MUTATING_AX_BRIDGE_METHODS = new Set([
   "scroll",
   "context_menu",
   "press_action_target",
+  "invoke_menu",
   "insert_selected_text",
   "ensure_manual_ax",
   "restore_frontmost",
@@ -3502,15 +5336,20 @@ export class PersistentAxBridge {
   }
 
   async restoreFrontmostAppDetailed(pid, opts = {}) {
+    const { beforeWriteCheck = null, ...params } = opts || {};
     const res = await this.request(
       "restore_frontmost",
-      { pid, ...(opts || {}) },
-      { timeoutMs: 1200 }
+      { pid, ...params },
+      { timeoutMs: 1200, beforeWriteCheck }
     );
     return {
       ok: Boolean(res?.ok),
       reason: res?.reason || null,
       definitive: res?.definitive === true,
+      fatal: Boolean(res?.fatal),
+      code: res?.code || null,
+      deliveryState: res?.deliveryState || null,
+      securityPrompt: res?.securityPrompt || null,
     };
   }
 
@@ -3565,8 +5404,16 @@ export class PersistentAxBridge {
     );
   }
 
-  async insertSelectedText(pid, text, { wid = null, beforeWriteCheck = null } = {}) {
-    return this.request("insert_selected_text", { pid, text, wid }, { timeoutMs: 1800, beforeWriteCheck });
+  async insertSelectedText(
+    pid,
+    text,
+    { wid = null, expectedBundleId = null, expectedProcessToken = null, beforeWriteCheck = null } = {}
+  ) {
+    return this.request(
+      "insert_selected_text",
+      { pid, text, wid, expectedBundleId, expectedProcessToken },
+      { timeoutMs: 1800, beforeWriteCheck }
+    );
   }
 
   async scroll(
@@ -3577,6 +5424,7 @@ export class PersistentAxBridge {
       elementMeta = null,
       windowTitle = "",
       wid = null,
+      requiredWindowId = null,
       direction = "down",
       pages = 1,
       beforeWriteCheck = null,
@@ -3584,7 +5432,7 @@ export class PersistentAxBridge {
   ) {
     return this.request(
       "scroll",
-      { pid, snapshotId, elementIndex, elementMeta, windowTitle, wid, direction, pages },
+      { pid, snapshotId, elementIndex, elementMeta, windowTitle, wid, requiredWindowId, direction, pages },
       { timeoutMs: 2200, beforeWriteCheck }
     );
   }
@@ -3597,12 +5445,13 @@ export class PersistentAxBridge {
       elementMeta = null,
       windowTitle = "",
       wid = null,
+      requiredWindowId = null,
       beforeWriteCheck = null,
     } = {}
   ) {
     return this.request(
       "context_menu",
-      { pid, snapshotId, elementIndex, elementMeta, windowTitle, wid },
+      { pid, snapshotId, elementIndex, elementMeta, windowTitle, wid, requiredWindowId },
       { timeoutMs: 1800, beforeWriteCheck }
     );
   }
@@ -3626,6 +5475,8 @@ export class PersistentAxBridge {
       button = "left",
       clickCount = 1,
       allowAppPostFallback = false,
+      requiredWindowId = null,
+      expectedProcessToken = null,
       syntheticTag = null,
       beforeWriteCheck = null,
     } = {}
@@ -3650,6 +5501,8 @@ export class PersistentAxBridge {
         button,
         clickCount,
         allowAppPostFallback,
+        requiredWindowId,
+        expectedProcessToken,
         syntheticTag: syntheticTag ?? this.#syntheticEventTag,
       },
       { timeoutMs: 2200, beforeWriteCheck }
@@ -3675,6 +5528,8 @@ export class PersistentAxBridge {
       wid = null,
       windowBounds = null,
       allowAppPostFallback = false,
+      requiredWindowId = null,
+      expectedProcessToken = null,
       syntheticTag = null,
       beforeWriteCheck = null,
     } = {}
@@ -3693,6 +5548,8 @@ export class PersistentAxBridge {
         wid,
         windowBounds,
         allowAppPostFallback,
+        requiredWindowId,
+        expectedProcessToken,
         syntheticTag: syntheticTag ?? this.#syntheticEventTag,
       },
       { timeoutMs: 2200, beforeWriteCheck }
@@ -3730,6 +5587,7 @@ export class PersistentAxBridge {
       windowTitle = "",
       wid = null,
       windowBounds = null,
+      requiredWindowId = null,
       prepBudgetSec = 0.9,
       beforeWriteCheck = null,
     } = {}
@@ -3746,6 +5604,7 @@ export class PersistentAxBridge {
         windowTitle,
         wid,
         windowBounds,
+        requiredWindowId,
         prepBudgetSec,
       },
       { timeoutMs: 2600, beforeWriteCheck }
@@ -3753,16 +5612,49 @@ export class PersistentAxBridge {
     return throwIfSentUnknown(res, "PersistentAxBridge partial press delivery");
   }
 
-  async postWindowKey(pid, { key, windowTitle = "", wid = null, syntheticTag = null, beforeWriteCheck = null } = {}) {
+  async postWindowKey(
+    pid,
+    {
+      key,
+      windowTitle = "",
+      wid = null,
+      requiredWindowId = null,
+      expectedProcessToken = null,
+      requiresForegroundFocus = true,
+      syntheticTag = null,
+      beforeWriteCheck = null,
+    } = {}
+  ) {
     const res = await this.request(
       "window_key",
-      { pid, key, windowTitle, wid, syntheticTag: syntheticTag ?? this.#syntheticEventTag },
+      {
+        pid,
+        key,
+        windowTitle,
+        wid,
+        requiredWindowId,
+        expectedProcessToken,
+        requiresForegroundFocus,
+        syntheticTag: syntheticTag ?? this.#syntheticEventTag,
+      },
       { timeoutMs: 2200, beforeWriteCheck }
     );
     return throwIfSentUnknown(res, "PersistentAxBridge partial key delivery");
   }
 
-  async postWindowText(pid, { text, windowTitle = "", wid = null, syntheticTag = null, beforeWriteCheck = null } = {}) {
+  async postWindowText(
+    pid,
+    {
+      text,
+      windowTitle = "",
+      wid = null,
+      requiredWindowId = null,
+      expectedProcessToken = null,
+      requiresForegroundFocus = true,
+      syntheticTag = null,
+      beforeWriteCheck = null,
+    } = {}
+  ) {
     const str = String(text ?? "");
     const specialCount = (str.match(/[\r\n\t]/gu) || []).length;
     const dynamicTimeout = Math.max(
@@ -3771,10 +5663,68 @@ export class PersistentAxBridge {
     );
     const res = await this.request(
       "window_text",
-      { pid, text, windowTitle, wid, syntheticTag: syntheticTag ?? this.#syntheticEventTag },
+      {
+        pid,
+        text,
+        windowTitle,
+        wid,
+        requiredWindowId,
+        expectedProcessToken,
+        requiresForegroundFocus,
+        syntheticTag: syntheticTag ?? this.#syntheticEventTag,
+      },
       { timeoutMs: dynamicTimeout, beforeWriteCheck }
     );
     return throwIfSentUnknown(res, "PersistentAxBridge partial text delivery");
+  }
+
+  async probeSecurityPrompts(timeoutMs = 150) {
+    return this.request("security_prompt_probe", {}, { timeoutMs });
+  }
+
+  async observeWindow({
+    pid,
+    processToken = null,
+    wid = null,
+    windowId = null,
+    bundleId = null,
+    maxNodes = 800,
+    maxObservations = 500,
+    budgetMs = 450,
+  } = {}) {
+    const reqWid = Number(wid || windowId || 0);
+    if (!Number.isInteger(pid) || pid <= 0 || !this.enabled) {
+      return {
+        target: {
+          bundleId: bundleId || null,
+          pid: Number.isInteger(pid) && pid > 0 ? pid : null,
+          processToken: processToken || null,
+          windowId: reqWid > 0 ? reqWid : null,
+        },
+        title: null,
+        source: "native_ax",
+        sourceTrusted: false,
+        walk_complete: false,
+        elements_complete: false,
+        observations_truncated: false,
+        elements: [],
+        incompleteReasons: [this.enabled ? "process_changed" : "untrusted_source"],
+      };
+    }
+    const rpcTimeout = Math.max(800, Math.min(3500, (Number(budgetMs) || 450) + 600));
+    return this.request(
+      "observe_window",
+      {
+        pid,
+        processToken,
+        wid: reqWid > 0 ? reqWid : null,
+        bundleId,
+        maxNodes,
+        maxObservations,
+        budgetMs,
+      },
+      { timeoutMs: rpcTimeout }
+    );
   }
 
   async dropSnapshots({ pid = null, snapshotIds = [] } = {}) {
@@ -3782,6 +5732,30 @@ export class PersistentAxBridge {
     return this.request("drop_snapshots", { pid, snapshotIds }, { timeoutMs: 800 }).catch(() => ({
       ok: false,
     }));
+  }
+
+  async invokeMenu(
+    pid,
+    {
+      windowId,
+      path,
+      expectedProcessToken = null,
+      budgetMs = 450,
+      beforeWriteCheck = null,
+    } = {}
+  ) {
+    const res = await this.request(
+      "invoke_menu",
+      {
+        pid,
+        windowId,
+        path,
+        expectedProcessToken,
+        budgetMs,
+      },
+      { timeoutMs: 2200, beforeWriteCheck }
+    );
+    return throwIfSentUnknown(res, "PersistentAxBridge partial invoke_menu delivery");
   }
 
   async close() {

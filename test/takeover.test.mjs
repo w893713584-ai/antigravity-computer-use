@@ -4,8 +4,9 @@ import net from "node:net";
 import path from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
+import vm from "node:vm";
 import { tmpdir } from "node:os";
-import { PersistentAxBridge } from "../src/ax-bridge.mjs";
+import { BRIDGE_JXA_SOURCE, PersistentAxBridge } from "../src/ax-bridge.mjs";
 import { restoreFrontmostAppFast } from "../src/background-policy.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
@@ -1276,4 +1277,188 @@ test("Codex 6.2 regressions: peer exit while mutating holds lock on reap failure
   assert.equal(wrongWinAct.trigger, false);
   assert.equal(wrongWinAct.reason, "activated_other_window");
   tc3.clearOperation(op3);
+});
+
+test("M1: UndoWatch mid-action sensor veto, unrelated typing isolation, and guarded restoreFrontmost lookback", async () => {
+  // 1. Mid-action sensor veto (before finish()) permanently transitions UndoWatch to `left` with 0 restores & 0 penalties
+  let frontmost = { pid: 100, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  const restores = [];
+  const guard = new FocusPolicyGuard({
+    syntheticEventTag: 999999,
+    focusController: {
+      async getFrontmostApp() {
+        return frontmost;
+      },
+      async restoreFrontmostApp(pid, opts) {
+        restores.push({ pid, opts });
+        return true;
+      },
+      sweepDelaysMs: [25],
+    },
+    resolveTargetInfo: () => ({
+      pid: 7001,
+      processToken: "7001:1",
+      windowId: 501,
+      bundleId: "com.lemon.lvpro",
+      appDisplayName: "剪映专业版",
+    }),
+  });
+
+  const scope1 = await guard.beginGuard("com.lemon.lvpro", {
+    routeScope: { pid: 7001, processToken: "7001:1", windowId: 501 },
+  });
+  assert.equal(scope1.watchState, "armed");
+
+  // Unrelated key_down in Antigravity & activation without human switch gesture MUST NOT veto
+  assert.deepEqual(
+    guard.noteSensorEvent({ type: "key_down", sourceClass: "human", frontmostPid: 100 }),
+    { vetoedScopeIds: [] }
+  );
+  assert.deepEqual(
+    guard.noteSensorEvent({
+      type: "app_activated",
+      sourceClass: "unknown",
+      hasHumanSwitchGesture: false,
+      pid: 7001,
+    }),
+    { vetoedScopeIds: [] }
+  );
+  assert.equal(scope1.watchState, "armed");
+
+  // Human switches to target app mid-action (e.g. Dock/Cmd+Tab) BEFORE finish()
+  const vetoRes = guard.noteSensorEvent({
+    type: "app_activated",
+    sourceClass: "human",
+    hasHumanSwitchGesture: true,
+    pid: 7001,
+    processToken: "7001:1",
+  });
+  assert.deepEqual(vetoRes.vetoedScopeIds, [scope1.scopeId]);
+  assert.equal(scope1.watchState, "left");
+
+  frontmost = { pid: 7001, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+  assert.equal(await scope1.enforce("click:sky_click"), false);
+  scope1.finish("click:sky_click");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(restores.length, 0);
+  assert.equal(guard.tracker.hasRouteSteal("com.lemon.lvpro", "click:sky_click"), false);
+
+  // mouse_down on target window also vetoes UndoWatch
+  frontmost = { pid: 100, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  const scope2 = await guard.beginGuard("com.lemon.lvpro", {
+    routeScope: { pid: 7001, processToken: "7001:1", windowId: 501 },
+  });
+  const mouseVeto = guard.noteSensorEvent({
+    type: "mouse_down",
+    sourceClass: "human",
+    hit: { state: "hit", pid: 7001, processToken: "7001:1", windowId: 501, occludedByOther: false },
+  });
+  assert.deepEqual(mouseVeto.vetoedScopeIds, [scope2.scopeId]);
+  assert.equal(scope2.watchState, "left");
+  guard.close();
+
+  // 2. Guarded JXA handleRestoreFrontmost checks CGEventSourceSecondsSinceLastEventType & identity
+  const makeRestoreJxaBox = ({
+    frontPid = 7001,
+    frontLaunchTs = 100,
+    restoreLaunchTs = 50,
+    sinceLeft = 5.0,
+    sinceFlags = 5.0,
+    activateCalls = [],
+  } = {}) => {
+    const box = {
+      ObjC: { import() {}, bindFunction() {}, unwrap: (v) => v, deepUnwrap: (v) => v, castRefToObject: (v) => v },
+      Ref: () => [null],
+    };
+    const frontAppObj = {
+      isNil: () => false,
+      processIdentifier: frontPid,
+      launchDate: { isNil: () => false, timeIntervalSince1970: frontLaunchTs },
+    };
+    const restoreAppObj = {
+      isNil: () => false,
+      terminated: false,
+      processIdentifier: 100,
+      launchDate: { isNil: () => false, timeIntervalSince1970: restoreLaunchTs },
+      activateWithOptions: (opt) => {
+        activateCalls.push(opt);
+        return true;
+      },
+    };
+    box.$ = Object.assign((s) => s, {
+      AXIsProcessTrusted: () => true,
+      CGPreflightScreenCaptureAccess: () => true,
+      CGWindowListCopyWindowInfo: () => [],
+      AXUIElementCreateSystemWide: () => ({}),
+      AXUIElementSetMessagingTimeout() {},
+      kCGEventSourceStateHIDSystemState: 1,
+      CGEventSourceSecondsSinceLastEventType: (_state, evType) => (evType === 12 ? sinceFlags : sinceLeft),
+      NSWorkspace: { sharedWorkspace: { frontmostApplication: frontAppObj } },
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: () => restoreAppObj },
+      NSBundle: { bundleWithPath: () => ({ load: false }) },
+      NSFileHandle: { fileHandleWithStandardInput: {}, fileHandleWithStandardOutput: {} },
+    });
+    vm.createContext(box);
+    vm.runInContext(BRIDGE_JXA_SOURCE, box);
+    return box;
+  };
+
+  const actRecent = [];
+  const recentGestureBox = makeRestoreJxaBox({ sinceLeft: 0.25, activateCalls: actRecent });
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        recentGestureBox.handleRestoreFrontmost({
+          pid: 100,
+          expectedFrontmostPid: 7001,
+          expectedFrontmostProcessToken: "7001:100.000000",
+          expectedRestoreProcessToken: "100:50.000000",
+          guarded: true,
+          humanGestureLookbackMs: 900,
+        })
+      )
+    ),
+    { ok: false, reason: "human_gesture_recent", definitive: true }
+  );
+  assert.equal(actRecent.length, 0);
+
+  const actOk = [];
+  const okRestoreBox = makeRestoreJxaBox({ sinceLeft: 3.0, sinceFlags: 3.0, activateCalls: actOk });
+  assert.deepEqual(
+    JSON.parse(
+      JSON.stringify(
+        okRestoreBox.handleRestoreFrontmost({
+          pid: 100,
+          expectedFrontmostPid: 7001,
+          expectedFrontmostProcessToken: "7001:100.000000",
+          expectedRestoreProcessToken: "100:50.000000",
+          guarded: true,
+          humanGestureLookbackMs: 900,
+        })
+      )
+    ),
+    { ok: true, definitive: true }
+  );
+  assert.deepEqual(actOk, [2]);
+
+  // 3. restoreFrontmostAppFast in guarded mode honors beforeWriteCheck and never falls back to osascript on refusal/throw
+  if (process.platform === "darwin") {
+    let bridgeCalls = 0;
+    const blockedByCheck = await restoreFrontmostAppFast(process.pid, {
+      guarded: true,
+      expectedFrontmostPid: 999999,
+      beforeWriteCheck: () => {
+        throw new Error("watch_left");
+      },
+      axBridge: {
+        enabled: true,
+        async restoreFrontmostAppDetailed() {
+          bridgeCalls += 1;
+          return { ok: true, definitive: true };
+        },
+      },
+    });
+    assert.equal(blockedByCheck, false);
+    assert.equal(bridgeCalls, 0);
+  }
 });

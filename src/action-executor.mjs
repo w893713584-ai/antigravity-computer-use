@@ -6,6 +6,15 @@ import {
   unhideAppWithoutActivating,
 } from "./background-policy.mjs";
 import {
+  buildActionReceipt,
+  extractReusableQueryTerm,
+  formatShortReceiptFooter,
+  normalizeToReceiptV1,
+  toLegacyDeliveryReceipt,
+  toLegacyDeliveryStatus,
+} from "./action-receipt.mjs";
+import {
+  evaluateWindowObservationCompleteness,
   buildRouteScopeFromMeta,
   evaluateScreenshotMetaProof,
   hasMatchingAspectRatio,
@@ -13,13 +22,20 @@ import {
   normalizeElementBounds,
   resolveFocusedWindowObservation,
 } from "./app-snapshot-registry.mjs";
-import { isWriteOutcomeUnknown } from "./ax-bridge.mjs";
+import { isWriteOutcomeUnknown, validateInvokeMenuArgs } from "./ax-bridge.mjs";
 import { formatDeliveryRoute } from "./focus-policy-guard.mjs";
+import {
+  isValidOutboundDeliveryMode,
+  normalizeIngressDeliveryMode,
+} from "./focus-policy-guard.mjs";
+import {
+  createSecurityPromptError,
+} from "./security-prompt-guard.mjs";
 import { TakeoverAbortedError } from "./takeover-controller.mjs";
 import {
   buildStaleRefToolResult,
   computeFrameDigest,
-  didUiStructurallyChange,
+  isTerminalBundleId,
   resolveJxaPostTrust,
   shouldAttemptSelectedTextFastPath,
   tryHeadlessBackgroundScroll,
@@ -37,8 +53,11 @@ export function attachDeliveryReceipt(result, receipt) {
   if (!result || typeof result !== "object" || !receipt || typeof receipt !== "object") {
     return result;
   }
+  const v1 = normalizeToReceiptV1(receipt);
+  const legacy = toLegacyDeliveryReceipt(v1);
+  result.structuredContent = v1;
   Object.defineProperty(result, "_deliveryReceipt", {
-    value: receipt,
+    value: legacy,
     enumerable: false,
     configurable: true,
     writable: true,
@@ -127,6 +146,19 @@ export function windowPointToScreenshotPixel(
 }
 
 const AX_ORIGIN_OFFSET_BUNDLE_RE = /^com\.lemon\.lvpro$/iu;
+
+const AX_SELECTED_TEXT_TERMINAL_REFUSAL_REASONS = new Set([
+  "secure_field",
+  "target_not_running",
+  "process_changed",
+  "bundle_id_mismatch",
+  "target_pid_mismatch",
+  "focused_window_mismatch",
+  "focused_window_unproven",
+  "ax_illegal_argument",
+  "ax_invalid_ui_element",
+  "ax_api_disabled",
+]);
 
 function hasAxOriginOffsetQuirk(bundle, match) {
   return (
@@ -368,6 +400,10 @@ function buildActNativeClickArgs({
   const canUseIdx =
     match?.index !== undefined && (!isPinned || (hasPinnedMatchWid && hasSnapshotProvenance));
 
+  if (clickMethod === "sky_click" && isPinned && !sameWindowProven && !canUseIdx) {
+    return null;
+  }
+
   const bundle = String(meta?.bundleId || app || "").trim();
   const preferPx =
     canMapPx &&
@@ -512,6 +548,9 @@ export class BackgroundActionExecutor {
     windowTextFn = tryWindowText,
     windowScrollFn = tryWindowScroll,
     takeoverController = null,
+    securityPromptGuard = null,
+    explicitSecurityPromptGuard = undefined,
+    actionMetrics = null,
     postActionDelayMs = 55,
     windowTransitionRetryDelayMs = 220,
   } = {}) {
@@ -533,6 +572,12 @@ export class BackgroundActionExecutor {
     this.windowTextFn = windowTextFn;
     this.windowScrollFn = windowScrollFn;
     this.takeoverController = takeoverController;
+    this.securityPromptGuard = securityPromptGuard;
+    this.explicitSecurityPromptGuard =
+      typeof explicitSecurityPromptGuard === "boolean"
+        ? explicitSecurityPromptGuard
+        : Boolean(securityPromptGuard);
+    this.actionMetrics = actionMetrics;
     this.postActionDelayMs = postActionDelayMs;
     this.windowTransitionRetryDelayMs = windowTransitionRetryDelayMs;
   }
@@ -546,6 +591,23 @@ export class BackgroundActionExecutor {
       return this.registry.buildRouteScope(meta, opts);
     }
     return buildRouteScopeFromMeta(meta, opts);
+  }
+
+  async #resolveBundleIdForTerminalCheck(preMeta) {
+    if (typeof preMeta?.bundleId === "string" && preMeta.bundleId.trim()) {
+      return preMeta.bundleId.trim();
+    }
+    if (
+      preMeta?.pid > 0 &&
+      this.axBridge?.enabled !== false &&
+      typeof this.axBridge?.getProcessInfo === "function"
+    ) {
+      const info = await this.axBridge.getProcessInfo(preMeta.pid).catch(() => null);
+      if (typeof info?.bundleId === "string" && info.bundleId.trim()) {
+        return info.bundleId.trim();
+      }
+    }
+    return null;
   }
 
   #trackWrite(operation, promise, routeKey = null) {
@@ -586,9 +648,158 @@ export class BackgroundActionExecutor {
     return null;
   }
 
+  #formatSecurityPromptError(errOrRes) {
+    const code =
+      errOrRes?.code === "SECURITY_PROMPT_PROTECTED"
+        ? "SECURITY_PROMPT_PROTECTED"
+        : "SECURITY_PROMPT_UNVERIFIED";
+    const deliveryState =
+      errOrRes?.deliveryState === "sent_unknown" ? "sent_unknown" : "not_sent";
+    const message =
+      errOrRes?.message ||
+      (code === "SECURITY_PROMPT_PROTECTED"
+        ? `Action refused by security prompt protection (${errOrRes?.reason || "protected"}).`
+        : `Security prompt state could not be verified (${errOrRes?.reason || "unverified"}).`);
+    return {
+      isError: true,
+      deliveryState,
+      fatal: true,
+      code,
+      reason: errOrRes?.reason || errOrRes?.securityPrompt?.reason || code,
+      ...(errOrRes?.securityPrompt ? { securityPrompt: errOrRes.securityPrompt } : {}),
+      content: [{ type: "text", text: message }],
+    };
+  }
+
+  #isSecurityPromptFailure(errOrRes) {
+    return (
+      errOrRes?.code === "SECURITY_PROMPT_PROTECTED" ||
+      errOrRes?.code === "SECURITY_PROMPT_UNVERIFIED" ||
+      errOrRes?.reason === "SECURITY_PROMPT_PROTECTED" ||
+      errOrRes?.reason === "SECURITY_PROMPT_UNVERIFIED"
+    );
+  }
+
+  #hasActiveSecurityPromptChannel() {
+    return Boolean(
+      this.explicitSecurityPromptGuard ||
+        typeof this.desktopHelperClient?.probeSecurityPrompts === "function" ||
+        (this.axBridge &&
+          this.axBridge.enabled !== false &&
+          typeof this.axBridge.probeSecurityPrompts === "function")
+    );
+  }
+
+  async #prepareLocalSecurityBeforeWrite(target, operation) {
+    if (!this.securityPromptGuard || !this.#hasActiveSecurityPromptChannel()) {
+      return { ok: true, beforeWriteCheck: () => this.#beforeWrite(operation, false) };
+    }
+    const pauseEpoch = this.takeoverController?.pauseEpoch ?? null;
+    try {
+      const permit = await this.securityPromptGuard.prepareDispatchPermit(target, { pauseEpoch });
+      return {
+        ok: true,
+        beforeWriteCheck: () => {
+          this.#beforeWrite(operation, false);
+          this.securityPromptGuard.assertPermitValidSync(permit, { pauseEpoch });
+        },
+      };
+    } catch (err) {
+      if (this.#isSecurityPromptFailure(err)) {
+        this.actionMetrics?.recordPromptRefusal();
+        const formatted = this.#formatSecurityPromptError(err);
+        formatted._promptRefusalRecorded = true;
+        return { ok: false, errorResult: formatted };
+      }
+      throw err;
+    }
+  }
+
+  #buildPeerPromptGateOptions(toolName, callArgs, options = {}, baseBeforeWrite = null) {
+    const isMutating =
+      toolName !== "list_apps" &&
+      toolName !== "get_app_state" &&
+      toolName !== "query" &&
+      toolName !== "find_text" &&
+      toolName !== "get_frontmost_app";
+    if (!this.securityPromptGuard || !isMutating) {
+      return {
+        prepareDispatch: null,
+        beforeWriteCheck: baseBeforeWrite,
+      };
+    }
+    const pixelPoint = (x, y) => {
+      const px = parseStrictFiniteCoord(x);
+      const py = parseStrictFiniteCoord(y);
+      return Number.isFinite(px) && Number.isFinite(py) ? { x: px, y: py } : null;
+    };
+    const pointPx = pixelPoint(callArgs?.x, callArgs?.y);
+    const dragStartPx = pixelPoint(callArgs?.from_x, callArgs?.from_y);
+    const dragEndPx = pixelPoint(callArgs?.to_x, callArgs?.to_y);
+    const shot = options?.preMeta?.actionScreenshotMeta;
+    const bounds = normalizeElementBounds(shot?.windowBounds);
+    const proof = (pointPx || dragStartPx || dragEndPx) && evaluateScreenshotMetaProof(options?.preMeta, {
+      expectedPeerInstanceId: this.actionPeer?.agentInstanceId || null,
+      targetWindowId: options?.requiredWindowId || options?.preMeta?.windowId || null,
+    });
+    const screenPoint = (point) => {
+      if (!point || !bounds || !proof?.proven || point.x < 0 || point.y < 0 || point.x > proof.width || point.y > proof.height) return null;
+      const local = screenshotPixelToWindowPoint(point, { windowWidth: bounds.w, windowHeight: bounds.h, imageWidth: proof.width, imageHeight: proof.height });
+      return local ? { x: bounds.x + local.x, y: bounds.y + local.y } : null;
+    };
+    const pointPt = screenPoint(pointPx);
+    const dragStartPt = screenPoint(dragStartPx);
+    const dragEndPt = screenPoint(dragEndPx);
+    const target = {
+      routeKind: toolName,
+      pid: options?.targetPid ?? options?.preMeta?.pid ?? null,
+      windowId:
+        options?.requiredWindowId ??
+        options?.windowDelivery?.windowId ??
+        options?.preMeta?.windowId ??
+        null,
+      pointPt,
+      dragStartPt,
+      dragEndPt,
+      requiresForegroundFocus:
+        toolName === "press_key" ||
+        toolName === "type_text" ||
+        toolName === "hotkey" ||
+        toolName === "key_down" ||
+        toolName === "key_up" ||
+        callArgs?.click_method === "sky_click",
+    };
+    let currentPermit = null;
+    const pauseEpoch = this.takeoverController?.pauseEpoch ?? null;
+    return {
+      prepareDispatch: async () => {
+        if ((pointPx && !pointPt) || (dragStartPx && !dragStartPt) || (dragEndPx && !dragEndPt)) {
+          throw createSecurityPromptError("SECURITY_PROMPT_UNVERIFIED", "Coordinate geometry could not be verified.", { reason: "unproven_screen_geometry" });
+        }
+        currentPermit = await this.securityPromptGuard.prepareDispatchPermit(target, { pauseEpoch });
+      },
+      beforeWriteCheck: () => {
+        baseBeforeWrite?.();
+        if (currentPermit) {
+          this.securityPromptGuard.assertPermitValidSync(currentPermit, { pauseEpoch });
+        }
+      },
+    };
+  }
+
   #formatWindowClickOutcome(winRes, { fallbackText, mapReasonText = false } = {}) {
     if (winRes?.delivered) {
-      return { isError: false, content: [{ type: "text", text: "ok" }] };
+      return {
+        isError: false,
+        ...(winRes?.deliveryScope ? { deliveryScope: winRes.deliveryScope } : {}),
+        content: [{ type: "text", text: "ok" }],
+      };
+    }
+    if (this.#isSecurityPromptFailure(winRes)) {
+      if (winRes?.deliveryState === "sent_unknown") {
+        return normalizeUnknownOutcomeResult(winRes, fallbackText);
+      }
+      return this.#formatSecurityPromptError(winRes);
     }
     const text =
       mapReasonText && winRes?.reason === "out_of_bounds"
@@ -603,12 +814,15 @@ export class BackgroundActionExecutor {
       isError: true,
       ...(winRes?.deliveryState ? { deliveryState: winRes.deliveryState } : {}),
       ...(winRes?.reason ? { reason: winRes.reason } : {}),
-      ...(mapReasonText
+      ...(winRes?.code ? { code: winRes.code } : {}),
+      ...(winRes?.fatal || mapReasonText
         ? {
             fatal:
+              Boolean(winRes?.fatal) ||
               winRes?.reason === "out_of_bounds" ||
               winRes?.reason === "window_resized" ||
-              winRes?.reason === "element_window_mismatch",
+              winRes?.reason === "element_window_mismatch" ||
+              winRes?.reason === "WINDOW_ROUTE_UNPROVEN",
           }
         : {}),
       content: [{ type: "text", text }],
@@ -691,26 +905,56 @@ export class BackgroundActionExecutor {
       expectedAgentInstanceId = null,
       preMeta = null,
       preElement = null,
+      requiredWindowId = null,
+      windowDelivery = null,
     } = {}
   ) {
+    if (
+      !isValidOutboundDeliveryMode(callArgs?.click_method, { kind: "click" }) ||
+      !isValidOutboundDeliveryMode(callArgs?.key_method, { kind: "key" })
+    ) {
+      return {
+        isError: true,
+        deliveryState: "not_sent",
+        fatal: true,
+        code: "UNSUPPORTED_DELIVERY_MODE",
+        reason: "unsupported_delivery_mode",
+        content: [
+          {
+            type: "text",
+            text: `Unsupported outbound delivery mode: ${String(callArgs?.click_method ?? callArgs?.key_method)}`,
+          },
+        ],
+      };
+    }
     const routeTag =
       toolName === "click" || toolName === "drag"
         ? `${toolName}:${callArgs?.click_method || "native"}`
         : toolName === "press_key" || toolName === "type_text"
           ? `${toolName}:${callArgs?.key_method || "native"}`
           : toolName;
-    const beforeWriteCheck = () => this.#beforeWrite(operation, false);
+    const baseBeforeWriteCheck = () => this.#beforeWrite(operation, false);
+    const gateHooks = this.#buildPeerPromptGateOptions(
+      toolName,
+      callArgs,
+      { preMeta, requiredWindowId, windowDelivery },
+      baseBeforeWriteCheck
+    );
     const invokePeer = async () => {
       try {
         return await this.#trackWrite(
           operation,
           this.actionPeer.callTool(toolName, callArgs, timeoutMs, {
-            beforeWriteCheck,
+            prepareDispatch: gateHooks.prepareDispatch,
+            beforeWriteCheck: gateHooks.beforeWriteCheck,
             expectedAgentInstanceId,
           }),
           routeTag
         );
       } catch (err) {
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         if (err?.code === "STALE_PEER_GENERATION") {
           return {
             isError: true,
@@ -724,10 +968,10 @@ export class BackgroundActionExecutor {
       }
     };
 
-    beforeWriteCheck();
+    baseBeforeWriteCheck();
     let lastRes = await invokePeer();
     if (isWriteOutcomeUnknown(lastRes)) return normalizeUnknownOutcomeResult(lastRes);
-    if (!lastRes?.isError || lastRes?.reason === "stale_peer_generation") return lastRes;
+    if (!lastRes?.isError || lastRes?.fatal || lastRes?.reason === "stale_peer_generation") return lastRes;
 
     const hasFiniteCoord = (v) => Number.isFinite(parseStrictFiniteCoord(v));
     const isCoordPeerOp =
@@ -741,13 +985,13 @@ export class BackgroundActionExecutor {
 
     const errText = extractResultText(lastRes);
     if (!isCoordPeerOp && /target app is hidden/iu.test(errText)) {
-      beforeWriteCheck();
+      baseBeforeWriteCheck();
       const meta = this.registry.getMeta(app);
       await this.#trackWrite(operation, this.unhideAppFn(meta?.pid, app), `${toolName}:unhide`);
-      beforeWriteCheck();
+      baseBeforeWriteCheck();
       lastRes = await invokePeer();
       if (isWriteOutcomeUnknown(lastRes)) return normalizeUnknownOutcomeResult(lastRes);
-      if (!lastRes?.isError || lastRes?.reason === "stale_peer_generation") return lastRes;
+      if (!lastRes?.isError || lastRes?.fatal || lastRes?.reason === "stale_peer_generation") return lastRes;
     }
 
     if (
@@ -820,7 +1064,7 @@ export class BackgroundActionExecutor {
           };
         }
       }
-      beforeWriteCheck();
+      baseBeforeWriteCheck();
       lastRes = await invokePeer();
       if (isWriteOutcomeUnknown(lastRes)) return normalizeUnknownOutcomeResult(lastRes);
     }
@@ -884,8 +1128,6 @@ export class BackgroundActionExecutor {
           ],
         };
       }
-      const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-      beforeWriteCheck();
       const rawOv = preMeta?.tinyWindowOverride || null;
       const matchingOverride =
         rawOv &&
@@ -895,12 +1137,26 @@ export class BackgroundActionExecutor {
           preMeta?.actionScreenshotMeta?.source === "tiny_window_override")
           ? rawOv
           : null;
-      const wid = matchingOverride?.wid || preSnapshot?.windowId || preMeta?.windowId || null;
+      const wid = ctx.requiredWindowId || matchingOverride?.wid || preSnapshot?.windowId || preMeta?.windowId || null;
       const windowBounds =
         matchingOverride?.bounds ||
         preMeta?.actionScreenshotMeta?.windowBounds ||
         preMeta?.windowBounds ||
         null;
+      const localClickGate = await this.#prepareLocalSecurityBeforeWrite(
+        {
+          routeKind: "click",
+          pid: preMeta.pid,
+          windowId: wid || null,
+          requiresForegroundFocus: false,
+        },
+        operation
+      );
+      if (!localClickGate.ok) {
+        return localClickGate.errorResult;
+      }
+      const beforeWriteCheck = localClickGate.beforeWriteCheck;
+      beforeWriteCheck();
       const captureBounds = preMeta?.actionScreenshotMeta?.windowBounds || windowBounds;
       const expW = Number(captureBounds?.width ?? captureBounds?.w ?? 0);
       const expH = Number(captureBounds?.height ?? captureBounds?.h ?? 0);
@@ -919,6 +1175,8 @@ export class BackgroundActionExecutor {
           expectedWindowSize,
           windowTitle: preMeta?.windowTitle || "",
           wid,
+          requiredWindowId: Number(ctx.requiredWindowId || 0) > 0 ? Number(ctx.requiredWindowId) : null,
+          expectedProcessToken: ctx.windowDelivery?.processToken || preMeta?.processToken || null,
           windowBounds,
           button: cleanArgs.mouse_button || "left",
           clickCount: cleanArgs.click_count ?? 1,
@@ -928,6 +1186,9 @@ export class BackgroundActionExecutor {
         "click:window_post"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return { delivered: false, reason: err?.message || "window_click_error" };
       });
       return this.#formatWindowClickOutcome(winRes, {
@@ -936,6 +1197,16 @@ export class BackgroundActionExecutor {
           : `Window-local click unavailable (${winRes?.reason || "unavailable"}).`,
         mapReasonText: true,
       });
+    }
+
+    const reqWid = Number(ctx.requiredWindowId || 0);
+    if (reqWid > 0) {
+      return {
+        ...this.#buildNotSentError("WINDOW_ROUTE_UNPROVEN", "Click route cannot prove the target window.", {
+          fatal: cleanArgs.click_method === method || ctx.windowDelivery?.route === "ocu_pixel",
+        }),
+        code: "WINDOW_ROUTE_UNPROVEN",
+      };
     }
 
     const isCoordPeerClick =
@@ -978,6 +1249,8 @@ export class BackgroundActionExecutor {
         operation,
         preMeta,
         preElement,
+        requiredWindowId: reqWid > 0 ? reqWid : null,
+        windowDelivery: ctx.windowDelivery || null,
         expectedAgentInstanceId: isCoordPeerClick
           ? preMeta?.actionScreenshotMeta?.peerInstanceId || null
           : null,
@@ -999,6 +1272,9 @@ export class BackgroundActionExecutor {
     if (hotkeyBlock) {
       return hotkeyBlock;
     }
+    if (Number(ctx.requiredWindowId) > 0 && method !== "window_key") {
+      return this.#buildNotSentError("WINDOW_ROUTE_UNPROVEN", "Keyboard route cannot prove the target window.");
+    }
     if (method === "window_key") {
       const jxaTrusted = await ctx.getJxaTrusted();
       if (!jxaTrusted) {
@@ -1007,10 +1283,24 @@ export class BackgroundActionExecutor {
           { fatal: cleanArgs.key_method === "window_key" }
         );
       }
-      const beforeWriteCheck = () => this.#beforeWrite(operation, false);
+      const reqWid = Number(ctx.requiredWindowId || 0) > 0 ? Number(ctx.requiredWindowId) : null;
+      const targetWid = reqWid || preMeta?.tinyWindowOverride?.wid || preSnapshot?.windowId || preMeta?.windowId || null;
+      const expectedProcessToken =
+        ctx.windowDelivery?.processToken || preMeta?.processToken || null;
+      const localKeyGate = await this.#prepareLocalSecurityBeforeWrite(
+        {
+          routeKind: toolName,
+          pid: preMeta.pid,
+          windowId: targetWid || null,
+          requiresForegroundFocus: true,
+        },
+        operation
+      );
+      if (!localKeyGate.ok) {
+        return localKeyGate.errorResult;
+      }
+      const beforeWriteCheck = localKeyGate.beforeWriteCheck;
       beforeWriteCheck();
-      const targetWid =
-        preMeta?.tinyWindowOverride?.wid || preSnapshot?.windowId || preMeta?.windowId || null;
       if (toolName === "press_key" && preMeta?.pid > 0 && typeof this.windowKeyFn === "function") {
         const keyRes = await this.#trackWrite(
           operation,
@@ -1018,16 +1308,31 @@ export class BackgroundActionExecutor {
             axBridge: this.axBridge,
             windowTitle: preMeta?.windowTitle || "",
             wid: targetWid,
+            requiredWindowId: reqWid,
+            expectedProcessToken,
             syntheticTag: this.takeoverController?.syntheticEventTag || 0,
             beforeWriteCheck,
           }),
           "press_key:window_key"
         ).catch((err) => {
           this.#rethrowIfAborted(err);
+          if (this.#isSecurityPromptFailure(err)) {
+            return this.#formatSecurityPromptError(err);
+          }
           return { delivered: false, reason: err?.message || "window_key_error" };
         });
         if (keyRes?.delivered) {
-          return { isError: false, content: [{ type: "text", text: "ok" }] };
+          return {
+            isError: false,
+            ...(keyRes.deliveryScope ? { deliveryScope: keyRes.deliveryScope } : {}),
+            content: [{ type: "text", text: "ok" }],
+          };
+        }
+        if (this.#isSecurityPromptFailure(keyRes)) {
+          if (isWriteOutcomeUnknown(keyRes)) {
+            return normalizeUnknownOutcomeResult(keyRes, `Window key delivery failed (${keyRes?.reason || "security_prompt"}).`);
+          }
+          return this.#formatSecurityPromptError(keyRes);
         }
         const keyReason = keyRes?.reason || "unavailable";
         if (isWriteOutcomeUnknown(keyRes)) {
@@ -1053,16 +1358,31 @@ export class BackgroundActionExecutor {
             axBridge: this.axBridge,
             windowTitle: preMeta?.windowTitle || "",
             wid: targetWid,
+            requiredWindowId: reqWid,
+            expectedProcessToken,
             syntheticTag: this.takeoverController?.syntheticEventTag || 0,
             beforeWriteCheck,
           }),
           "type_text:window_key"
         ).catch((err) => {
           this.#rethrowIfAborted(err);
+          if (this.#isSecurityPromptFailure(err)) {
+            return this.#formatSecurityPromptError(err);
+          }
           return { delivered: false, reason: err?.message || "window_text_error" };
         });
         if (txtRes?.delivered) {
-          return { isError: false, content: [{ type: "text", text: "ok" }] };
+          return {
+            isError: false,
+            ...(txtRes.deliveryScope ? { deliveryScope: txtRes.deliveryScope } : {}),
+            content: [{ type: "text", text: "ok" }],
+          };
+        }
+        if (this.#isSecurityPromptFailure(txtRes)) {
+          if (isWriteOutcomeUnknown(txtRes)) {
+            return normalizeUnknownOutcomeResult(txtRes, `Window text delivery failed (${txtRes?.reason || "security_prompt"}).`);
+          }
+          return this.#formatSecurityPromptError(txtRes);
         }
         const txtReason = txtRes?.reason || "unavailable";
         if (isWriteOutcomeUnknown(txtRes)) {
@@ -1093,7 +1413,14 @@ export class BackgroundActionExecutor {
       toolName,
       { ...cleanArgs, key_method: method },
       app,
-      { shouldFollow, allowAutoRefresh, operation, preMeta }
+      {
+        shouldFollow,
+        allowAutoRefresh,
+        operation,
+        preMeta,
+        requiredWindowId: Number(ctx.requiredWindowId || 0) > 0 ? Number(ctx.requiredWindowId) : null,
+        windowDelivery: ctx.windowDelivery || null,
+      }
     );
   }
 
@@ -1106,8 +1433,20 @@ export class BackgroundActionExecutor {
       preMeta,
       preSnapshot,
       preElement,
+      operation = null,
       routeScope = null,
     } = ctx;
+    const liveBundleId = await this.#resolveBundleIdForTerminalCheck(preMeta);
+    if (isTerminalBundleId(liveBundleId)) {
+      return {
+        ok: false,
+        outcomeUnknown: false,
+        result: this.#buildNotSentError(
+          "terminal_app",
+          "Background set_value sky_bypass blocked for terminal application (refusing cmd+a/BackSpace clear); use type_text instead."
+        ),
+      };
+    }
     const jxaTrusted = await ctx.getJxaTrusted();
     if (
       !jxaTrusted &&
@@ -1124,7 +1463,7 @@ export class BackgroundActionExecutor {
       preSnapshot?.windowId ||
       preMeta?.windowId ||
       null;
-    const clickMethods = this.focusPolicyGuard.planClick(
+    const clickMethods = ctx.requiredWindowId > 0 && jxaTrusted ? ["window_post"] : this.focusPolicyGuard.planClick(
       { app, element_index: cleanArgs.element_index },
       aliases,
       { routeScope, windowPostAvailable: jxaTrusted }
@@ -1160,7 +1499,7 @@ export class BackgroundActionExecutor {
       if (lastClickRes?.fatal) break;
     }
     if (!focusedOk) {
-      return { ok: false };
+      return lastClickRes?.fatal ? { ok: false, result: lastClickRes } : { ok: false };
     }
     if (ctx.focusScope && focusedClickMethod) {
       await ctx.focusScope.enforce(formatDeliveryRoute("click", focusedClickMethod), { routeScope });
@@ -1181,7 +1520,9 @@ export class BackgroundActionExecutor {
       return { ok: false };
     }
 
-    const pressKeyMethods = this.focusPolicyGuard.planKey("press_key", { app }, aliases, {
+    const pressKeyMethods = ctx.requiredWindowId > 0
+      ? (jxaTrusted ? ["window_key"] : [])
+      : this.focusPolicyGuard.planKey("press_key", { app }, aliases, {
       routeScope,
       windowKeyAvailable: jxaTrusted,
     });
@@ -1262,20 +1603,56 @@ export class BackgroundActionExecutor {
         routeScope,
       }) &&
       typeof this.selectedTextInsertFn === "function" &&
-      shouldAttemptSelectedTextFastPath(preAppKey, targetValue)
+      shouldAttemptSelectedTextFastPath(preAppKey, targetValue, { bundleId: liveBundleId })
     ) {
-      const axIns = await this.#trackWrite(
-        ctx.operation,
-        this.selectedTextInsertFn(preMeta.pid, targetValue, {
-          axBridge: this.axBridge,
-          wid: effectiveWid,
-          beforeWriteCheck: () => this.#beforeWrite(ctx.operation, false),
-        }),
-        "set_value:ax_selected_text"
-      ).catch((err) => {
-        this.#rethrowIfAborted(err);
-        return null;
-      });
+      let axIns = null;
+      const selGate = await this.#prepareLocalSecurityBeforeWrite(
+        {
+          routeKind: "ax",
+          pid: preMeta.pid,
+          windowId: effectiveWid || null,
+          requiresForegroundFocus: false,
+        },
+        operation
+      );
+      if (!selGate.ok) {
+        return { ok: false, outcomeUnknown: false, result: selGate.errorResult };
+      }
+      selGate.beforeWriteCheck();
+      let axInsAborted = null;
+      try {
+        axIns = await this.#trackWrite(
+          operation,
+          this.selectedTextInsertFn(preMeta.pid, targetValue, {
+            axBridge: this.axBridge,
+            wid: effectiveWid,
+            expectedBundleId: liveBundleId,
+            expectedProcessToken: ctx.windowDelivery?.processToken || preMeta?.processToken || null,
+            beforeWriteCheck: selGate.beforeWriteCheck,
+          }),
+          "set_value:ax_selected_text"
+        );
+      } catch (err) {
+        if (err?.aborted || isWriteOutcomeUnknown(err)) {
+          axInsAborted = err;
+        } else if (this.#isSecurityPromptFailure(err)) {
+          axIns = err;
+        } else {
+          axIns = null;
+        }
+      }
+      if (axInsAborted) {
+        return {
+          ok: false,
+          outcomeUnknown: true,
+          result: sentUnknownError(
+            `Background set_value bypass interrupted after clearing field (${axInsAborted?.message || "aborted"}).`,
+            axInsAborted?.code === "WRITE_OUTCOME_UNKNOWN"
+              ? "write_outcome_unknown"
+              : "set_value_bypass_incomplete"
+          ),
+        };
+      }
       if (axIns?.delivered) {
         return {
           ok: true,
@@ -1288,7 +1665,7 @@ export class BackgroundActionExecutor {
           },
         };
       }
-      if (axIns?.deliveryState === "sent_unknown") {
+      if (isWriteOutcomeUnknown(axIns)) {
         return {
           ok: false,
           outcomeUnknown: true,
@@ -1298,22 +1675,54 @@ export class BackgroundActionExecutor {
           ),
         };
       }
+      if (this.#isSecurityPromptFailure(axIns)) {
+        return {
+          ok: false,
+          outcomeUnknown: true,
+          result: normalizeUnknownOutcomeResult(axIns, "Text insertion was blocked after the field was cleared."),
+        };
+      }
+      if (axIns?.reason && AX_SELECTED_TEXT_TERMINAL_REFUSAL_REASONS.has(axIns.reason)) {
+        return {
+          ok: false,
+          outcomeUnknown: true,
+          result: sentUnknownError(
+            `Background set_value bypass failed after clearing field (${axIns.reason}).`,
+            axIns.reason
+          ),
+        };
+      }
     }
 
     const safeKeyText = focusCheck.singleLine
       ? targetValue.replace(/[\r\n\t]+/gu, " ")
       : targetValue.replace(/\t/gu, " ");
-    const typeKeyMethods = this.focusPolicyGuard.planKey("type_text", { app }, aliases, {
+    const typeKeyMethods = ctx.requiredWindowId > 0
+      ? (jxaTrusted ? ["window_key"] : [])
+      : this.focusPolicyGuard.planKey("type_text", { app }, aliases, {
       routeScope,
       windowKeyAvailable: jxaTrusted,
     });
     let typeRes = null;
     for (const method of typeKeyMethods) {
-      typeRes = await this.#dispatchKeyMethod("type_text", method, {
-        ...ctx,
-        cleanArgs: { app, text: safeKeyText },
-        allowAutoRefresh: false,
-      });
+      try {
+        typeRes = await this.#dispatchKeyMethod("type_text", method, {
+          ...ctx,
+          cleanArgs: { app, text: safeKeyText },
+          allowAutoRefresh: false,
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          outcomeUnknown: true,
+          result: sentUnknownError(
+            `Text bypass interrupted after clearing field (${err?.message || "aborted"}).`,
+            err?.code === "WRITE_OUTCOME_UNKNOWN"
+              ? "write_outcome_unknown"
+              : "set_value_bypass_incomplete"
+          ),
+        };
+      }
       if (!typeRes?.isError && ctx.focusScope) {
         await ctx.focusScope.enforce(formatDeliveryRoute("type_text", method), { routeScope });
       }
@@ -1429,14 +1838,50 @@ export class BackgroundActionExecutor {
         : name === "press_key" || name === "type_text"
           ? cleanArgs?.key_method
           : null;
+    const modeCheck =
+      name === "click"
+        ? normalizeIngressDeliveryMode(cleanArgs?.click_method, { kind: "click" })
+        : name === "press_key" || name === "type_text"
+          ? normalizeIngressDeliveryMode(cleanArgs?.key_method, { kind: "key" })
+          : { ok: true, value: undefined };
+    if (!modeCheck.ok) {
+      return {
+        result: {
+          isError: true,
+          deliveryState: "not_sent",
+          fatal: true,
+          code: "UNSUPPORTED_DELIVERY_MODE",
+          reason: "unsupported_delivery_mode",
+          content: [{ type: "text", text: `Unsupported delivery mode: ${String(rawExplicitMethod)}` }],
+        },
+        actionRouteKey: null,
+        requestedRoute: null,
+        directDeliveryVerified: false,
+        actionEvent: null,
+        isStalePinnedRef: false,
+        preAppKey,
+        preSnapshot,
+        preElement,
+        preFrameDigest,
+      };
+    }
     const normalizedExplicitMethod =
-      typeof rawExplicitMethod === "string" ? rawExplicitMethod.trim().toLowerCase() : "";
+      typeof modeCheck.value === "string" ? modeCheck.value.trim().toLowerCase() : "";
+    this.actionMetrics?.recordDispatchAttempt();
     const requestedRoute =
-      normalizedExplicitMethod &&
-      normalizedExplicitMethod !== "auto" &&
-      normalizedExplicitMethod !== "global"
+      normalizedExplicitMethod && normalizedExplicitMethod !== "auto"
         ? formatDeliveryRoute(name, normalizedExplicitMethod)
         : null;
+    const requiredWindowId =
+      Number(windowDelivery?.requiredWindowId || 0) > 0
+        ? Number(windowDelivery.requiredWindowId)
+        : windowDelivery?.pinned && Number(windowDelivery?.windowId || 0) > 0
+          ? Number(windowDelivery.windowId)
+          : parsedRef?.hasElementRef &&
+              parsedRef?.snapshotId &&
+              Number(preSnapshot?.windowId || preMeta?.windowId || 0) > 0
+            ? Number(preSnapshot?.windowId || preMeta.windowId)
+            : 0;
     let jxaTrustedPromise = null;
     const getJxaTrusted = () => {
       if (!jxaTrustedPromise) {
@@ -1445,6 +1890,11 @@ export class BackgroundActionExecutor {
       return jxaTrustedPromise;
     };
     let normalizedArgs = cleanArgs ? { ...cleanArgs } : {};
+    if (name === "click" && modeCheck.value !== undefined) {
+      normalizedArgs.click_method = modeCheck.value;
+    } else if ((name === "press_key" || name === "type_text") && modeCheck.value !== undefined) {
+      normalizedArgs.key_method = modeCheck.value;
+    }
     if (name === "click" && !parsedRef?.hasElementRef && !windowDelivery?.localPoint) {
       const cx = parseStrictFiniteCoord(normalizedArgs.x);
       const cy = parseStrictFiniteCoord(normalizedArgs.y);
@@ -1514,6 +1964,7 @@ export class BackgroundActionExecutor {
       fallbackDims,
       operation,
       windowDelivery,
+      requiredWindowId,
       liveWindowObs,
       routeScope: effectiveRouteScope,
       focusScope,
@@ -1560,42 +2011,67 @@ export class BackgroundActionExecutor {
             content: [{ type: "text", text: "Window-local click bridge unavailable." }],
           };
         } else {
-          const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-          beforeWriteCheck();
           const wb = windowDelivery.windowBoundsPt || null;
-          const winRes = await this.#trackWrite(
-            operation,
-            this.windowClickFn(targetPid, {
-              axBridge: this.axBridge,
-              localPoint: windowDelivery.localPoint,
-              expectedWindowSize:
-                windowDelivery.expectedWindowSize ||
-                (wb ? { width: wb.width ?? wb.w, height: wb.height ?? wb.h } : null),
-              wid: windowDelivery.windowId || null,
-              windowTitle: windowDelivery.windowTitle || preMeta?.windowTitle || "",
-              windowBounds: wb
-                ? {
-                    x: wb.x ?? 0,
-                    y: wb.y ?? 0,
-                    width: wb.width ?? wb.w,
-                    height: wb.height ?? wb.h,
-                  }
-                : null,
-              button: cleanArgs.mouse_button || "left",
-              clickCount: cleanArgs.click_count ?? 1,
-              allowAppPostFallback: Boolean(windowDelivery.allowAppPostFallback),
-              syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-              beforeWriteCheck,
-            }),
-            "click:window_post"
-          ).catch((err) => {
-            this.#rethrowIfAborted(err);
-            return { delivered: false, reason: err?.message || "window_click_error" };
-          });
-          actionRouteKey = formatDeliveryRoute("click", winRes?.method || "window_post");
-          result = this.#formatWindowClickOutcome(winRes, {
-            fallbackText: `Window-local click rejected (${winRes?.reason || "unavailable"}).`,
-          });
+          const ptWin =
+            windowDelivery.localPoint && wb
+              ? { x: (wb.x ?? 0) + windowDelivery.localPoint.x, y: (wb.y ?? 0) + windowDelivery.localPoint.y }
+              : null;
+          const winClickGate = await this.#prepareLocalSecurityBeforeWrite(
+            {
+              routeKind: "click",
+              pid: targetPid,
+              windowId: windowDelivery.windowId || null,
+              pointPt: ptWin,
+              requiresForegroundFocus: false,
+            },
+            operation
+          );
+          if (!winClickGate.ok) {
+            actionRouteKey = formatDeliveryRoute("click", "window_post");
+            result = winClickGate.errorResult;
+          } else {
+            const beforeWriteCheck = winClickGate.beforeWriteCheck;
+            beforeWriteCheck();
+            const winRes = await this.#trackWrite(
+              operation,
+              this.windowClickFn(targetPid, {
+                axBridge: this.axBridge,
+                localPoint: windowDelivery.localPoint,
+                expectedWindowSize:
+                  windowDelivery.expectedWindowSize ||
+                  (wb ? { width: wb.width ?? wb.w, height: wb.height ?? wb.h } : null),
+                wid: windowDelivery.windowId || null,
+                requiredWindowId: requiredWindowId > 0 ? requiredWindowId : null,
+                expectedProcessToken: windowDelivery.processToken || preMeta?.processToken || null,
+                windowTitle: windowDelivery.windowTitle || preMeta?.windowTitle || "",
+                windowBounds: wb
+                  ? {
+                      x: wb.x ?? 0,
+                      y: wb.y ?? 0,
+                      width: wb.width ?? wb.w,
+                      height: wb.height ?? wb.h,
+                    }
+                  : null,
+                button: cleanArgs.mouse_button || "left",
+                clickCount: cleanArgs.click_count ?? 1,
+                allowAppPostFallback:
+                  requiredWindowId > 0 ? false : Boolean(windowDelivery.allowAppPostFallback),
+                syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+                beforeWriteCheck,
+              }),
+              "click:window_post"
+            ).catch((err) => {
+              this.#rethrowIfAborted(err);
+              if (this.#isSecurityPromptFailure(err)) {
+                return this.#formatSecurityPromptError(err);
+              }
+              return { delivered: false, reason: err?.message || "window_click_error" };
+            });
+            actionRouteKey = formatDeliveryRoute("click", winRes?.method || "window_post");
+            result = this.#formatWindowClickOutcome(winRes, {
+              fallbackText: `Window-local click rejected (${winRes?.reason || "unavailable"}).`,
+            });
+          }
         }
       } else if (
         isCoordClickDispatch &&
@@ -1636,40 +2112,65 @@ export class BackgroundActionExecutor {
             "Coordinate click blocked (unproven_same_window): tiny-window override does not match current target window."
           );
         } else {
-          const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-          beforeWriteCheck();
           const { screenX, screenY } = mapTinyOverridePoint(ov, cleanArgs.x, cleanArgs.y);
-          const allowAppPostFallback =
-            cleanArgs.click_method !== "window_post" &&
-            windowDelivery?.route !== "ocu_pixel" &&
-            ovProof.singleWindowOk &&
-            !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", {
-              routeScope: effectiveRouteScope,
-            });
-          const rawClick = await this.#trackWrite(
-            operation,
-            this.pointClickFn(preMeta.pid, screenX, screenY, {
-              button: cleanArgs.mouse_button || "left",
-              clickCount: cleanArgs.click_count ?? 1,
-              axBridge: this.axBridge,
-              wid: ov.wid || null,
-              bounds: ov.bounds,
-              allowAppPostFallback,
-              syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-              beforeWriteCheck,
-            }),
-            "click:point_override"
-          ).catch((err) => {
-            this.#rethrowIfAborted(err);
-            return { delivered: false, deliveryState: "not_sent", reason: err?.message || "point_click_error" };
-          });
-          const unpackedPt = unpackPointDispatchResult(
-            rawClick,
-            cleanArgs.click_method === "window_post" ? "window_post" : "app_post",
-            "click"
+          const ovGate = await this.#prepareLocalSecurityBeforeWrite(
+            {
+              routeKind: "click",
+              pid: preMeta.pid,
+              windowId: ov.wid || requiredWindowId || null,
+              pointPt: { x: screenX, y: screenY },
+              requiresForegroundFocus: false,
+            },
+            operation
           );
-          actionRouteKey = formatDeliveryRoute("click", unpackedPt.method);
-          result = unpackedPt.result;
+          if (!ovGate.ok) {
+            actionRouteKey = requestedRoute || null;
+            result = ovGate.errorResult;
+          } else {
+            const beforeWriteCheck = ovGate.beforeWriteCheck;
+            beforeWriteCheck();
+            const allowAppPostFallback =
+              cleanArgs.click_method !== "window_post" &&
+              windowDelivery?.route !== "ocu_pixel" &&
+              ovProof.singleWindowOk &&
+              !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", {
+                routeScope: effectiveRouteScope,
+              });
+            const rawClick = await this.#trackWrite(
+              operation,
+              this.pointClickFn(preMeta.pid, screenX, screenY, {
+                button: cleanArgs.mouse_button || "left",
+                clickCount: cleanArgs.click_count ?? 1,
+                axBridge: this.axBridge,
+                wid: ov.wid || null,
+                bounds: ov.bounds,
+                requiredWindowId: requiredWindowId || null,
+                expectedProcessToken: windowDelivery?.processToken || preMeta?.processToken || null,
+                allowAppPostFallback: requiredWindowId > 0 ? false : allowAppPostFallback,
+                syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+                beforeWriteCheck,
+              }),
+              "click:point_override"
+            ).catch((err) => {
+              this.#rethrowIfAborted(err);
+              if (this.#isSecurityPromptFailure(err)) {
+                return this.#formatSecurityPromptError(err);
+              }
+              return { delivered: false, deliveryState: "not_sent", reason: err?.message || "point_click_error" };
+            });
+            if (this.#isSecurityPromptFailure(rawClick)) {
+              actionRouteKey = formatDeliveryRoute("click", "point_override");
+              result = this.#formatSecurityPromptError(rawClick);
+            } else {
+              const unpackedPt = unpackPointDispatchResult(
+                rawClick,
+                cleanArgs.click_method === "window_post" ? "window_post" : "app_post",
+                "click"
+              );
+              actionRouteKey = formatDeliveryRoute("click", unpackedPt.method);
+              result = unpackedPt.result;
+            }
+          }
         }
       } else {
         const regularCoordAuth =
@@ -1694,14 +2195,19 @@ export class BackgroundActionExecutor {
             isError: true,
             deliveryState: "not_sent",
             fatal: true,
+            ...(requiredWindowId > 0 && regularCoordAuth.reason !== "out_of_bounds"
+              ? { code: "WINDOW_ROUTE_UNPROVEN" }
+              : {}),
             reason: regularCoordAuth.reason,
             content: [{ type: "text", text: regularCoordAuth.message }],
           };
         } else {
           const windowPostAvailable = await getJxaTrusted();
+          const skipSkyClick = requiredWindowId > 0;
           const plannedMethods = this.focusPolicyGuard.planClick(cleanArgs, aliases, {
             routeScope: effectiveRouteScope,
             windowPostAvailable,
+            skipSkyClick,
           });
           const isOcuPixel = windowDelivery?.route === "ocu_pixel";
           const methods = isOcuPixel
@@ -1715,8 +2221,11 @@ export class BackgroundActionExecutor {
               isError: true,
               deliveryState: "not_sent",
               fatal: true,
+              code: skipSkyClick && isOcuPixel ? "WINDOW_ROUTE_UNPROVEN" : undefined,
               reason: isOcuPixel
-                ? "ocu_pixel_sky_click_blocked"
+                ? skipSkyClick
+                  ? "WINDOW_ROUTE_UNPROVEN"
+                  : "ocu_pixel_sky_click_blocked"
                 : !windowPostAvailable
                   ? "jxa_accessibility_untrusted"
                   : "click_route_blocked",
@@ -1757,36 +2266,63 @@ export class BackgroundActionExecutor {
           }) &&
           typeof this.contextMenuFallbackFn === "function"
         ) {
-          const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-          beforeWriteCheck();
-          const menuRes = await this.#trackWrite(
-            operation,
-            this.contextMenuFallbackFn(preMeta.pid, preElement, {
-              axBridge: this.axBridge,
-              snapshotId: preSnapshot?.id || null,
-              elementIndex: parsedRef.rawIndex,
-              windowTitle: preMeta?.windowTitle || "",
-              wid: effectiveRouteScope?.windowId || null,
-              beforeWriteCheck,
-            }),
-            "click:ax_show_menu"
-          ).catch((err) => {
-            this.#rethrowIfAborted(err);
-            return null;
-          });
-          if (menuRes?.delivered) {
+          const ctxMenuGate = await this.#prepareLocalSecurityBeforeWrite(
+            {
+              routeKind: "ax",
+              pid: preMeta.pid,
+              windowId: requiredWindowId || effectiveRouteScope?.windowId || null,
+              requiresForegroundFocus: false,
+            },
+            operation
+          );
+          if (!ctxMenuGate.ok) {
             actionRouteKey = formatDeliveryRoute("click", "ax_show_menu");
-            directDeliveryVerified = Boolean(menuRes.verified);
-            lastRes = {
-              isError: false,
-              content: [{ type: "text", text: "Context menu triggered via AXShowMenu." }],
-            };
-          } else if (menuRes?.deliveryState === "sent_unknown") {
-            actionRouteKey = formatDeliveryRoute("click", "ax_show_menu");
-            lastRes = sentUnknownError(
-              `Context menu trigger outcome unknown via AXShowMenu (${menuRes?.reason || "sent_unknown"}).`,
-              menuRes?.reason || "write_outcome_unknown"
-            );
+            lastRes = ctxMenuGate.errorResult;
+          } else {
+            const beforeWriteCheck = ctxMenuGate.beforeWriteCheck;
+            beforeWriteCheck();
+            const menuRes = await this.#trackWrite(
+              operation,
+              this.contextMenuFallbackFn(preMeta.pid, preElement, {
+                axBridge: this.axBridge,
+                snapshotId: preSnapshot?.id || null,
+                elementIndex: parsedRef.rawIndex,
+                windowTitle: preMeta?.windowTitle || "",
+                wid: effectiveRouteScope?.windowId || null,
+                requiredWindowId: requiredWindowId > 0 ? requiredWindowId : null,
+                beforeWriteCheck,
+              }),
+              "click:ax_show_menu"
+            ).catch((err) => {
+              this.#rethrowIfAborted(err);
+              if (this.#isSecurityPromptFailure(err)) {
+                return this.#formatSecurityPromptError(err);
+              }
+              return null;
+            });
+            if (menuRes?.delivered) {
+              actionRouteKey = formatDeliveryRoute("click", "ax_show_menu");
+              directDeliveryVerified = Boolean(menuRes.verified);
+              lastRes = {
+                isError: false,
+                content: [{ type: "text", text: "Context menu triggered via AXShowMenu." }],
+              };
+            } else if (this.#isSecurityPromptFailure(menuRes)) {
+              actionRouteKey = formatDeliveryRoute("click", "ax_show_menu");
+              lastRes =
+                menuRes?.deliveryState === "sent_unknown"
+                  ? normalizeUnknownOutcomeResult(
+                      menuRes,
+                      `Context menu interrupted via AXShowMenu (${menuRes?.reason || "security_prompt"}).`
+                    )
+                  : this.#formatSecurityPromptError(menuRes);
+            } else if (menuRes?.deliveryState === "sent_unknown") {
+              actionRouteKey = formatDeliveryRoute("click", "ax_show_menu");
+              lastRes = sentUnknownError(
+                `Context menu trigger outcome unknown via AXShowMenu (${menuRes?.reason || "sent_unknown"}).`,
+                menuRes?.reason || "write_outcome_unknown"
+              );
+            }
           }
         }
         result = lastRes;
@@ -1827,51 +2363,89 @@ export class BackgroundActionExecutor {
       };
     } else if (name === "type_text" || name === "press_key") {
       let lastRes = this.#buildReservedHotkeyErrorIfBlocked(name, cleanArgs.key, operation);
+      const liveBundleId =
+        !lastRes && name === "type_text"
+          ? await this.#resolveBundleIdForTerminalCheck(preMeta)
+          : null;
       if (lastRes) {
         // Blocked before dispatching any key event
       } else if (
         name === "type_text" &&
         (!cleanArgs.key_method || cleanArgs.key_method === "auto") &&
         preMeta?.pid > 0 &&
+        !isTerminalBundleId(liveBundleId) &&
         !this.focusPolicyGuard.isMethodBlocked(aliases, "type_text", "ax_selected_text", {
           routeScope: effectiveRouteScope,
         }) &&
         typeof this.selectedTextInsertFn === "function" &&
-        shouldAttemptSelectedTextFastPath(preAppKey, cleanArgs.text)
+        shouldAttemptSelectedTextFastPath(preAppKey, cleanArgs.text, { bundleId: liveBundleId })
       ) {
-        const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-        beforeWriteCheck();
-        const axRes = await this.#trackWrite(
-          operation,
-          this.selectedTextInsertFn(preMeta.pid, cleanArgs.text, {
-            axBridge: this.axBridge,
-            wid: effectiveRouteScope?.windowId || null,
-            beforeWriteCheck,
-          }),
-          "type_text:ax_selected_text"
-        ).catch((err) => {
-          this.#rethrowIfAborted(err);
-          return null;
-        });
-        if (axRes?.delivered) {
+        const axTxtGate = await this.#prepareLocalSecurityBeforeWrite(
+          {
+            routeKind: "ax",
+            pid: preMeta.pid,
+            windowId: requiredWindowId || effectiveRouteScope?.windowId || null,
+            requiresForegroundFocus: false,
+          },
+          operation
+        );
+        if (!axTxtGate.ok) {
           actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
-          directDeliveryVerified = Boolean(axRes.verified);
-          lastRes = {
-            isError: false,
-            content: [{ type: "text", text: "Text inserted via AXSelectedText." }],
-          };
-        } else if (axRes?.deliveryState === "sent_unknown") {
-          actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
-          lastRes = sentUnknownError(
-            `Text insertion outcome unknown via AXSelectedText (${axRes?.reason || "sent_unknown"}).`,
-            axRes?.reason || "write_outcome_unknown"
-          );
+          lastRes = axTxtGate.errorResult;
+        } else {
+          const beforeWriteCheck = axTxtGate.beforeWriteCheck;
+          beforeWriteCheck();
+          const axRes = await this.#trackWrite(
+            operation,
+            this.selectedTextInsertFn(preMeta.pid, cleanArgs.text, {
+              axBridge: this.axBridge,
+              wid: requiredWindowId || effectiveRouteScope?.windowId || null,
+              expectedBundleId: liveBundleId,
+              expectedProcessToken: windowDelivery?.processToken || preMeta?.processToken || null,
+              beforeWriteCheck,
+            }),
+            "type_text:ax_selected_text"
+          ).catch((err) => {
+            this.#rethrowIfAborted(err);
+            if (this.#isSecurityPromptFailure(err)) {
+              return this.#formatSecurityPromptError(err);
+            }
+            return null;
+          });
+          if (axRes?.delivered) {
+            actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
+            directDeliveryVerified = Boolean(axRes.verified);
+            lastRes = {
+              isError: false,
+              content: [{ type: "text", text: "Text inserted via AXSelectedText." }],
+            };
+          } else if (this.#isSecurityPromptFailure(axRes)) {
+            actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
+            lastRes =
+              isWriteOutcomeUnknown(axRes)
+                ? normalizeUnknownOutcomeResult(axRes, "Text insertion interrupted by security prompt.")
+                : this.#formatSecurityPromptError(axRes);
+          } else if (isWriteOutcomeUnknown(axRes)) {
+            actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
+            lastRes = sentUnknownError(
+              `Text insertion outcome unknown via AXSelectedText (${axRes?.reason || "sent_unknown"}).`,
+              axRes?.reason || "write_outcome_unknown"
+            );
+          } else if (axRes?.reason && AX_SELECTED_TEXT_TERMINAL_REFUSAL_REASONS.has(axRes.reason)) {
+            actionRouteKey = formatDeliveryRoute("type_text", "ax_selected_text");
+            lastRes = this.#buildNotSentError(
+              axRes.reason,
+              `Text insertion blocked via AXSelectedText (${axRes.reason}).`
+            );
+          }
         }
       }
 
       if (!lastRes) {
         const windowKeyAvailable = await getJxaTrusted();
-        const methods = this.focusPolicyGuard.planKey(name, cleanArgs, aliases, {
+        const methods = requiredWindowId > 0 && (!cleanArgs.key_method || cleanArgs.key_method === "auto")
+          ? (windowKeyAvailable ? ["window_key"] : [])
+          : this.focusPolicyGuard.planKey(name, cleanArgs, aliases, {
           routeScope: effectiveRouteScope,
           windowKeyAvailable,
         });
@@ -1922,7 +2496,9 @@ export class BackgroundActionExecutor {
       const startX = Number.isFinite(cleanArgs.from_x) ? cleanArgs.from_x : cleanArgs.x;
       const startY = Number.isFinite(cleanArgs.from_y) ? cleanArgs.from_y : cleanArgs.y;
 
-      if (
+      if (name === "drag" && requiredWindowId > 0) {
+        result = this.#buildNotSentError("WINDOW_ROUTE_UNPROVEN", "Drag route cannot prove the target window.");
+      } else if (
         name === "drag" &&
         Number.isFinite(startX) &&
         Number.isFinite(startY) &&
@@ -1967,29 +2543,49 @@ export class BackgroundActionExecutor {
           );
         } else {
           actionRouteKey = formatDeliveryRoute("drag", "app_post");
-          const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-          beforeWriteCheck();
           const fromPt = mapTinyOverridePoint(ov, startX, startY);
           const toPt = mapTinyOverridePoint(ov, cleanArgs.to_x, cleanArgs.to_y);
-          const dragRes = await this.#trackWrite(
-            operation,
-            this.pointDragFn(
-              preMeta.pid,
-              fromPt.screenX,
-              fromPt.screenY,
-              toPt.screenX,
-              toPt.screenY,
-              {
-                syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-                beforeWriteCheck,
+          const dragGate = await this.#prepareLocalSecurityBeforeWrite(
+            {
+              routeKind: "drag",
+              pid: preMeta.pid,
+              windowId: ov.wid || requiredWindowId || null,
+              dragStartPt: { x: fromPt.screenX, y: fromPt.screenY },
+              dragEndPt: { x: toPt.screenX, y: toPt.screenY },
+              requiresForegroundFocus: false,
+            },
+            operation
+          );
+          if (!dragGate.ok) {
+            result = dragGate.errorResult;
+          } else {
+            const beforeWriteCheck = dragGate.beforeWriteCheck;
+            beforeWriteCheck();
+            const dragRes = await this.#trackWrite(
+              operation,
+              this.pointDragFn(
+                preMeta.pid,
+                fromPt.screenX,
+                fromPt.screenY,
+                toPt.screenX,
+                toPt.screenY,
+                {
+                  syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+                  beforeWriteCheck,
+                }
+              ),
+              "drag:app_post"
+            ).catch((err) => {
+              this.#rethrowIfAborted(err);
+              if (this.#isSecurityPromptFailure(err)) {
+                return this.#formatSecurityPromptError(err);
               }
-            ),
-            "drag:app_post"
-          ).catch((err) => {
-            this.#rethrowIfAborted(err);
-            return { delivered: false, deliveryState: "not_sent", reason: err?.message || "point_drag_error" };
-          });
-          result = unpackPointDispatchResult(dragRes, "app_post", "drag").result;
+              return { delivered: false, deliveryState: "not_sent", reason: err?.message || "point_drag_error" };
+            });
+            result = this.#isSecurityPromptFailure(dragRes)
+              ? this.#formatSecurityPromptError(dragRes)
+              : unpackPointDispatchResult(dragRes, "app_post", "drag").result;
+          }
         }
       } else {
         let handledViaBypass = false;
@@ -2004,58 +2600,87 @@ export class BackgroundActionExecutor {
             );
             handledViaBypass = true;
           } else if (targetPid > 0) {
-            const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-            beforeWriteCheck();
-            const wb = windowDelivery.windowBoundsPt || null;
-            const winScroll = await this.#trackWrite(
-              operation,
-              this.windowScrollFn(targetPid, {
-                axBridge: this.axBridge,
-                direction: cleanArgs.direction,
-                pages: cleanArgs.pages,
-                wid: windowDelivery.windowId || null,
-                windowBounds: wb
-                  ? {
-                      x: wb.x ?? 0,
-                      y: wb.y ?? 0,
-                      width: wb.width ?? wb.w,
-                      height: wb.height ?? wb.h,
-                    }
-                  : null,
-                windowTitle: windowDelivery.windowTitle || preMeta?.windowTitle || "",
-                localPoint: windowDelivery.localPoint || null,
-                allowAppPostFallback: Boolean(windowDelivery.allowAppPostFallback),
-                syntheticTag: this.takeoverController?.syntheticEventTag || 0,
-                beforeWriteCheck,
-              }),
-              "scroll:window_post_scroll"
-            ).catch((err) => {
-              this.#rethrowIfAborted(err);
-              return null;
-            });
-            actionRouteKey = formatDeliveryRoute(
-              "scroll",
-              winScroll?.method || "window_post_scroll"
+            const winScrollGate = await this.#prepareLocalSecurityBeforeWrite(
+              {
+                routeKind: "scroll",
+                pid: targetPid,
+                windowId: windowDelivery.windowId || null,
+                requiresForegroundFocus: false,
+              },
+              operation
             );
-            result = winScroll?.delivered
-              ? { isError: false, content: [{ type: "text", text: "Scrolled via window_post_scroll." }] }
-              : isWriteOutcomeUnknown(winScroll)
-                ? normalizeUnknownOutcomeResult(
-                    winScroll,
-                    `Window-local scroll failed (${winScroll?.reason || "unavailable"}).`
-                  )
-                : {
-                    isError: true,
-                    ...(winScroll?.deliveryState ? { deliveryState: winScroll.deliveryState } : {}),
-                    ...(winScroll?.reason ? { reason: winScroll.reason } : {}),
-                    content: [
-                      {
-                        type: "text",
-                        text: `Window-local scroll failed (${winScroll?.reason || "unavailable"}).`,
-                      },
-                    ],
-                  };
-            handledViaBypass = true;
+            if (!winScrollGate.ok) {
+              actionRouteKey = formatDeliveryRoute("scroll", "window_post_scroll");
+              result = winScrollGate.errorResult;
+              handledViaBypass = true;
+            } else {
+              const beforeWriteCheck = winScrollGate.beforeWriteCheck;
+              beforeWriteCheck();
+              const wb = windowDelivery.windowBoundsPt || null;
+              const winScroll = await this.#trackWrite(
+                operation,
+                this.windowScrollFn(targetPid, {
+                  axBridge: this.axBridge,
+                  direction: cleanArgs.direction,
+                  pages: cleanArgs.pages,
+                  wid: windowDelivery.windowId || null,
+                  requiredWindowId: requiredWindowId > 0 ? requiredWindowId : null,
+                  expectedProcessToken: windowDelivery.processToken || preMeta?.processToken || null,
+                  windowBounds: wb
+                    ? {
+                        x: wb.x ?? 0,
+                        y: wb.y ?? 0,
+                        width: wb.width ?? wb.w,
+                        height: wb.height ?? wb.h,
+                      }
+                    : null,
+                  windowTitle: windowDelivery.windowTitle || preMeta?.windowTitle || "",
+                  localPoint: windowDelivery.localPoint || null,
+                  allowAppPostFallback:
+                    requiredWindowId > 0 ? false : Boolean(windowDelivery.allowAppPostFallback),
+                  syntheticTag: this.takeoverController?.syntheticEventTag || 0,
+                  beforeWriteCheck,
+                }),
+                "scroll:window_post_scroll"
+              ).catch((err) => {
+                this.#rethrowIfAborted(err);
+                if (this.#isSecurityPromptFailure(err)) {
+                  return this.#formatSecurityPromptError(err);
+                }
+                return null;
+              });
+              actionRouteKey = formatDeliveryRoute(
+                "scroll",
+                winScroll?.method || "window_post_scroll"
+              );
+              result = winScroll?.delivered
+                ? { isError: false, content: [{ type: "text", text: "Scrolled via window_post_scroll." }] }
+                : this.#isSecurityPromptFailure(winScroll)
+                  ? isWriteOutcomeUnknown(winScroll)
+                    ? normalizeUnknownOutcomeResult(
+                        winScroll,
+                        `Window-local scroll failed (${winScroll?.reason || "security_prompt"}).`
+                      )
+                    : this.#formatSecurityPromptError(winScroll)
+                  : isWriteOutcomeUnknown(winScroll)
+                    ? normalizeUnknownOutcomeResult(
+                        winScroll,
+                        `Window-local scroll failed (${winScroll?.reason || "unavailable"}).`
+                      )
+                    : {
+                        isError: true,
+                        ...(winScroll?.deliveryState ? { deliveryState: winScroll.deliveryState } : {}),
+                        ...(winScroll?.reason ? { reason: winScroll.reason } : {}),
+                        ...(winScroll?.fatal ? { fatal: true } : {}),
+                        content: [
+                          {
+                            type: "text",
+                            text: `Window-local scroll failed (${winScroll?.reason || "unavailable"}).`,
+                          },
+                        ],
+                      };
+              handledViaBypass = true;
+            }
           }
         }
         if (!handledViaBypass && name === "set_value") {
@@ -2140,9 +2765,22 @@ export class BackgroundActionExecutor {
           }) &&
           typeof this.axScrollFallbackFn === "function"
         ) {
-          const beforeWriteCheck = () => this.#beforeWrite(operation, false);
-          beforeWriteCheck();
-          const axScroll = await this.#trackWrite(
+          const axScrollGate = await this.#prepareLocalSecurityBeforeWrite(
+            {
+              routeKind: "scroll",
+              pid: preMeta.pid,
+              windowId: requiredWindowId || effectiveRouteScope?.windowId || null,
+              requiresForegroundFocus: false,
+            },
+            operation
+          );
+          if (!axScrollGate.ok) {
+            actionRouteKey = formatDeliveryRoute("scroll", "ax_scrollbar");
+            result = axScrollGate.errorResult;
+          } else {
+            const beforeWriteCheck = axScrollGate.beforeWriteCheck;
+            beforeWriteCheck();
+            const axScroll = await this.#trackWrite(
             operation,
             this.axScrollFallbackFn(
               preMeta.pid,
@@ -2155,12 +2793,16 @@ export class BackgroundActionExecutor {
                 elementIndex: parsedRef?.hasElementRef ? parsedRef.rawIndex : null,
                 windowTitle: preMeta?.windowTitle || "",
                 wid: effectiveRouteScope?.windowId || null,
+                requiredWindowId: requiredWindowId > 0 ? requiredWindowId : null,
                 beforeWriteCheck,
               }
             ),
             "scroll:ax_scrollbar"
           ).catch((err) => {
             this.#rethrowIfAborted(err);
+            if (this.#isSecurityPromptFailure(err)) {
+              return this.#formatSecurityPromptError(err);
+            }
             return null;
           });
           if (axScroll?.delivered) {
@@ -2170,12 +2812,21 @@ export class BackgroundActionExecutor {
               isError: false,
               content: [{ type: "text", text: "Scrolled via AXScrollBar." }],
             };
+          } else if (this.#isSecurityPromptFailure(axScroll)) {
+            actionRouteKey = formatDeliveryRoute("scroll", "ax_scrollbar");
+            result = isWriteOutcomeUnknown(axScroll)
+              ? normalizeUnknownOutcomeResult(
+                  axScroll,
+                  `Scroll interrupted via AXScrollBar (${axScroll?.reason || "security_prompt"}).`
+                )
+              : this.#formatSecurityPromptError(axScroll);
           } else if (axScroll?.deliveryState === "sent_unknown") {
             actionRouteKey = formatDeliveryRoute("scroll", "ax_scrollbar");
             result = sentUnknownError(
               `Scroll outcome unknown via AXScrollBar (${axScroll?.reason || "sent_unknown"}).`,
               axScroll?.reason || "write_outcome_unknown"
             );
+          }
           }
         }
       }
@@ -2224,6 +2875,45 @@ export class BackgroundActionExecutor {
       };
     }
 
+    const metaNow = app ? this.registry.getMeta(app) : null;
+    const dispatchTarget = Object.freeze({
+      bundleId: metaNow?.bundleId || preMeta?.bundleId || preSnapshot?.bundleId || null,
+      pid:
+        Number(
+          metaNow?.pid ||
+            preMeta?.pid ||
+            windowDelivery?.pid ||
+            effectiveRouteScope?.pid ||
+            preSnapshot?.pid ||
+            0
+        ) || null,
+      processToken:
+        metaNow?.processToken ||
+        preMeta?.processToken ||
+        windowDelivery?.processToken ||
+        effectiveRouteScope?.processToken ||
+        preSnapshot?.processToken ||
+        null,
+      windowId:
+        Number(
+          result?.wid ||
+            requiredWindowId ||
+            windowDelivery?.windowId ||
+            effectiveRouteScope?.windowId ||
+            liveWindowObs?.wid ||
+            preSnapshot?.windowId ||
+            metaNow?.windowId ||
+            preMeta?.windowId ||
+            0
+        ) || null,
+    });
+    const queryTerm = extractReusableQueryTerm({
+      toolName: name,
+      cleanArgs,
+      preElement,
+      isSecure: Boolean(preElement?.isSecure),
+    });
+
     if (
       !isWriteOutcomeUnknown(result) &&
       parsedRef?.snapshotId &&
@@ -2231,15 +2921,30 @@ export class BackgroundActionExecutor {
       STALE_SNAPSHOT_RE.test(extractResultText(result))
     ) {
       const latestNow = this.registry.getLatestSnapshot(preAppKey);
+      const staleRes = buildStaleRefToolResult({
+        errorCode: "STALE_REF",
+        message: `Native AX cache invalidated for pinned ref '${parsedRef.displayRef}'. Call get_app_state before retrying.`,
+        currentSnapshotId: latestNow?.id || null,
+      });
+      attachDeliveryReceipt(
+        staleRes,
+        buildActionReceipt({
+          dispatch: "not_sent",
+          effect: "not_checked",
+          code: "STALE_REF",
+          route: actionRouteKey,
+          requestedRoute,
+          deliveryScope: result?.deliveryScope,
+          target: dispatchTarget,
+          queryTerm,
+        })
+      );
       return {
-        result: buildStaleRefToolResult({
-          errorCode: "STALE_REF",
-          message: `Native AX cache invalidated for pinned ref '${parsedRef.displayRef}'. Call get_app_state before retrying.`,
-          currentSnapshotId: latestNow?.id || null,
-        }),
+        result: staleRes,
         actionRouteKey,
         requestedRoute,
         directDeliveryVerified,
+        dispatchTarget,
         actionEvent,
         isStalePinnedRef: true,
         preAppKey,
@@ -2249,11 +2954,37 @@ export class BackgroundActionExecutor {
       };
     }
 
+    if (result?.isError) {
+      const isUnknown = isWriteOutcomeUnknown(result);
+      if (isUnknown) {
+        this.actionMetrics?.recordDispatchUnknown();
+      }
+      if (this.#isSecurityPromptFailure(result) && !result._promptRefusalRecorded) {
+        this.actionMetrics?.recordPromptRefusal();
+        result._promptRefusalRecorded = true;
+      }
+      const errReceipt = buildActionReceipt({
+        dispatch: isUnknown ? "sent_unknown" : "not_sent",
+        effect: "not_checked",
+        code: isUnknown ? "WRITE_OUTCOME_UNKNOWN" : result.code || result.reason || undefined,
+        route: actionRouteKey,
+        requestedRoute,
+        deliveryScope: result?.deliveryScope,
+        target: dispatchTarget,
+        queryTerm,
+      });
+      if (isUnknown) {
+        result = appendResultFooter(result, formatShortReceiptFooter(errReceipt));
+      }
+      attachDeliveryReceipt(result, errReceipt);
+    }
+
     return {
       result,
       actionRouteKey,
       requestedRoute,
       directDeliveryVerified,
+      dispatchTarget,
       actionEvent,
       isStalePinnedRef: false,
       preAppKey,
@@ -2271,11 +3002,13 @@ export class BackgroundActionExecutor {
     actionRouteKey,
     requestedRoute = null,
     directDeliveryVerified = false,
+    dispatchTarget = null,
     preAppKey,
     preSnapshot,
     preElement,
     preFrameDigest,
     checkAppRunningFn,
+    readWindowObservationFn = null,
     readBackStateFn,
     onBeforeReadBackFn = null,
     onReclaimFocusFn = null,
@@ -2290,20 +3023,45 @@ export class BackgroundActionExecutor {
     }
 
     let readBack = null;
+    let windowObs = null;
     try {
       if (typeof onBeforeReadBackFn === "function") {
         await onBeforeReadBackFn();
       }
 
+      const tRead0 = Date.now();
       readBack = await readBackStateFn();
+      this.actionMetrics?.recordReadbackFirst(Date.now() - tRead0);
       if (readBack?.isError && typeof checkAppRunningFn === "function") {
         const stillRunning = await checkAppRunningFn();
         if (stillRunning?.running) {
+          const tRetry0 = Date.now();
           if (this.windowTransitionRetryDelayMs > 0) {
             await new Promise((r) => setTimeout(r, this.windowTransitionRetryDelayMs));
           }
           readBack = await readBackStateFn();
+          this.actionMetrics?.recordTransitionRetry(Date.now() - tRetry0);
+          if (!readBack?.isError) {
+            const retriedWid = parseSnapshotMetadata(extractResultText(readBack)).windowId || null;
+            if (
+              retriedWid &&
+              preSnapshot?.windowId &&
+              retriedWid !== preSnapshot.windowId
+            ) {
+              this.actionMetrics?.recordNativeDialogTransition();
+            }
+          }
         }
+      }
+
+      if (
+        !readBack?.isError &&
+        name === "set_value" &&
+        dispatchTarget?.pid > 0 &&
+        dispatchTarget?.windowId > 0 &&
+        typeof readWindowObservationFn === "function"
+      ) {
+        windowObs = await readWindowObservationFn(dispatchTarget).catch(() => null);
       }
 
       if (typeof onReclaimFocusFn === "function") {
@@ -2315,22 +3073,41 @@ export class BackgroundActionExecutor {
       }
     }
 
-    const buildReceipt = (delivery) => ({
-      delivery,
-      route: actionRouteKey,
-      executedRoute: actionRouteKey,
-      ...(requestedRoute ? { requestedRoute } : {}),
+    const effectiveTarget = dispatchTarget || {
+      bundleId: preSnapshot?.bundleId || this.registry.getMeta(preAppKey)?.bundleId || null,
+      pid: preSnapshot?.pid || this.registry.getMeta(preAppKey)?.pid || null,
+      processToken:
+        preSnapshot?.processToken || this.registry.getMeta(preAppKey)?.processToken || null,
+      windowId: preSnapshot?.windowId || this.registry.getMeta(preAppKey)?.windowId || null,
+    };
+    const queryTerm = extractReusableQueryTerm({
+      toolName: name,
+      cleanArgs,
+      preElement,
+      isSecure: Boolean(preElement?.isSecure),
     });
+    const makeV1Receipt = (effect, explicitHint = "") =>
+      buildActionReceipt({
+        dispatch: "sent",
+        effect,
+        route: actionRouteKey,
+        requestedRoute,
+        deliveryScope: result?.deliveryScope,
+        target: effectiveTarget,
+        hint: explicitHint,
+        queryTerm,
+      });
 
     if (readBack?.isError) {
-      const errReceipt = buildReceipt("delivered_unverified");
+      const errReceipt = makeV1Receipt("unconfirmed");
       return {
         result: attachDeliveryReceipt(result, errReceipt),
-        deliveryStatus: "delivered_unverified",
+        deliveryStatus: toLegacyDeliveryStatus(errReceipt),
         verified: false,
         actionRouteKey,
         requestedRoute,
-        deliveryReceipt: errReceipt,
+        deliveryReceipt: toLegacyDeliveryReceipt(errReceipt),
+        structuredContent: errReceipt,
       };
     }
 
@@ -2339,40 +3116,86 @@ export class BackgroundActionExecutor {
     const postFrameDigest = readBackImg?.data
       ? computeFrameDigest(Buffer.from(readBackImg.data, "base64"))
       : null;
-    const axChanged = Boolean(
-      preSnapshot &&
-        postSnapshot &&
-        postSnapshot.id !== preSnapshot.id &&
-        didUiStructurallyChange(preSnapshot, postSnapshot)
-    );
     const frameChanged = Boolean(
       preFrameDigest && postFrameDigest && preFrameDigest !== postFrameDigest
     );
 
-    let deliveryStatus = "delivered_unverified";
+    let effectStatus = "unconfirmed";
     let verificationNote = "";
     if (name === "set_value") {
-      const freshSnapForSetValue =
-        postSnapshot && (!preSnapshot || postSnapshot.id !== preSnapshot.id) ? postSnapshot : null;
-      let postEl =
-        parsedRef?.hasElementRef &&
-        Number(parsedRef.rawIndex) < 1_000_000 &&
-        freshSnapForSetValue?.elements?.get(parsedRef.rawIndex)
-          ? freshSnapForSetValue.elements.get(parsedRef.rawIndex)
-          : null;
-      if (postEl && preElement?.role && postEl.role !== preElement.role) {
-        postEl = null;
-      }
-      if (!postEl && preElement?.identifier && freshSnapForSetValue?.elements instanceof Map) {
-        const idMatches = Array.from(freshSnapForSetValue.elements.values()).filter(
-          (el) =>
-            el?.identifier === preElement.identifier &&
-            (!preElement.role || el.role === preElement.role)
-        );
-        if (idMatches.length === 1) {
-          postEl = idMatches[0];
+      let postEl = null;
+      let resolvedFromObs = false;
+      if (windowObs && Array.isArray(windowObs.elements)) {
+        const obsEval = evaluateWindowObservationCompleteness(windowObs, effectiveTarget);
+        this.actionMetrics?.recordRendererCoverage(obsEval);
+        const obsTargetMatch =
+          obsEval.observation.sourceTrusted &&
+          obsEval.observation.target.windowId === effectiveTarget.windowId &&
+          !obsEval.observation.incompleteReasons.includes("process_changed") &&
+          !obsEval.observation.incompleteReasons.includes("window_mismatch");
+        if (obsTargetMatch) {
+          let obsMatch = null;
+          if (preElement?.identifier) {
+            const byId = obsEval.observation.elements.filter(
+              (el) =>
+                el.identifier === preElement.identifier &&
+                (!preElement.role || el.role === preElement.role)
+            );
+            if (byId.length === 1) obsMatch = byId[0];
+          }
+          if (!obsMatch && preElement?.title) {
+            const byTitle = obsEval.observation.elements.filter(
+              (el) =>
+                el.title === preElement.title &&
+                (!preElement.role || el.role === preElement.role)
+            );
+            if (byTitle.length === 1) obsMatch = byTitle[0];
+          }
+          if (obsMatch) {
+            resolvedFromObs = true;
+            postEl = {
+              role: obsMatch.role,
+              isSecure: Boolean(obsMatch.redacted),
+              valueText: typeof obsMatch.value === "string" ? obsMatch.value : null,
+              rawText: typeof obsMatch.value === "string" ? `Value: "${obsMatch.value}"` : null,
+            };
+          }
         }
       }
+
+      if (!resolvedFromObs) {
+        const sameWindowSnapshot =
+          postSnapshot &&
+          (!preSnapshot || postSnapshot.id !== preSnapshot.id) &&
+          (!effectiveTarget?.windowId ||
+            !postSnapshot.windowId ||
+            Number(postSnapshot.windowId) === Number(effectiveTarget.windowId)) &&
+          (!effectiveTarget?.processToken ||
+            !postSnapshot.processToken ||
+            postSnapshot.processToken === effectiveTarget.processToken)
+            ? postSnapshot
+            : null;
+        postEl =
+          parsedRef?.hasElementRef &&
+          Number(parsedRef.rawIndex) < 1_000_000 &&
+          sameWindowSnapshot?.elements?.get(parsedRef.rawIndex)
+            ? sameWindowSnapshot.elements.get(parsedRef.rawIndex)
+            : null;
+        if (postEl && preElement?.role && postEl.role !== preElement.role) {
+          postEl = null;
+        }
+        if (!postEl && preElement?.identifier && sameWindowSnapshot?.elements instanceof Map) {
+          const idMatches = Array.from(sameWindowSnapshot.elements.values()).filter(
+            (el) =>
+              el?.identifier === preElement.identifier &&
+              (!preElement.role || el.role === preElement.role)
+          );
+          if (idMatches.length === 1) {
+            postEl = idMatches[0];
+          }
+        }
+      }
+
       const check = verifySetValueObservation({
         expectedValue: cleanArgs.value,
         postElement: postEl,
@@ -2382,21 +3205,30 @@ export class BackgroundActionExecutor {
       });
       if (check.redacted) {
         if (directDeliveryVerified) {
-          deliveryStatus = "delivered_verified";
+          effectStatus = "verified";
         }
         verificationNote = check.note || "Secure field write completed [value redacted]";
       } else if (check.verified === true || (check.verified === null && directDeliveryVerified)) {
-        deliveryStatus = "delivered_verified";
+        effectStatus = "verified";
       } else if (check.verified === false) {
         verificationNote = `set_value readback still observed '${String(check.observed || "").slice(0, 40)}'`;
       }
-    } else if (directDeliveryVerified || axChanged) {
-      deliveryStatus = "delivered_verified";
+    } else if (
+      name === "type_text" &&
+      isTerminalBundleId(this.registry.getMeta(preAppKey)?.bundleId || preSnapshot?.bundleId || preAppKey)
+    ) {
+      if (frameChanged) {
+        verificationNote = "terminal key dispatch (unconfirmed)";
+      }
+    } else if (directDeliveryVerified) {
+      effectStatus = "verified";
     } else if (frameChanged) {
       verificationNote = "visual frame changed (unverified)";
     }
 
-    const verified = deliveryStatus === "delivered_verified";
+    const v1Receipt = makeV1Receipt(effectStatus);
+    const deliveryStatus = toLegacyDeliveryStatus(v1Receipt);
+    const verified = effectStatus === "verified";
     const requestedNote =
       requestedRoute && requestedRoute !== actionRouteKey
         ? ` | Requested: ${requestedRoute}`
@@ -2409,15 +3241,16 @@ export class BackgroundActionExecutor {
             content: [{ type: "text", text: actionNote }, ...readBack.content],
           }
         : readBack;
-    const deliveryReceipt = buildReceipt(deliveryStatus);
+    const deliveryReceipt = toLegacyDeliveryReceipt(v1Receipt);
 
     return {
-      result: attachDeliveryReceipt(appendResultFooter(mergedResult, deliveryFooter), deliveryReceipt),
+      result: attachDeliveryReceipt(appendResultFooter(mergedResult, deliveryFooter), v1Receipt),
       deliveryStatus,
       verified,
       actionRouteKey,
       requestedRoute,
       deliveryReceipt,
+      structuredContent: v1Receipt,
     };
   }
 
@@ -2463,7 +3296,27 @@ export class BackgroundActionExecutor {
         : meta?.tinyWindowOverride?.wid || meta?.windowId || null;
     const routeScope = this.#resolveRouteScope(meta, { windowId: wid });
     const isPinnedWin = Number(windowId) > 0;
-    const beforeWriteCheck = () => this.#beforeWrite(operation, false);
+    const localScrollGate = await this.#prepareLocalSecurityBeforeWrite(
+      {
+        routeKind: "scroll",
+        pid,
+        windowId: wid || null,
+        requiresForegroundFocus: false,
+      },
+      operation
+    );
+    if (!localScrollGate.ok) {
+      return {
+        delivered: false,
+        fatal: true,
+        code: localScrollGate.errorResult.code,
+        deliveryState: localScrollGate.errorResult.deliveryState || "not_sent",
+        route: formatDeliveryRoute("scroll", "ax_scrollbar"),
+        reason: localScrollGate.errorResult.reason,
+        securityPrompt: localScrollGate.errorResult.securityPrompt,
+      };
+    }
+    const beforeWriteCheck = localScrollGate.beforeWriteCheck;
     const unknownScrollResult = (routeMethod, reason) => ({
       delivered: false,
       outcomeUnknown: true,
@@ -2488,15 +3341,34 @@ export class BackgroundActionExecutor {
           axBridge: this.axBridge,
           snapshotId,
           elementIndex: "0",
+          wid: windowId,
+          requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
           beforeWriteCheck,
         }),
         "scroll:ax_scrollbar"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return null;
       });
       if (axRes?.delivered && axRes?.verified) {
         return { delivered: true, route: formatDeliveryRoute("scroll", "ax_scrollbar") };
+      }
+      if (this.#isSecurityPromptFailure(axRes)) {
+        if (isWriteOutcomeUnknown(axRes)) {
+          return unknownScrollResult("ax_scrollbar", axRes?.reason);
+        }
+        return {
+          delivered: false,
+          fatal: true,
+          code: axRes.code,
+          deliveryState: "not_sent",
+          route: formatDeliveryRoute("scroll", "ax_scrollbar"),
+          reason: axRes.reason || axRes.code,
+          securityPrompt: axRes.securityPrompt,
+        };
       }
       if (isWriteOutcomeUnknown(axRes)) {
         return unknownScrollResult("ax_scrollbar", axRes?.reason);
@@ -2520,6 +3392,7 @@ export class BackgroundActionExecutor {
         requireSingleWindow: true,
       });
       const allowAppPostFallback =
+        !isPinnedWin &&
         scrollProof.proven &&
         !this.focusPolicyGuard.isMethodBlocked(aliases, "scroll", "app_post_scroll", { routeScope }) &&
         !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", { routeScope });
@@ -2532,6 +3405,8 @@ export class BackgroundActionExecutor {
           direction,
           pages,
           wid,
+          requiredWindowId: isPinnedWin && windowId > 0 ? windowId : null,
+          expectedProcessToken: meta?.processToken || null,
           windowBounds: winBounds
             ? {
                 x: winBounds.x ?? 0,
@@ -2549,12 +3424,29 @@ export class BackgroundActionExecutor {
         "scroll:window_post_scroll"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return null;
       });
       if (winRes?.delivered) {
         return {
           delivered: true,
           route: formatDeliveryRoute("scroll", winRes.method || "window_post_scroll"),
+        };
+      }
+      if (this.#isSecurityPromptFailure(winRes)) {
+        if (isWriteOutcomeUnknown(winRes)) {
+          return unknownScrollResult(winRes?.method || "window_post_scroll", winRes?.reason);
+        }
+        return {
+          delivered: false,
+          fatal: true,
+          code: winRes.code,
+          deliveryState: "not_sent",
+          route: formatDeliveryRoute("scroll", winRes?.method || "window_post_scroll"),
+          reason: winRes.reason || winRes.code,
+          securityPrompt: winRes.securityPrompt,
         };
       }
       if (isWriteOutcomeUnknown(winRes)) {
@@ -2573,14 +3465,41 @@ export class BackgroundActionExecutor {
     ) {
       beforeWriteCheck();
       const callTimeout = Number(timeoutMs) > 0 ? Math.max(50, Math.min(8000, timeoutMs)) : undefined;
+      const scrollArgs = { app, direction, pages };
+      const scrollGate = this.#buildPeerPromptGateOptions(
+        "scroll",
+        scrollArgs,
+        { preMeta: meta, requiredWindowId: wid > 0 ? wid : null },
+        beforeWriteCheck
+      );
       const nativeRes = await this.#trackWrite(
         operation,
-        this.actionPeer.callTool("scroll", { app, direction, pages }, callTimeout, { beforeWriteCheck }),
+        this.actionPeer.callTool("scroll", scrollArgs, callTimeout, {
+          prepareDispatch: scrollGate.prepareDispatch,
+          beforeWriteCheck: scrollGate.beforeWriteCheck,
+        }),
         "scroll:native"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return null;
       });
+      if (this.#isSecurityPromptFailure(nativeRes)) {
+        if (isWriteOutcomeUnknown(nativeRes)) {
+          return unknownScrollResult("native", nativeRes?.reason);
+        }
+        return {
+          delivered: false,
+          fatal: true,
+          code: nativeRes.code,
+          deliveryState: "not_sent",
+          route: formatDeliveryRoute("scroll", "native"),
+          reason: nativeRes.reason || nativeRes.code,
+          securityPrompt: nativeRes.securityPrompt,
+        };
+      }
       if (nativeRes && !nativeRes.isError) {
         return { delivered: true, route: formatDeliveryRoute("scroll", "native") };
       }
@@ -2616,7 +3535,25 @@ export class BackgroundActionExecutor {
     operation = null,
   } = {}) {
     const aliases = app ? this.registry.aliasesFor(app, meta) : [];
-    const beforeWriteCheck = () => this.#beforeWrite(operation, false);
+    let localClickGatePromise = null;
+    const ensureLocalBeforeWrite = async () => {
+      if (!localClickGatePromise) {
+        localClickGatePromise = this.#prepareLocalSecurityBeforeWrite(
+          {
+            routeKind: "click",
+            pid,
+            windowId: effectiveWid || null,
+            pointPt:
+              logicalWinBounds && finalLocalPoint
+                ? { x: logicalWinBounds.x + finalLocalPoint.x, y: logicalWinBounds.y + finalLocalPoint.y }
+                : null,
+            requiresForegroundFocus: false,
+          },
+          operation
+        );
+      }
+      return localClickGatePromise;
+    };
     const rawBounds = normalizeElementBounds(match?.bounds || match?.frame);
     const initialLocalPoint = rawBounds
       ? { x: rawBounds.x + rawBounds.w / 2, y: rawBounds.y + rawBounds.h / 2 }
@@ -2701,7 +3638,11 @@ export class BackgroundActionExecutor {
     });
     const singleWindowOk = Boolean(auth.sameWindowProven && isSingleWindowProven(auth));
 
+    const isPinnedWin = Number(explicitWindowId || targetWindowId) > 0;
+    const elemMeta =
+      elementMeta || (match?.index !== undefined ? meta?.elements?.get(String(match.index)) || null : null);
     const jxaTrusted = await this.#isJxaPostTrusted();
+    const skipActSkyClick = isPinnedWin;
     const actMethods =
       typeof this.focusPolicyGuard.planActClick === "function"
         ? this.focusPolicyGuard.planActClick(
@@ -2711,23 +3652,22 @@ export class BackgroundActionExecutor {
               hasAxPress: resolvedTarget?.hasAxPress === true,
             },
             aliases,
-            { routeScope, windowPostAvailable: jxaTrusted }
+            { routeScope, windowPostAvailable: jxaTrusted, skipSkyClick: skipActSkyClick }
           )
         : this.focusPolicyGuard.planClick(
             { click_method: "auto", mouse_button: mouseButton, click_count: clickCount },
             aliases,
-            { routeScope, windowPostAvailable: jxaTrusted }
+            { routeScope, windowPostAvailable: jxaTrusted, skipSkyClick: skipActSkyClick }
           );
     const allowWindowPost = !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "window_post", {
       routeScope,
     });
     const allowAppPostFallback =
+      !isPinnedWin &&
       singleWindowOk &&
       !this.focusPolicyGuard.isMethodBlocked(aliases, "click", "app_post", { routeScope });
 
     let failureReason = null;
-    const elemMeta =
-      elementMeta || (match?.index !== undefined ? meta?.elements?.get(String(match.index)) || null : null);
 
     if (
       actMethods.includes("accessibility") &&
@@ -2738,6 +3678,22 @@ export class BackgroundActionExecutor {
       if (signal?.aborted) {
         return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
       }
+      const pressGate = await ensureLocalBeforeWrite();
+      if (!pressGate.ok) {
+        return {
+          delivered: false,
+          clicksSent: 0,
+          aborted: false,
+          code: pressGate.errorResult.code,
+          deliveryState: pressGate.errorResult.deliveryState || "not_sent",
+          fatal: true,
+          routeKey: formatDeliveryRoute("click", "accessibility"),
+          routeScope,
+          failureReason: pressGate.errorResult.reason,
+          securityPrompt: pressGate.errorResult.securityPrompt,
+        };
+      }
+      const beforeWriteCheck = pressGate.beforeWriteCheck;
       beforeWriteCheck();
       const pressRes = await this.#trackWrite(
         operation,
@@ -2748,6 +3704,7 @@ export class BackgroundActionExecutor {
           elementMeta: elemMeta,
           localPoint: finalLocalPoint,
           wid: effectiveWid,
+          requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
           windowTitle: windowTitle || meta?.windowTitle || "",
           windowBounds: logicalWinBounds
             ? {
@@ -2762,6 +3719,9 @@ export class BackgroundActionExecutor {
         "click:accessibility"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return { delivered: false, reason: err?.message || "ax_press_error" };
       });
       if (pressRes?.delivered) {
@@ -2789,6 +3749,20 @@ export class BackgroundActionExecutor {
           failureReason: pressRes?.reason || "write_outcome_unknown",
         };
       }
+      if (this.#isSecurityPromptFailure(pressRes)) {
+        return {
+          delivered: false,
+          clicksSent: 0,
+          aborted: false,
+          code: pressRes.code,
+          deliveryState: "not_sent",
+          fatal: true,
+          routeKey: formatDeliveryRoute("click", "accessibility"),
+          routeScope,
+          failureReason: pressRes.reason || pressRes.code,
+          securityPrompt: pressRes.securityPrompt,
+        };
+      }
       if (
         pressRes?.reason === "window_resized" ||
         pressRes?.reason === "out_of_bounds" ||
@@ -2811,6 +3785,22 @@ export class BackgroundActionExecutor {
       if (signal?.aborted) {
         return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
       }
+      const winPostGate = await ensureLocalBeforeWrite();
+      if (!winPostGate.ok) {
+        return {
+          delivered: false,
+          clicksSent: 0,
+          aborted: false,
+          code: winPostGate.errorResult.code,
+          deliveryState: winPostGate.errorResult.deliveryState || "not_sent",
+          fatal: true,
+          routeKey: formatDeliveryRoute("click", "window_post"),
+          routeScope,
+          failureReason: winPostGate.errorResult.reason,
+          securityPrompt: winPostGate.errorResult.securityPrompt,
+        };
+      }
+      const beforeWriteCheck = winPostGate.beforeWriteCheck;
       beforeWriteCheck();
       const winRes = await this.#trackWrite(
         operation,
@@ -2823,6 +3813,8 @@ export class BackgroundActionExecutor {
           expectedWindowSize: windowSize,
           windowTitle: windowTitle || meta?.windowTitle || "",
           wid: effectiveWid,
+          requiredWindowId: isPinnedWin && effectiveWid > 0 ? effectiveWid : null,
+          expectedProcessToken: meta?.processToken || null,
           windowBounds: logicalWinBounds
             ? {
                 x: logicalWinBounds.x,
@@ -2840,6 +3832,9 @@ export class BackgroundActionExecutor {
         "click:window_post"
       ).catch((err) => {
         this.#rethrowIfAborted(err);
+        if (this.#isSecurityPromptFailure(err)) {
+          return this.#formatSecurityPromptError(err);
+        }
         return { delivered: false, reason: err?.message || "window_click_error" };
       });
 
@@ -2855,6 +3850,20 @@ export class BackgroundActionExecutor {
         };
       }
       failureReason = winRes?.reason || "window_post_unavailable";
+      if (this.#isSecurityPromptFailure(winRes)) {
+        return {
+          delivered: false,
+          clicksSent: isWriteOutcomeUnknown(winRes) ? 1 : 0,
+          aborted: false,
+          code: winRes.code,
+          deliveryState: isWriteOutcomeUnknown(winRes) ? "sent_unknown" : "not_sent",
+          fatal: true,
+          routeKey: formatDeliveryRoute("click", "window_post"),
+          routeScope,
+          failureReason: winRes.reason || winRes.code,
+          securityPrompt: winRes.securityPrompt,
+        };
+      }
       if (isWriteOutcomeUnknown(winRes)) {
         return {
           delivered: false,
@@ -2884,7 +3893,7 @@ export class BackgroundActionExecutor {
       return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
     }
 
-    const ocuMethods = actMethods.filter((m) => m === "sky_click" || m === "app_post");
+    const ocuMethods = isPinnedWin ? [] : actMethods.filter((m) => m === "sky_click" || m === "app_post");
     for (const ocuMethod of ocuMethods) {
       const built = buildActNativeClickArgs({
         app,
@@ -2901,29 +3910,69 @@ export class BackgroundActionExecutor {
       });
 
       if (built?.clickArgs) {
+        if (!isValidOutboundDeliveryMode(built.clickArgs.click_method, { kind: "click" })) {
+          return {
+            delivered: false,
+            clicksSent: 0,
+            aborted: false,
+            code: "UNSUPPORTED_DELIVERY_MODE",
+            deliveryState: "not_sent",
+            fatal: true,
+            routeKey: null,
+            routeScope,
+            failureReason: "unsupported_delivery_mode",
+          };
+        }
         if (signal?.aborted) {
           return { delivered: false, clicksSent: 0, aborted: true, routeKey: null, routeScope, failureReason: "cancelled" };
         }
-        beforeWriteCheck();
+        const peerBaseCheck = () => this.#beforeWrite(operation, false);
+        peerBaseCheck();
         const candidateRoute = formatDeliveryRoute("click", ocuMethod);
         const callTimeout =
           Number(remainingBudgetMs) > 0 ? Math.max(50, Math.min(8000, remainingBudgetMs)) : undefined;
         let stalePeerErr = null;
+        let securityPromptErr = null;
+        const clickGate = this.#buildPeerPromptGateOptions(
+          "click",
+          built.clickArgs,
+          { preMeta: meta, requiredWindowId: effectiveWid > 0 ? effectiveWid : null },
+          peerBaseCheck
+        );
         const nativeClick = await this.#trackWrite(
           operation,
           this.actionPeer.callTool("click", built.clickArgs, callTimeout, {
-            beforeWriteCheck,
+            prepareDispatch: clickGate.prepareDispatch,
+            beforeWriteCheck: clickGate.beforeWriteCheck,
             expectedAgentInstanceId: built.expectedAgentInstanceId,
           }),
           candidateRoute
         ).catch((err) => {
           this.#rethrowIfAborted(err);
+          if (this.#isSecurityPromptFailure(err)) {
+            securityPromptErr = err;
+            return null;
+          }
           if (err?.code === "STALE_PEER_GENERATION") {
             stalePeerErr = err;
             return null;
           }
           return null;
         });
+        if (securityPromptErr) {
+          return {
+            delivered: false,
+            clicksSent: securityPromptErr.deliveryState === "sent_unknown" ? 1 : 0,
+            aborted: false,
+            code: securityPromptErr.code,
+            deliveryState: securityPromptErr.deliveryState || "not_sent",
+            fatal: true,
+            routeKey: candidateRoute,
+            routeScope,
+            failureReason: securityPromptErr.securityPrompt?.reason || securityPromptErr.code,
+            securityPrompt: securityPromptErr.securityPrompt,
+          };
+        }
         if (stalePeerErr) {
           return {
             delivered: false,
@@ -2972,5 +4021,253 @@ export class BackgroundActionExecutor {
         ? failureReason || "click_route_blocked (jxa_accessibility_untrusted)"
         : failureReason || "click_route_blocked",
     };
+  }
+
+  /**
+   * Native menu narrow interface (`invoke_menu` v1): strictly single live AXPress
+   * against the focused window's `AXMenuBar` under security-prompt & identity guards.
+   */
+  async executeInvokeMenu(
+    rawArgs = {},
+    {
+      operation = null,
+      pid = null,
+      bundleId = null,
+      processToken = null,
+    } = {}
+  ) {
+    const validated = validateInvokeMenuArgs(rawArgs);
+    if (!validated.ok) {
+      const receipt = buildActionReceipt({
+        dispatch: "not_sent",
+        effect: "not_checked",
+        code: "INVALID_ARGS",
+        route: "invoke_menu",
+      });
+      return attachDeliveryReceipt(
+        {
+          isError: true,
+          deliveryState: "not_sent",
+          fatal: true,
+          code: "INVALID_ARGS",
+          reason: "invalid_args",
+          content: [{ type: "text", text: `[INVALID_ARGS] ${validated.message}` }],
+        },
+        receipt
+      );
+    }
+
+    const { app, window_id: windowId, path } = validated.value;
+    const curMeta = this.registry?.getMeta(app) || null;
+    const resolvedPid = Number(pid || curMeta?.pid || 0);
+    const resolvedBundleId = bundleId || curMeta?.bundleId || (app.includes(".") ? app : null);
+    const resolvedToken = processToken || curMeta?.processToken || null;
+    const target = {
+      bundleId: resolvedBundleId,
+      pid: resolvedPid > 0 ? resolvedPid : null,
+      processToken: resolvedToken,
+      windowId,
+    };
+
+    this.actionMetrics?.recordDispatchAttempt();
+
+    const makeMenuReceipt = (dispatch, effect, code) =>
+      buildActionReceipt({
+        dispatch,
+        effect,
+        code,
+        route: "invoke_menu:ax_press",
+        requestedRoute: "invoke_menu:ax_press",
+        deliveryScope: {
+          level: "window",
+          windowId,
+          proof: "focused_window_match",
+        },
+        target,
+      });
+
+    const failNotSent = (code, reason, message, extra = {}) => {
+      const receipt = makeMenuReceipt("not_sent", "not_checked", code);
+      return attachDeliveryReceipt(
+        {
+          isError: true,
+          deliveryState: "not_sent",
+          fatal: true,
+          code,
+          reason,
+          ...(extra.securityPrompt ? { securityPrompt: extra.securityPrompt } : {}),
+          content: [{ type: "text", text: `[${code}] ${message}` }],
+        },
+        receipt
+      );
+    };
+
+    if (!(resolvedPid > 0) || !resolvedToken) {
+      return failNotSent(
+        "MENU_CONTEXT_UNPROVEN",
+        "process_identity_missing",
+        `Target app '${app}' identity (PID/processToken) could not be proven for invoke_menu.`
+      );
+    }
+
+    if (operation?.isAi) {
+      this.#beforeWrite(operation, false);
+    }
+
+    if (!this.axBridge || this.axBridge.enabled === false || typeof this.axBridge.invokeMenu !== "function") {
+      return failNotSent(
+        "MENU_CONTEXT_UNPROVEN",
+        "ax_bridge_unavailable",
+        "Native AX bridge is unavailable for invoke_menu."
+      );
+    }
+
+    if (typeof this.axBridge.checkPermissions === "function") {
+      const perms = await this.axBridge.checkPermissions().catch(() => null);
+      if (!perms || perms.accessibility !== true) {
+        return failNotSent(
+          "MENU_CONTEXT_UNPROVEN",
+          "jxa_accessibility_untrusted",
+          "Native menu invocation unavailable (jxa_accessibility_untrusted)."
+        );
+      }
+    }
+
+    const menuGate = await this.#prepareLocalSecurityBeforeWrite(
+      {
+        routeKind: "invoke_menu",
+        pid: resolvedPid,
+        windowId,
+        requiresForegroundFocus: false,
+      },
+      operation
+    );
+    if (!menuGate.ok) {
+      const formatted = menuGate.errorResult;
+      const isUnknown = formatted.deliveryState === "sent_unknown";
+      if (isUnknown) {
+        this.actionMetrics?.recordDispatchUnknown();
+      }
+      const receipt = makeMenuReceipt(
+        isUnknown ? "sent_unknown" : "not_sent",
+        "not_checked",
+        isUnknown ? "WRITE_OUTCOME_UNKNOWN" : formatted.code
+      );
+      return attachDeliveryReceipt(
+        isUnknown ? appendResultFooter(formatted, formatShortReceiptFooter(receipt)) : formatted,
+        receipt
+      );
+    }
+
+    const beforeWriteCheck = menuGate.beforeWriteCheck;
+    beforeWriteCheck();
+    let bridgeRes = null;
+    try {
+      bridgeRes = await this.#trackWrite(
+        operation,
+        this.axBridge.invokeMenu(resolvedPid, {
+          windowId,
+          path,
+          expectedProcessToken: resolvedToken,
+          budgetMs: 450,
+          beforeWriteCheck,
+        }),
+        "invoke_menu:ax_press"
+      );
+    } catch (err) {
+      if (err?.aborted && !isWriteOutcomeUnknown(err)) {
+        throw err;
+      }
+      if (isWriteOutcomeUnknown(err)) {
+        this.actionMetrics?.recordDispatchUnknown();
+        const unkReceipt = makeMenuReceipt("sent_unknown", "not_checked", "WRITE_OUTCOME_UNKNOWN");
+        return attachDeliveryReceipt(
+          appendResultFooter(
+            normalizeUnknownOutcomeResult(
+              err?.detail || err,
+              `Native menu invocation outcome unknown (${err?.reason || "sent_unknown"}).`
+            ),
+            formatShortReceiptFooter(unkReceipt)
+          ),
+          unkReceipt
+        );
+      }
+      if (this.#isSecurityPromptFailure(err)) {
+        this.actionMetrics?.recordPromptRefusal();
+        const formatted = this.#formatSecurityPromptError(err);
+        formatted._promptRefusalRecorded = true;
+        return attachDeliveryReceipt(
+          formatted,
+          makeMenuReceipt("not_sent", "not_checked", formatted.code)
+        );
+      }
+      return failNotSent(
+        "MENU_CONTEXT_UNPROVEN",
+        err?.reason || "invoke_menu_bridge_error",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+
+    if (bridgeRes?.delivered) {
+      const receipt = makeMenuReceipt("sent", "unconfirmed", undefined);
+      const footer = `[Delivery: sent (unconfirmed) | Route: invoke_menu:ax_press]`;
+      return attachDeliveryReceipt(
+        appendResultFooter(
+          {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `Invoked menu path via AXPress (window #${windowId}).`,
+              },
+            ],
+          },
+          footer
+        ),
+        receipt
+      );
+    }
+
+    if (this.#isSecurityPromptFailure(bridgeRes)) {
+      this.actionMetrics?.recordPromptRefusal();
+      const formatted = this.#formatSecurityPromptError(bridgeRes);
+      formatted._promptRefusalRecorded = true;
+      const isUnknown = formatted.deliveryState === "sent_unknown";
+      if (isUnknown) {
+        this.actionMetrics?.recordDispatchUnknown();
+      }
+      const receipt = makeMenuReceipt(
+        isUnknown ? "sent_unknown" : "not_sent",
+        "not_checked",
+        isUnknown ? "WRITE_OUTCOME_UNKNOWN" : formatted.code
+      );
+      return attachDeliveryReceipt(
+        isUnknown ? appendResultFooter(formatted, formatShortReceiptFooter(receipt)) : formatted,
+        receipt
+      );
+    }
+
+    if (isWriteOutcomeUnknown(bridgeRes)) {
+      this.actionMetrics?.recordDispatchUnknown();
+      const unkReceipt = makeMenuReceipt("sent_unknown", "not_checked", "WRITE_OUTCOME_UNKNOWN");
+      return attachDeliveryReceipt(
+        appendResultFooter(
+          normalizeUnknownOutcomeResult(
+            bridgeRes,
+            `Native menu invocation outcome unknown (${bridgeRes?.reason || "sent_unknown"}).`
+          ),
+          formatShortReceiptFooter(unkReceipt)
+        ),
+        unkReceipt
+      );
+    }
+
+    const failCode = bridgeRes?.code || "MENU_CONTEXT_UNPROVEN";
+    const failReason = bridgeRes?.reason || failCode.toLowerCase();
+    return failNotSent(
+      failCode,
+      failReason,
+      `Menu invocation refused (${failCode}: ${failReason}).`
+    );
   }
 }

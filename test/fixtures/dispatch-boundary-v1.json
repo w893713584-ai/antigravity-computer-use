@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "seed": 1597463007,
+  "readOnlyClassificationCases": [
+    { "name": "list_apps", "args": {}, "expectedStrictReadOnly": true },
+    { "name": "get_app_state", "args": { "app": "com.apple.finder" }, "expectedStrictReadOnly": false },
+    { "name": "get_app_state", "args": { "app": "com.apple.finder", "include_ax": false }, "expectedStrictReadOnly": true },
+    { "name": "get_app_state", "args": { "app": "com.apple.finder", "allow_renderer_wake": false }, "expectedStrictReadOnly": true },
+    { "name": "get_app_state", "args": { "app": "com.apple.finder", "allow_launch": true, "allow_renderer_wake": false }, "expectedStrictReadOnly": false },
+    { "name": "query", "args": { "app": "com.apple.finder", "text": "Save" }, "expectedStrictReadOnly": false },
+    { "name": "query", "args": { "app": "com.apple.finder", "text": "Save", "allow_renderer_wake": false }, "expectedStrictReadOnly": true },
+    { "name": "query", "args": { "app": "com.apple.finder", "text": "Save", "allow_launch": true, "allow_renderer_wake": false }, "expectedStrictReadOnly": false },
+    { "name": "click", "args": { "app": "com.apple.finder", "x": 10, "y": 10 }, "expectedStrictReadOnly": false },
+    { "name": "invoke_menu", "args": { "app": "com.apple.finder", "window_id": 101, "path": ["File", "Save"] }, "expectedStrictReadOnly": false }
+  ],
+  "invokeMenuValidationCases": [
+    {
+      "label": "valid-2-segment",
+      "args": { "app": "com.apple.TextEdit", "window_id": 42, "path": ["File", "Save..."] },
+      "expectOk": true
+    },
+    {
+      "label": "valid-6-segment-cjk",
+      "args": { "app": "com.apple.Safari", "window_id": 9, "path": ["显示", "A", "B", "C", "D", "重新载入"] },
+      "expectOk": true
+    },
+    {
+      "label": "reject-extra-key",
+      "args": { "app": "com.apple.TextEdit", "window_id": 42, "path": ["File", "Save"], "fallback": true },
+      "expectOk": false
+    },
+    {
+      "label": "reject-non-positive-window-id",
+      "args": { "app": "com.apple.TextEdit", "window_id": 0, "path": ["File", "Save"] },
+      "expectOk": false
+    },
+    {
+      "label": "reject-float-window-id",
+      "args": { "app": "com.apple.TextEdit", "window_id": 1.5, "path": ["File", "Save"] },
+      "expectOk": false
+    },
+    {
+      "label": "reject-single-segment-path",
+      "args": { "app": "com.apple.TextEdit", "window_id": 42, "path": ["File"] },
+      "expectOk": false
+    },
+    {
+      "label": "reject-seven-segment-path",
+      "args": { "app": "com.apple.TextEdit", "window_id": 42, "path": ["A", "B", "C", "D", "E", "F", "G"] },
+      "expectOk": false
+    },
+    {
+      "label": "reject-empty-segment",
+      "args": { "app": "com.apple.TextEdit", "window_id": 42, "path": ["File", "   "] },
+      "expectOk": false
+    }
+  ],
+  "menuLabelNormalizationPairs": [
+    { "a": "Save...", "b": "Save\u2026", "equal": true },
+    { "a": "  Cafe\u0301...  ", "b": "Caf\u00e9\u2026", "equal": true },
+    { "a": "Save", "b": "Save\u2026", "equal": false },
+    { "a": "Export As...", "b": "Export", "equal": false }
+  ],
+  "deliveryModeCases": [
+    { "mode": "window_post", "kind": "click", "expectIngressOk": true, "expectOutboundValid": true, "expectValue": "window_post" },
+    { "mode": "accessibility", "kind": "click", "expectIngressOk": true, "expectOutboundValid": true, "expectValue": "accessibility" },
+    { "mode": "global", "kind": "click", "expectIngressOk": true, "expectOutboundValid": false, "expectValue": "auto" },
+    { "mode": "window_key", "kind": "key", "expectIngressOk": true, "expectOutboundValid": true, "expectValue": "window_key" },
+    { "mode": "sky_key", "kind": "key", "expectIngressOk": true, "expectOutboundValid": true, "expectValue": "sky_key" },
+    { "mode": "unknown_route", "kind": "click", "expectIngressOk": false, "expectOutboundValid": false, "expectValue": "unknown_route" }
+  ],
+  "observationCases": [
+    {
+      "label": "web-text-complete-satisfied",
+      "obs": {
+        "ok": true,
+        "sourceTrusted": true,
+        "pid": 100,
+        "windowId": 55,
+        "title": "Docs",
+        "walk_complete": true,
+        "elements_complete": true,
+        "observations_truncated": false,
+        "incompleteReasons": [],
+        "observations": [{ "kind": "web_text", "role": "AXStaticText", "text": "Ready", "webSurface": true }]
+      },
+      "predicates": [{ "kind": "text", "match": "equals", "text": "Ready", "present": true }],
+      "expectStatus": "satisfied",
+      "expectCoverage": "complete"
+    },
+    {
+      "label": "unrealized-content-absent-stays-unknown",
+      "obs": {
+        "ok": true,
+        "sourceTrusted": true,
+        "pid": 100,
+        "windowId": 55,
+        "title": "List",
+        "complete": false,
+        "incompleteReasons": ["unrealized_content"],
+        "observations": [{ "kind": "control", "role": "AXButton", "text": "Other" }]
+      },
+      "predicates": [{ "kind": "text", "match": "equals", "text": "MissingRow", "present": false }],
+      "expectStatus": "unknown",
+      "expectCoverage": "unrealized"
+    },
+    {
+      "label": "untrusted-source-never-asserts",
+      "obs": {
+        "ok": true,
+        "sourceTrusted": false,
+        "pid": 100,
+        "windowId": 55,
+        "title": "Docs",
+        "complete": true,
+        "incompleteReasons": ["untrusted_observation_source"],
+        "observations": [{ "kind": "control", "role": "AXButton", "text": "Save" }]
+      },
+      "predicates": [{ "kind": "text", "match": "equals", "text": "Save", "present": true }],
+      "expectStatus": "unknown",
+      "expectCoverage": "untrusted"
+    }
+  ]
+}

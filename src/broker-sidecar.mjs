@@ -14,6 +14,7 @@ import {
   detectBrokerHostContext,
   isLocalHttpPreviewHost,
   isMainModule,
+  isStrictlyReadOnlyToolCall,
   resolveSafeSystemTmpDir,
   sanitizePreviewScope,
 } from "./constants.mjs";
@@ -62,12 +63,19 @@ import {
   verifyEditableTextFocus,
 } from "./headless-engine.mjs";
 import { PersistentAxBridge } from "./ax-bridge.mjs";
-import { AppSnapshotRegistry, isSecureTextRole } from "./app-snapshot-registry.mjs";
+import {
+  AppSnapshotRegistry,
+  isSecureTextRole,
+  normalizeWindowObservation,
+} from "./app-snapshot-registry.mjs";
+import { buildActionReceipt, extractReusableQueryTerm } from "./action-receipt.mjs";
+import { ActionMetricsRegistry } from "./action-metrics.mjs";
 import { FocusPolicyGuard } from "./focus-policy-guard.mjs";
 import { BackgroundActionExecutor, appendResultFooter, attachDeliveryReceipt } from "./action-executor.mjs";
 import { AtomicActExecutor, buildActToolResult } from "./act-executor.mjs";
 import { BIND_HOST, SidecarWebAdapter } from "./sidecar-web-adapter.mjs";
 import { DesktopHelperClient } from "./desktop-helper-client.mjs";
+import { SecurityPromptGuard } from "./security-prompt-guard.mjs";
 import {
   mapToActionPixel,
   mapToWindowPoint,
@@ -156,6 +164,7 @@ export class ComputerUseBrokerServer {
   #activeSelectionEpoch = 0;
   #previewScopes = new Map();
   #currentOperationPreviewScope = null;
+  #explicitSecurityPromptGuard = false;
 
   constructor({
     webPort = Number.parseInt(
@@ -189,6 +198,8 @@ export class ComputerUseBrokerServer {
     snapshotLedger = null,
     selfActivationTracker = null,
     takeoverController = null,
+    securityPromptGuard = null,
+    actionMetrics = null,
     desktopHelperClient = undefined,
     launchHelperOnStart = undefined,
     replManager = null,
@@ -209,6 +220,7 @@ export class ComputerUseBrokerServer {
     this.openPermissionSettingsFn = openPermissionSettingsFn;
     this.replManager = replManager;
     this.reclaimStaleOwner = Boolean(reclaimStaleOwner);
+    this.actionMetrics = actionMetrics || new ActionMetricsRegistry();
 
     this.takeoverController =
       takeoverController ||
@@ -310,6 +322,17 @@ export class ComputerUseBrokerServer {
       onSubscriberNeedIdr: (sub) => this.previewStreamManager?.onWsSubscriberNeedIdr(sub),
     });
 
+    this.securityPromptGuard =
+      securityPromptGuard ||
+      new SecurityPromptGuard({
+        probeHelper: (timeoutMs) => this.desktopHelperClient?.probeSecurityPrompts?.(timeoutMs),
+        probeJxa: (timeoutMs) => this.axBridge?.probeSecurityPrompts?.(timeoutMs),
+        onProtectedState: (state) => {
+          this.#onSecurityPromptProtectedPush(state);
+        },
+      });
+    this.#explicitSecurityPromptGuard = Boolean(securityPromptGuard);
+
     this.desktopHelperClient =
       desktopHelperClient !== undefined
         ? desktopHelperClient
@@ -317,9 +340,17 @@ export class ComputerUseBrokerServer {
           ? new DesktopHelperClient({
               brokerBootId: this.brokerBootId,
               syntheticEventTag: this.takeoverController.syntheticEventTag,
-              onSensorEvent: (evt) => this.takeoverController.handleSensorEvent(evt),
+              onSensorEvent: (evt) => {
+                this.focusPolicyGuard?.noteSensorEvent(evt);
+                return this.takeoverController.handleSensorEvent(evt);
+              },
               onCapabilitiesChanged: (caps) => {
                 this.takeoverController.setHelperCapabilities(caps);
+                this.securityPromptGuard?.updateHelperConnection({
+                  connected: Boolean(this.desktopHelperClient?.available),
+                  generation: Number(this.desktopHelperClient?.connectionGeneration || 0),
+                  capabilities: caps,
+                });
                 this.previewStreamManager?.bumpCapabilityEpoch();
                 this.#syncTakeoverStateFields();
                 void this.#refreshPermissionsQuietly()
@@ -329,7 +360,17 @@ export class ComputerUseBrokerServer {
                   })
                   .catch(() => {});
               },
-              onStatusChanged: () => {
+              onSecurityPromptState: (state, gen) => {
+                this.securityPromptGuard?.onHelperPushState(state, gen);
+              },
+              onStatusChanged: (diag) => {
+                this.securityPromptGuard?.updateHelperConnection({
+                  connected: Boolean(diag?.available ?? this.desktopHelperClient?.available),
+                  generation: Number(
+                    diag?.connectionGeneration ?? this.desktopHelperClient?.connectionGeneration ?? 0
+                  ),
+                  capabilities: diag?.capabilities || null,
+                });
                 this.#syncTakeoverStateFields();
                 void this.#refreshPermissionsQuietly()
                   .then(() => {
@@ -344,9 +385,44 @@ export class ComputerUseBrokerServer {
           : null;
 
     if (desktopHelperClient !== undefined && desktopHelperClient) {
+      const origOnSensorEvent =
+        typeof desktopHelperClient.onSensorEvent === "function"
+          ? desktopHelperClient.onSensorEvent.bind(desktopHelperClient)
+          : null;
+      const origOnCapabilitiesChanged =
+        typeof desktopHelperClient.onCapabilitiesChanged === "function"
+          ? desktopHelperClient.onCapabilitiesChanged.bind(desktopHelperClient)
+          : null;
+      const origOnSecurityPromptState =
+        typeof desktopHelperClient.onSecurityPromptState === "function"
+          ? desktopHelperClient.onSecurityPromptState.bind(desktopHelperClient)
+          : null;
+      desktopHelperClient.onSensorEvent = (evt) => {
+        this.focusPolicyGuard?.noteSensorEvent(evt);
+        if (origOnSensorEvent) return origOnSensorEvent(evt);
+        return this.takeoverController.handleSensorEvent(evt);
+      };
+      desktopHelperClient.onCapabilitiesChanged = (caps) => {
+        this.securityPromptGuard?.updateHelperConnection({
+          connected: Boolean(desktopHelperClient.available),
+          generation: Number(desktopHelperClient.connectionGeneration || 0),
+          capabilities: caps,
+        });
+        if (origOnCapabilitiesChanged) return origOnCapabilitiesChanged(caps);
+      };
+      desktopHelperClient.onSecurityPromptState = (state, gen) => {
+        this.securityPromptGuard?.onHelperPushState(state, gen);
+        if (origOnSecurityPromptState) return origOnSecurityPromptState(state, gen);
+      };
       desktopHelperClient.onVideoPacket = (pkt) => this.previewStreamManager?.handleVideoPacket(pkt);
       desktopHelperClient.onStreamStatus = (st) =>
         void this.previewStreamManager?.handleHelperStreamStatus(st);
+      const initDiag = desktopHelperClient.getDiagnostics?.();
+      this.securityPromptGuard.updateHelperConnection({
+        connected: Boolean(initDiag?.available ?? desktopHelperClient.available),
+        generation: Number(initDiag?.connectionGeneration ?? desktopHelperClient.connectionGeneration ?? 0),
+        capabilities: initDiag?.capabilities || null,
+      });
     }
 
     this.previewStreamManager = new PreviewStreamManager({
@@ -471,6 +547,9 @@ export class ComputerUseBrokerServer {
       onSnapshotIssued: () => {
         this.state.headlessStats.snapshotsIssued += 1;
       },
+      onHotTargetChecked: (available) => {
+        this.actionMetrics.recordHotTarget(available);
+      },
     });
     this.snapshotLedger = this.registry.ledger;
     this.appMetaCache = this.registry.cache;
@@ -487,6 +566,7 @@ export class ComputerUseBrokerServer {
       focusController: this.focusController,
       tracker: selfActivationTracker || new SelfActivationTracker(),
       resolveTargetInfo: (app) => this.#buildTargetFocusInfo(app),
+      syntheticEventTag: this.takeoverController.syntheticEventTag,
       onFocusStealPrevented: ({ app, targetApp, routeKey }) => {
         this.state.headlessStats.focusStealsPrevented += 1;
         this.#pushScopedActionEvent(
@@ -534,6 +614,9 @@ export class ComputerUseBrokerServer {
       windowTextFn,
       windowScrollFn,
       takeoverController: this.takeoverController,
+      securityPromptGuard: this.securityPromptGuard,
+      explicitSecurityPromptGuard: this.#explicitSecurityPromptGuard,
+      actionMetrics: this.actionMetrics,
     });
 
     this.actExecutor = new AtomicActExecutor({
@@ -542,9 +625,11 @@ export class ComputerUseBrokerServer {
       registry: this.registry,
       actionExecutor: this.actionExecutor,
       takeoverController: this.takeoverController,
+      actionMetrics: this.actionMetrics,
       getRunningAppIdentityFn: () => this.runningAppIdentityFn,
       isBrokerPaused: () => this.state.paused,
       checkAppRunning: (peer, appQuery) => this.#checkAppRunning(peer, appQuery),
+      readWindowObservation: (target, opts) => this.#readWindowObservation(target, opts),
       safeGetAppState: (peer, args, opts) =>
         this.#safeGetAppState(peer, args, {
           previewScope: this.#currentOperationPreviewScope,
@@ -617,6 +702,7 @@ export class ComputerUseBrokerServer {
       onVideoControl: (data) => this.#handleVideoControl(data),
       wsHub: this.wsHub,
       captureStreamTick: () => this.#captureStreamFrameOnce(),
+      getHeadlessStats: () => this.#getPublicHeadlessStats(),
       maxSseClients,
     });
   }
@@ -713,6 +799,13 @@ export class ComputerUseBrokerServer {
     };
   }
 
+  #getPublicHeadlessStats() {
+    return {
+      ...this.state.headlessStats,
+      actionMetricsV1: this.actionMetrics.snapshot(),
+    };
+  }
+
   #publicStateForScope(scopeId) {
     const clean = sanitizePreviewScope(scopeId || "");
     if (!clean) return this.webAdapter.publicState(null);
@@ -760,7 +853,7 @@ export class ComputerUseBrokerServer {
       ...(this.state.permissionComponents
         ? { permissionComponents: this.state.permissionComponents }
         : {}),
-      headlessStats: { ...this.state.headlessStats },
+      headlessStats: this.#getPublicHeadlessStats(),
     };
   }
 
@@ -1254,6 +1347,19 @@ export class ComputerUseBrokerServer {
     return { geometry: geom, notFound: false, selection };
   }
 
+  #onSecurityPromptProtectedPush(state) {
+    this.focusPolicyGuard?.invalidateForSecurityPrompt?.("security_prompt");
+    if (state?.status === "unknown" && state?.reason === "locked") {
+      this.#screenLockedBackoff = true;
+      try {
+        void this.takeoverController?.requestPause?.({
+          reason: "screen_locked",
+          source: "security_prompt_monitor",
+        });
+      } catch {}
+    }
+  }
+
   #syncTakeoverStateFields() {
     const tk = this.takeoverController.publicState();
     this.state.paused = tk.paused;
@@ -1317,6 +1423,8 @@ export class ComputerUseBrokerServer {
     return {
       appQuery: app,
       pid: meta?.pid || (sameActive ? this.state.pid : null),
+      processToken: meta?.processToken || null,
+      windowId: meta?.windowId || (sameActive ? this.state.windowId : null),
       bundleId: meta?.bundleId || (sameActive ? this.state.bundleId : null),
       appDisplayName: meta?.appDisplayName || (sameActive ? this.state.appDisplayName : null),
     };
@@ -1510,6 +1618,101 @@ export class ComputerUseBrokerServer {
   /**
    * Read-only non-activating `get_app_state` wrapper (`window_placement: "keep"` = `.readOnly`).
    */
+  async #wakeRendererWithSafetyGate(
+    pid,
+    processToken,
+    { allowWake = true, operation = null } = {}
+  ) {
+    if (!allowWake) {
+      return { supported: false, changed: false, enabled: false, skippedReason: "disabled" };
+    }
+    if (!(Number(pid) > 0)) {
+      return { supported: false, changed: false, enabled: false, skippedReason: "missing_pid" };
+    }
+    if (!processToken) {
+      return {
+        supported: false,
+        changed: false,
+        enabled: false,
+        skippedReason: "missing_process_token",
+      };
+    }
+    if (operation?.isAi && this.takeoverController.paused) {
+      return { supported: false, changed: false, enabled: false, skippedReason: "paused" };
+    }
+    const pauseEpoch = this.takeoverController?.pauseEpoch ?? null;
+    const hasSecurityPromptChannel = Boolean(
+      this.#explicitSecurityPromptGuard ||
+        (this.desktopHelperClient &&
+          typeof this.desktopHelperClient.probeSecurityPrompts === "function") ||
+        (this.axBridge &&
+          this.axBridge.enabled !== false &&
+          typeof this.axBridge.probeSecurityPrompts === "function")
+    );
+    let permit = null;
+    if (this.securityPromptGuard && hasSecurityPromptChannel && operation?.isAi) {
+      try {
+        permit = await this.securityPromptGuard.prepareDispatchPermit(
+          {
+            routeKind: "ensure_manual_ax",
+            pid: Number(pid),
+            windowId: null,
+            requiresForegroundFocus: false,
+          },
+          { pauseEpoch }
+        );
+      } catch (err) {
+        if (err?.code === "SECURITY_PROMPT_PROTECTED" || err?.code === "SECURITY_PROMPT_UNVERIFIED") {
+          this.actionMetrics.recordPromptRefusal();
+          return {
+            supported: false,
+            changed: false,
+            enabled: false,
+            skippedReason: err.code.toLowerCase(),
+          };
+        }
+        throw err;
+      }
+    }
+    const beforeWriteCheck = () => {
+      if (operation?.isAi) {
+        this.takeoverController.assertMayDispatch(operation, { isRead: false });
+      }
+      if (permit && this.securityPromptGuard) {
+        this.securityPromptGuard.assertPermitValidSync(permit, { pauseEpoch });
+      }
+    };
+    const wakePromise = this.registry.ensureRendererAxAwake(pid, processToken, {
+      beforeWriteCheck,
+    });
+    try {
+      const wake = await (operation
+        ? this.takeoverController.trackNativeWrite(operation, wakePromise, {
+            routeKey: "ax:ensure_manual",
+          })
+        : wakePromise);
+      return wake || { supported: false, changed: false, enabled: false };
+    } catch (err) {
+      if (err?.code === "SECURITY_PROMPT_PROTECTED" || err?.code === "SECURITY_PROMPT_UNVERIFIED") {
+        this.actionMetrics.recordPromptRefusal();
+        return {
+          supported: false,
+          changed: false,
+          enabled: false,
+          skippedReason: err.code.toLowerCase(),
+        };
+      }
+      if (
+        operation?.isAi &&
+        this.takeoverController.paused &&
+        (isTakeoverAbortedError(err) || err?.aborted)
+      ) {
+        return { supported: false, changed: false, enabled: false, skippedReason: "paused" };
+      }
+      throw err;
+    }
+  }
+
   async #safeGetAppState(
     peer,
     rawArgs = {},
@@ -1526,13 +1729,22 @@ export class ComputerUseBrokerServer {
     } = {}
   ) {
     const app = rawArgs.app;
-    const { allow_launch: _allowLaunch, ...nativeSafeArgs } = rawArgs || {};
+    const {
+      allow_launch: _allowLaunch,
+      allow_renderer_wake: rawAllowRendererWake,
+      ...nativeSafeArgs
+    } = rawArgs || {};
     const argsWithReadOnly = {
       ...nativeSafeArgs,
       window_placement: "keep",
     };
+    const allowRendererWake = !observationalOnly && rawAllowRendererWake !== false;
     const canMutateForRead =
       !observationalOnly && allowLaunch && (!operation?.isAi || !this.takeoverController.paused);
+    const peerReadOnly = Boolean(
+      observationalOnly || argsWithReadOnly.include_ax === false || (!canMutateForRead && !allowRendererWake)
+    );
+    let wakeSkippedReason = null;
 
     const opSignal = operation?.signal || null;
     if (app) {
@@ -1566,23 +1778,16 @@ export class ComputerUseBrokerServer {
       }
     }
 
-    if (!observationalOnly && peer === this.actionPeer && argsWithReadOnly.include_ax !== false && app) {
+    if (allowRendererWake && peer === this.actionPeer && argsWithReadOnly.include_ax !== false && app) {
       const preCached = this.registry.getMeta(app);
-      if (preCached?.pid > 0 && !(operation?.isAi && this.takeoverController.paused)) {
-        const wakePromise = this.registry.ensureRendererAxAwake(
-          preCached.pid,
-          preCached.processToken,
-          {
-            beforeWriteCheck: operation?.isAi
-              ? () => this.takeoverController.assertMayDispatch(operation, { isRead: false })
-              : null,
-          }
-        );
-        await (operation
-          ? this.takeoverController.trackNativeWrite(operation, wakePromise, {
-              routeKey: "ax:ensure_manual",
-            })
-          : wakePromise);
+      if (preCached?.pid > 0) {
+        const wake = await this.#wakeRendererWithSafetyGate(preCached.pid, preCached.processToken, {
+          allowWake: allowRendererWake,
+          operation,
+        });
+        if (wake?.skippedReason && wake.skippedReason !== "missing_process_token") {
+          wakeSkippedReason = wake.skippedReason;
+        }
       }
     }
 
@@ -1618,7 +1823,10 @@ export class ComputerUseBrokerServer {
     const remTimeout = () => (deadlineAt ? Math.max(60, deadlineAt - Date.now()) : undefined);
     const callReadState = async (customTimeout = remTimeout()) =>
       raceWithReadOnlyAbort(
-        peer.callTool("get_app_state", argsWithReadOnly, customTimeout, { signal: opSignal }),
+        peer.callTool("get_app_state", argsWithReadOnly, customTimeout, {
+          signal: opSignal,
+          readOnly: peerReadOnly,
+        }),
         opSignal,
         this.takeoverController.pauseEpoch
       );
@@ -1647,7 +1855,7 @@ export class ComputerUseBrokerServer {
       const errCheck = await this.#checkAppRunning(peer, app, { signal: opSignal });
       try {
         if (errCheck.running === true) {
-          if (!observationalOnly && (!operation?.isAi || !this.takeoverController.paused)) {
+          if (allowRendererWake && (!operation?.isAi || !this.takeoverController.paused)) {
             if (operation?.isAi) {
               this.takeoverController.assertMayDispatch(operation, { isRead: false });
             }
@@ -1705,7 +1913,7 @@ export class ComputerUseBrokerServer {
       const fallbackPid =
         parseSnapshotMetadata(text).pid || this.registry.getMeta(app)?.pid || this.state.pid;
       if (
-        !observationalOnly &&
+        allowRendererWake &&
         peer === this.actionPeer &&
         fallbackPid > 0 &&
         typeof this.promoteMainWindowFn === "function" &&
@@ -1742,6 +1950,9 @@ export class ComputerUseBrokerServer {
         argsWithReadOnly.include_screenshot !== false &&
         (this.#isTinyFloatingImage(result) || this.#isMiniDialogSnapshot(result, text))
       ) {
+        if (this.#isMiniDialogSnapshot(result, text)) {
+          this.actionMetrics.recordNativeDialogTransition();
+        }
         const upgraded = await this.#upgradeTinyFloatingWindowResult(result, fallbackPid);
         result = upgraded.result;
         text = extractResultText(result);
@@ -1764,26 +1975,18 @@ export class ComputerUseBrokerServer {
           : null;
 
       if (
-        !observationalOnly &&
+        allowRendererWake &&
         peer === this.actionPeer &&
         argsWithReadOnly.include_ax !== false &&
-        targetPid &&
-        !(operation?.isAi && this.takeoverController.paused)
+        targetPid
       ) {
-        const wakePromise = this.registry.ensureRendererAxAwake(
-          targetPid,
-          procIdentity?.processToken,
-          {
-            beforeWriteCheck: operation?.isAi
-              ? () => this.takeoverController.assertMayDispatch(operation, { isRead: false })
-              : null,
-          }
-        );
-        const wake = await (operation
-          ? this.takeoverController.trackNativeWrite(operation, wakePromise, {
-              routeKey: "ax:ensure_manual",
-            })
-          : wakePromise);
+        const wake = await this.#wakeRendererWithSafetyGate(targetPid, procIdentity?.processToken, {
+          allowWake: allowRendererWake,
+          operation,
+        });
+        if (wake?.skippedReason && wake.skippedReason !== "missing_process_token") {
+          wakeSkippedReason = wake.skippedReason;
+        }
         if (wake?.changed && (!deadlineAt || Date.now() + 120 < deadlineAt)) {
           await new Promise((r) => setTimeout(r, 35));
           if (operation?.isAi) {
@@ -1990,6 +2193,12 @@ export class ComputerUseBrokerServer {
         result = appendResultFooter(
           result,
           `[Snapshot: ${merged.snapshotId}${merged.pid ? ` | PID: ${merged.pid}` : ""}${merged.windowTitle ? ` | Window: "${merged.windowTitle}"` : ""}]`
+        );
+      }
+      if (wakeSkippedReason && argsWithReadOnly.include_ax !== false) {
+        result = appendResultFooter(
+          result,
+          `[Renderer wake skipped: ${wakeSkippedReason}; partial/unwoken AX returned]`
         );
       }
       result = redactToolResultSecureText(result);
@@ -2293,10 +2502,25 @@ export class ComputerUseBrokerServer {
     return { rawResult: res, apps: parsed };
   }
 
-  #buildOperationAbortedResult(name, err) {
+  #buildOperationAbortedResult(name, err, operation = null) {
     const code = err?.code || "PAUSED";
     const msg = err?.message || "Computer Use 已被暂停或取消。";
     const deliveryState = err?.deliveryState || null;
+    const opTarget =
+      err?.dispatchTarget ||
+      operation?.target ||
+      (this.takeoverController?.lastTarget?.operationId === operation?.id
+        ? this.takeoverController.lastTarget
+        : null) ||
+      null;
+    const targetObj = opTarget
+      ? {
+          bundleId: opTarget.bundleId || null,
+          pid: opTarget.pid || null,
+          processToken: opTarget.processToken || null,
+          windowId: opTarget.windowId || null,
+        }
+      : null;
     if (name === "act") {
       return buildActToolResult({
         isError: true,
@@ -2304,15 +2528,28 @@ export class ComputerUseBrokerServer {
         code,
         message: msg,
         sent: deliveryState === "sent_unknown",
+        dispatchTarget: targetObj,
+        queryTerm: operation?.queryTerm || "",
         ...(deliveryState ? { deliveryState } : {}),
       });
     }
-    return {
-      isError: true,
-      ...(deliveryState ? { deliveryState, fatal: true } : {}),
-      ...(code ? { reason: code } : {}),
-      content: [{ type: "text", text: `[${code}] ${msg}` }],
-    };
+    const receipt = buildActionReceipt({
+      dispatch: deliveryState === "sent_unknown" ? "sent_unknown" : "not_sent",
+      effect: "not_checked",
+      code: deliveryState === "sent_unknown" ? "WRITE_OUTCOME_UNKNOWN" : code,
+      route: operation?.lastRouteKey || name,
+      target: targetObj,
+      queryTerm: operation?.queryTerm || "",
+    });
+    return attachDeliveryReceipt(
+      {
+        isError: true,
+        ...(deliveryState ? { deliveryState, fatal: true } : {}),
+        ...(code ? { reason: code } : {}),
+        content: [{ type: "text", text: `[${code}] ${msg}` }],
+      },
+      receipt
+    );
   }
 
   #registerOperationTarget(operation, app, fallbackMeta = null, explicitWid = null) {
@@ -2343,19 +2580,21 @@ export class ComputerUseBrokerServer {
   async executeToolCall(name, args = {}, options = {}) {
     const source = options?.source || "ai";
     const isAiSource = source === "ai" || source === "ai-repl";
+    const isStrictReadOnly = isStrictlyReadOnlyToolCall(name, args);
     const isExplicitLaunchRead =
       (name === "get_app_state" || name === "query") && args?.allow_launch === true;
-    const isMutating =
+    const isHardMutating =
       !["list_apps", "get_app_state", "query"].includes(name) || isExplicitLaunchRead;
+    const allowReadWhenPaused = !isHardMutating;
     let operation = null;
 
     if (options?.parentOperation) {
       operation = options.parentOperation;
       try {
-        this.takeoverController.assertMayDispatch(operation, { isRead: !isMutating });
+        this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
       } catch (err) {
         if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err);
+          return this.#buildOperationAbortedResult(name, err, operation);
         }
         throw err;
       }
@@ -2364,8 +2603,8 @@ export class ComputerUseBrokerServer {
         operation = this.takeoverController.admit({
           name,
           isAi: isAiSource,
-          isMutating,
-          allowReadWhenPaused: true,
+          isMutating: !isStrictReadOnly,
+          allowReadWhenPaused,
           signal: options?.signal || null,
         });
         if (source === "ai-repl" || options?.isRepl) {
@@ -2373,7 +2612,7 @@ export class ComputerUseBrokerServer {
         }
       } catch (err) {
         if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err);
+          return this.#buildOperationAbortedResult(name, err, operation);
         }
         throw err;
       }
@@ -2381,11 +2620,11 @@ export class ComputerUseBrokerServer {
 
     return this.#runSerializedAction(async () => {
       try {
-        this.takeoverController.assertMayDispatch(operation, { isRead: !isMutating });
+        this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
         return await this.#executeToolCallUnlocked(name, args, { ...options, operation });
       } catch (err) {
         if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err);
+          return this.#buildOperationAbortedResult(name, err, operation);
         }
         throw err;
       } finally {
@@ -2541,8 +2780,15 @@ export class ComputerUseBrokerServer {
         let resolvedQueryApp = null;
         let queryPid = null;
         let queryToken = null;
-        const { allow_launch: queryAllowLaunchRaw, ...nativeQueryArgs } = args || {};
+        let queryWakeSkippedReason = null;
+        const {
+          allow_launch: queryAllowLaunchRaw,
+          allow_renderer_wake: queryAllowWakeRaw,
+          ...nativeQueryArgs
+        } = args || {};
         const queryAllowLaunch = queryAllowLaunchRaw === true;
+        const queryAllowWake = queryAllowWakeRaw !== false;
+        const queryReadOnly = !queryAllowLaunch && !queryAllowWake;
         touchedTargetOs = true;
         lastRouteKey = "query";
         if (app) {
@@ -2583,8 +2829,7 @@ export class ComputerUseBrokerServer {
           const preMetaForQuery = this.registry.getMeta(app);
           const listAppMatch = findRunningApp(check.apps, app);
           if (
-            !preMetaForQuery?.pid &&
-            !listAppMatch?.pid &&
+            (!preMetaForQuery?.pid || !preMetaForQuery?.processToken) &&
             typeof this.runningAppIdentityFn === "function"
           ) {
             resolvedQueryApp = await this.runningAppIdentityFn(app, {
@@ -2593,16 +2838,20 @@ export class ComputerUseBrokerServer {
           }
           queryPid = preMetaForQuery?.pid || listAppMatch?.pid || resolvedQueryApp?.pid || null;
           queryToken = preMetaForQuery?.processToken || resolvedQueryApp?.processToken || null;
-          if (queryPid > 0 && !(isAiSource && this.takeoverController.paused)) {
-            const wake = await this.takeoverController.trackNativeWrite(
+          if (!queryToken && queryPid > 0 && typeof this.registry.resolveProcessIdentity === "function") {
+            const qIdent = await this.registry.resolveProcessIdentity(queryPid);
+            if (qIdent?.processToken) {
+              queryToken = qIdent.processToken;
+            }
+          }
+          if (queryPid > 0 && queryAllowWake) {
+            const wake = await this.#wakeRendererWithSafetyGate(queryPid, queryToken, {
+              allowWake: queryAllowWake,
               operation,
-              this.registry.ensureRendererAxAwake(queryPid, queryToken, {
-                beforeWriteCheck: isAiSource
-                  ? () => this.takeoverController.assertMayDispatch(operation, { isRead: false })
-                  : null,
-              }),
-              { routeKey: "ax:ensure_manual" }
-            );
+            });
+            if (wake?.skippedReason && wake.skippedReason !== "missing_process_token") {
+              queryWakeSkippedReason = wake.skippedReason;
+            }
             if (wake?.changed) {
               await new Promise((r) => setTimeout(r, 35));
             }
@@ -2614,12 +2863,15 @@ export class ComputerUseBrokerServer {
         }
         const callQueryRead = () =>
           raceWithReadOnlyAbort(
-            this.actionPeer.callTool("query", nativeQueryArgs, undefined, { signal: effectiveSignal }),
+            this.actionPeer.callTool("query", nativeQueryArgs, undefined, {
+              signal: effectiveSignal,
+              readOnly: queryReadOnly,
+            }),
             effectiveSignal,
             this.takeoverController.pauseEpoch
           );
         let res = await callQueryRead();
-        if (res?.isError && /target app is hidden/iu.test(extractResultText(res))) {
+        if (queryAllowWake && res?.isError && /target app is hidden/iu.test(extractResultText(res))) {
           if (!isAiSource || !this.takeoverController.paused) {
             if (isAiSource) {
               this.takeoverController.assertMayDispatch(operation, { isRead: false });
@@ -2645,6 +2897,7 @@ export class ComputerUseBrokerServer {
           resolvedQueryApp,
           updateActiveSnapshot: true,
           previewScope: effectivePreviewScope,
+          wakeSkippedReason: queryWakeSkippedReason,
         });
         if (
           operation?.isAi &&
@@ -2679,6 +2932,80 @@ export class ComputerUseBrokerServer {
         this.webAdapter.broadcastState(null);
         this.webAdapter.ensureStreamLoop();
         return actResult;
+      }
+
+      if (name === "invoke_menu") {
+        touchedTargetOs = true;
+        lastRouteKey = "invoke_menu:ax_press";
+        let menuPid = null;
+        let menuBundleId = null;
+        let menuToken = null;
+        if (app && typeof app === "string" && app.trim()) {
+          const cachedMeta = this.registry.getMeta(app);
+          const check = await this.#checkAppRunning(this.actionPeer, app, {
+            signal: effectiveSignal,
+          });
+          if (check.running === false) {
+            this.registry.markAppStale(cachedMeta?.bundleId || app, "app_exited");
+          } else {
+            const listMatch = findRunningApp(check.apps, app);
+            let ident = null;
+            if (
+              (!cachedMeta?.pid || !cachedMeta?.processToken) &&
+              typeof this.runningAppIdentityFn === "function"
+            ) {
+              ident = await this.runningAppIdentityFn(app, { axBridge: this.axBridge }).catch(
+                () => null
+              );
+            }
+            menuPid = cachedMeta?.pid || listMatch?.pid || ident?.pid || null;
+            menuBundleId = cachedMeta?.bundleId || listMatch?.bundleId || ident?.bundleId || null;
+            menuToken = cachedMeta?.processToken || ident?.processToken || null;
+            if (!menuToken && menuPid > 0 && typeof this.registry.resolveProcessIdentity === "function") {
+              const pIdent = await this.registry.resolveProcessIdentity(menuPid).catch(() => null);
+              if (pIdent?.processToken) {
+                menuToken = pIdent.processToken;
+              }
+            }
+          }
+        }
+        const menuRes = await this.actionExecutor.executeInvokeMenu(args, {
+          operation,
+          pid: menuPid,
+          bundleId: menuBundleId,
+          processToken: menuToken,
+        });
+        routeScope =
+          Number(args?.window_id) > 0
+            ? { level: "window", windowId: Number(args.window_id) }
+            : null;
+        const stolen = await focusScope?.enforce("invoke_menu:ax_press", { routeScope });
+        focusScope?.finish("invoke_menu:ax_press", {
+          alreadyRecorded: Boolean(stolen),
+          routeScope,
+        });
+        focusFinalized = true;
+        if (!menuRes?.isError) {
+          this.state.headlessStats.totalMutations += 1;
+          const meta = this.registry.getMeta(app);
+          this.#pushScopedActionEvent(
+            effectivePreviewScope,
+            {
+              type: "invoke_menu",
+              label: `调用原生菜单 · ${Array.isArray(args?.path) ? args.path.join(" > ") : ""}`,
+              source: isAiSource ? "ai" : "ui",
+              app: meta?.appDisplayName || app,
+              targetApp: menuBundleId || meta?.bundleId || app,
+            },
+            { mirrorToGlobal: true }
+          );
+          if (effectivePreviewScope) {
+            this.webAdapter.broadcastState(effectivePreviewScope);
+          }
+          this.webAdapter.broadcastState(null);
+        }
+        this.webAdapter.ensureStreamLoop();
+        return menuRes;
       }
 
       const parsedRef = parseQualifiedElementRef(args.element_index, args.snapshot_id);
@@ -2953,6 +3280,37 @@ export class ComputerUseBrokerServer {
         snapshot: preSnap,
         windowId: windowDelivery?.windowId || preFocusObs?.wid || null,
       });
+      this.#registerOperationTarget(
+        operation,
+        app,
+        preMeta,
+        windowDelivery?.windowId || routeScope?.windowId || args.window_id
+      );
+      if (operation) {
+        const preElForQuery =
+          validatedElement ||
+          (parsedRef?.hasElementRef ? preSnap?.elements?.get(parsedRef.rawIndex) || preMeta?.elements?.get(parsedRef.rawIndex) : null);
+        operation.queryTerm = extractReusableQueryTerm({
+          toolName: name,
+          cleanArgs,
+          preElement: preElForQuery,
+          isSecure: Boolean(preElForQuery?.isSecure),
+        });
+      }
+
+      const scopePinnedWid =
+        Number(scopeRec?.pinnedWindowId || 0) > 0
+          ? Number(scopeRec.pinnedWindowId)
+          : Number(this.state.pinnedWindowId || 0) > 0
+            ? Number(this.state.pinnedWindowId)
+            : 0;
+      const effectiveWindowDelivery = windowDelivery
+        ? scopePinnedWid > 0 && !windowDelivery.requiredWindowId
+          ? { ...windowDelivery, pinned: true, requiredWindowId: scopePinnedWid }
+          : windowDelivery
+        : scopePinnedWid > 0
+          ? { pinned: true, windowId: scopePinnedWid, requiredWindowId: scopePinnedWid }
+          : null;
 
       touchedTargetOs = true;
       const dispatched = await this.actionExecutor.dispatch({
@@ -2970,7 +3328,7 @@ export class ComputerUseBrokerServer {
           sameApp: this.#isSameActiveApp(app),
         },
         operation,
-        windowDelivery,
+        windowDelivery: effectiveWindowDelivery,
         routeScope,
         focusScope,
         liveWindowObs: preFocusObs,
@@ -3015,17 +3373,29 @@ export class ComputerUseBrokerServer {
       // Safe .readOnly post-action read-back & closed-loop delivery verification
       if (result && !result.isError && app) {
         const postCheck = await this.#checkAppRunning(this.actionPeer, app);
-        if (!postCheck.running) {
+        if (postCheck.running === false) {
           this.registry.markAppStale(dispatched.preAppKey, "app_exited");
           if (this.#isSameActiveApp(app)) {
             this.#detachExitedActiveApp(postCheck.apps?.filter((a) => a.isRunning));
           } else {
             this.registry.deleteMeta(app);
           }
-          return {
-            isError: false,
-            content: [{ type: "text", text: "Action completed; target app exited." }],
-          };
+          const exitReceipt = buildActionReceipt({
+            dispatch: "sent",
+            effect: "unconfirmed",
+            route: dispatched.actionRouteKey,
+            requestedRoute: dispatched.requestedRoute,
+            deliveryScope: result?.deliveryScope,
+            target: dispatched.dispatchTarget,
+            hint: "动作已发送，目标应用随后退出。",
+          });
+          return attachDeliveryReceipt(
+            {
+              isError: false,
+              content: [{ type: "text", text: "Action completed; target app exited." }],
+            },
+            exitReceipt
+          );
         }
 
         this.state.headlessStats.totalMutations += 1;
@@ -3037,6 +3407,8 @@ export class ComputerUseBrokerServer {
             parsedRef,
             ...dispatched,
             checkAppRunningFn: () => this.#checkAppRunning(this.actionPeer, app),
+            readWindowObservationFn: (tgt) =>
+              this.#readWindowObservation(tgt, { signal: effectiveSignal }),
             onBeforeReadBackFn: () => focusScope?.enterObservationPhase?.(),
             readBackStateFn: () =>
               this.#safeGetAppState(
@@ -3058,12 +3430,17 @@ export class ComputerUseBrokerServer {
           }
           result = verifiedOut.result;
         } else {
-          attachDeliveryReceipt(result, {
-            delivery: dispatched.directDeliveryVerified ? "delivered_verified" : "delivered_unverified",
-            route: dispatched.actionRouteKey,
-            executedRoute: dispatched.actionRouteKey,
-            ...(dispatched.requestedRoute ? { requestedRoute: dispatched.requestedRoute } : {}),
-          });
+          attachDeliveryReceipt(
+            result,
+            buildActionReceipt({
+              dispatch: "sent",
+              effect: dispatched.directDeliveryVerified ? "verified" : "unconfirmed",
+              route: dispatched.actionRouteKey,
+              requestedRoute: dispatched.requestedRoute,
+              deliveryScope: dispatched.result?.deliveryScope,
+              target: dispatched.dispatchTarget,
+            })
+          );
           if (this.sseClients.size > 0 && shouldFollow) {
             if (dispatched.directDeliveryVerified) {
               this.state.headlessStats.verifiedMutations += 1;
@@ -3082,6 +3459,34 @@ export class ComputerUseBrokerServer {
       this.webAdapter.ensureStreamLoop();
       return result;
     } catch (err) {
+      if (
+        err?.code === "SECURITY_PROMPT_PROTECTED" ||
+        err?.code === "SECURITY_PROMPT_UNVERIFIED"
+      ) {
+        if (!err?._promptRefusalRecorded) {
+          this.actionMetrics.recordPromptRefusal();
+        }
+        if (err?.deliveryState === "sent_unknown") {
+          this.actionMetrics.recordDispatchUnknown();
+        }
+        const secReceipt = buildActionReceipt({
+          dispatch: err.deliveryState === "sent_unknown" ? "sent_unknown" : "not_sent",
+          effect: "not_checked",
+          code: err.deliveryState === "sent_unknown" ? "WRITE_OUTCOME_UNKNOWN" : err.code,
+          route: lastRouteKey,
+        });
+        return attachDeliveryReceipt(
+          {
+            isError: true,
+            deliveryState: err.deliveryState || "not_sent",
+            fatal: true,
+            code: err.code,
+            ...(err.securityPrompt ? { securityPrompt: err.securityPrompt } : {}),
+            content: [{ type: "text", text: err.message }],
+          },
+          secReceipt
+        );
+      }
       if (LOCKED_SESSION_POSIX_RE.test(String(err?.message || ""))) {
         this.#screenLockedBackoff = true;
         return {
@@ -3108,6 +3513,127 @@ export class ComputerUseBrokerServer {
         this.webAdapter.broadcastState(null);
       }
     }
+  }
+
+  async #readWindowObservation(
+    target,
+    { maxNodes = 800, maxObservations = 500, budgetMs = 450, signal = null } = {}
+  ) {
+    if (signal?.aborted) return null;
+    const pid = Number(target?.pid || 0);
+    const windowId = Number(target?.windowId || target?.wid || 0);
+    if (
+      !this.axBridge ||
+      this.axBridge.enabled === false ||
+      typeof this.axBridge.observeWindow !== "function"
+    ) {
+      return null;
+    }
+    if (!(pid > 0) || !(windowId > 0)) {
+      return normalizeWindowObservation(
+        {
+          target: {
+            bundleId: target?.bundleId || null,
+            pid: pid > 0 ? pid : null,
+            processToken: target?.processToken || null,
+            windowId: windowId > 0 ? windowId : null,
+          },
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: false,
+          elements_complete: false,
+          observations_truncated: false,
+          elements: [],
+          incompleteReasons: [pid > 0 ? "window_mismatch" : "process_changed"],
+        },
+        target
+      );
+    }
+    const raw = await this.axBridge
+      .observeWindow({
+        pid,
+        processToken: target?.processToken || null,
+        wid: windowId,
+        bundleId: target?.bundleId || null,
+        maxNodes,
+        maxObservations,
+        budgetMs,
+      })
+      .catch(() => null);
+    if (!raw || typeof raw !== "object") {
+      return normalizeWindowObservation(
+        {
+          target,
+          source: "native_ax",
+          sourceTrusted: false,
+          walk_complete: false,
+          elements_complete: false,
+          observations_truncated: false,
+          elements: [],
+          incompleteReasons: ["ax_read_error"],
+        },
+        target
+      );
+    }
+    return normalizeWindowObservation(raw, target);
+  }
+
+  /**
+   * Read a single `WindowObservation` inside `#runSerializedAction` so multi-sample REPL verifiers
+   * yield the serial queue cleanly between polling gaps.
+   */
+  async sampleWindowObservation({
+    app,
+    windowId = null,
+    expectedTarget = null,
+    budgetMs = 450,
+    signal = null,
+    operation = null,
+  } = {}) {
+    return this.#runSerializedAction(async () => {
+      if (operation) {
+        this.takeoverController.assertMayDispatch(operation, { isRead: true });
+      }
+      if (signal?.aborted) {
+        return null;
+      }
+      const meta = app ? this.registry.getMeta(app) : null;
+      let pid = Number(expectedTarget?.pid || meta?.pid || 0) || null;
+      let bundleId = expectedTarget?.bundleId || meta?.bundleId || null;
+      let processToken = expectedTarget?.processToken || meta?.processToken || null;
+      if ((!pid || !processToken) && app && typeof this.runningAppIdentityFn === "function") {
+        const ident = await this.runningAppIdentityFn(app, { axBridge: this.axBridge }).catch(
+          () => null
+        );
+        if (ident?.pid > 0) {
+          pid = pid || ident.pid;
+          bundleId = bundleId || ident.bundleId || null;
+          processToken = processToken || ident.processToken || null;
+        }
+      }
+      let targetWid = Number(expectedTarget?.windowId || windowId || meta?.windowId || 0) || null;
+      if (!(targetWid > 0) && pid > 0) {
+        const focusObs = await this.registry
+          .captureWindowObservation(app, {
+            pid,
+            desktopHelperClient: this.desktopHelperClient,
+            preferredTitle: meta?.windowTitle || "",
+          })
+          .catch(() => null);
+        if (Number(focusObs?.wid) > 0) {
+          targetWid = Number(focusObs.wid);
+        }
+      }
+      return this.#readWindowObservation(
+        {
+          bundleId,
+          pid,
+          processToken,
+          windowId: targetWid,
+        },
+        { budgetMs, signal }
+      );
+    });
   }
 
   async #tryCaptureHelperWindowJpeg({
@@ -3871,6 +4397,17 @@ export class ComputerUseBrokerServer {
         operation: uiOp,
         previewScope: cleanScope,
       };
+      const keyboardCallOpts = validatedGeom?.windowId > 0
+        ? {
+            ...uiCallOpts,
+            windowDelivery: {
+              pinned: true,
+              windowId: validatedGeom.windowId,
+              requiredWindowId: validatedGeom.windowId,
+              processToken: validatedGeom.processToken || null,
+            },
+          }
+        : uiCallOpts;
       if (data.kind === "click") {
         const normX = Number(data.normX);
         const normY = Number(data.normY);
@@ -3918,13 +4455,21 @@ export class ComputerUseBrokerServer {
                   route: "window_post",
                   pid: activeGeom.pid,
                   windowId: activeGeom.windowId,
+                  pinned: Boolean(viewState.pinnedWindowId > 0),
+                  requiredWindowId:
+                    viewState.pinnedWindowId > 0
+                      ? viewState.pinnedWindowId
+                      : activeGeom.windowId > 0
+                        ? activeGeom.windowId
+                        : null,
                   windowBoundsPt: activeGeom.windowBoundsPt,
                   expectedWindowSize: {
                     width: activeGeom.windowBoundsPt.width,
                     height: activeGeom.windowBoundsPt.height,
                   },
                   localPoint: { x: winPt.x, y: winPt.y },
-                  allowAppPostFallback: activeGeom.allowAppPostFallback,
+                  allowAppPostFallback:
+                    viewState.pinnedWindowId > 0 ? false : activeGeom.allowAppPostFallback,
                   normX,
                   normY,
                   targetKey: activeGeom.targetKey,
@@ -3933,6 +4478,10 @@ export class ComputerUseBrokerServer {
             );
             return {
               ok: !callRes?.isError,
+              ...(callRes?.code ? { code: callRes.code } : {}),
+              ...(callRes?.fatal ? { fatal: true } : {}),
+              ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+              ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
               error: callRes?.isError ? extractResultText(callRes) : null,
               state: this.webAdapter.publicState(cleanScope),
             };
@@ -4014,6 +4563,13 @@ export class ComputerUseBrokerServer {
                   route: "ocu_pixel",
                   localPoint: { x: winPt.x, y: winPt.y },
                   windowId: geomForPixel.windowId,
+                  pinned: Boolean(viewState.pinnedWindowId > 0),
+                  requiredWindowId:
+                    viewState.pinnedWindowId > 0
+                      ? viewState.pinnedWindowId
+                      : geomForPixel.windowId > 0
+                        ? geomForPixel.windowId
+                        : null,
                   windowBoundsPt: geomForPixel.windowBoundsPt,
                   normX,
                   normY,
@@ -4023,6 +4579,10 @@ export class ComputerUseBrokerServer {
             );
             return {
               ok: !callRes?.isError,
+              ...(callRes?.code ? { code: callRes.code } : {}),
+              ...(callRes?.fatal ? { fatal: true } : {}),
+              ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+              ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
               error: callRes?.isError ? extractResultText(callRes) : null,
               state: this.webAdapter.publicState(cleanScope),
             };
@@ -4084,11 +4644,16 @@ export class ComputerUseBrokerServer {
           },
           uiCallOpts
         );
-        return {
+        const formatUiCallResult = (callRes, includeState = false) => ({
           ok: !callRes?.isError,
+          ...(callRes?.code ? { code: callRes.code } : {}),
+          ...(callRes?.fatal ? { fatal: true } : {}),
+          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
           error: callRes?.isError ? extractResultText(callRes) : null,
-          state: this.webAdapter.publicState(cleanScope),
-        };
+          ...(includeState ? { state: this.webAdapter.publicState(cleanScope) } : {}),
+        });
+        return formatUiCallResult(callRes, true);
       }
 
       if (data.kind === "scroll") {
@@ -4114,14 +4679,26 @@ export class ComputerUseBrokerServer {
                 route: "window_post",
                 pid: activeGeom.pid,
                 windowId: activeGeom.windowId,
+                pinned: Boolean(viewState.pinnedWindowId > 0),
+                requiredWindowId:
+                  viewState.pinnedWindowId > 0
+                    ? viewState.pinnedWindowId
+                    : activeGeom.windowId > 0
+                      ? activeGeom.windowId
+                      : null,
                 windowBoundsPt: activeGeom.windowBoundsPt,
                 localPoint: scrollWinPt ? { x: scrollWinPt.x, y: scrollWinPt.y } : null,
-                allowAppPostFallback: activeGeom.allowAppPostFallback,
+                allowAppPostFallback:
+                  viewState.pinnedWindowId > 0 ? false : activeGeom.allowAppPostFallback,
               },
             }
           );
           return {
             ok: !callRes?.isError,
+            ...(callRes?.code ? { code: callRes.code } : {}),
+            ...(callRes?.fatal ? { fatal: true } : {}),
+            ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+            ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
             error: callRes?.isError ? extractResultText(callRes) : null,
             state: this.webAdapter.publicState(cleanScope),
           };
@@ -4159,6 +4736,10 @@ export class ComputerUseBrokerServer {
         );
         return {
           ok: !callRes?.isError,
+          ...(callRes?.code ? { code: callRes.code } : {}),
+          ...(callRes?.fatal ? { fatal: true } : {}),
+          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
           error: callRes?.isError ? extractResultText(callRes) : null,
         };
       }
@@ -4168,10 +4749,14 @@ export class ComputerUseBrokerServer {
         const callRes = await this.#executeToolCallUnlocked(
           "type_text",
           { app, text: String(data.text || "") },
-          uiCallOpts
+          keyboardCallOpts
         );
         return {
           ok: !callRes?.isError,
+          ...(callRes?.code ? { code: callRes.code } : {}),
+          ...(callRes?.fatal ? { fatal: true } : {}),
+          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
           error: callRes?.isError ? extractResultText(callRes) : null,
         };
       }
@@ -4181,10 +4766,14 @@ export class ComputerUseBrokerServer {
         const callRes = await this.#executeToolCallUnlocked(
           "press_key",
           { app, key: String(data.key || "") },
-          uiCallOpts
+          keyboardCallOpts
         );
         return {
           ok: !callRes?.isError,
+          ...(callRes?.code ? { code: callRes.code } : {}),
+          ...(callRes?.fatal ? { fatal: true } : {}),
+          ...(callRes?.deliveryState ? { deliveryState: callRes.deliveryState } : {}),
+          ...(callRes?.securityPrompt ? { securityPrompt: callRes.securityPrompt } : {}),
           error: callRes?.isError ? extractResultText(callRes) : null,
         };
       }
@@ -4210,6 +4799,7 @@ export class ComputerUseBrokerServer {
       resolvedQueryApp = null,
       updateActiveSnapshot = true,
       previewScope = null,
+      wakeSkippedReason = null,
     } = {}
   ) {
     let res = rawRes;
@@ -4287,7 +4877,10 @@ export class ComputerUseBrokerServer {
               }
             }
           }
-          if (merged.snapshotId || redactedAny) {
+          if (wakeSkippedReason) {
+            parsed.renderer_wake_skipped = wakeSkippedReason;
+          }
+          if (merged.snapshotId || redactedAny || wakeSkippedReason) {
             const newContent = res.content.map((item) => ({ ...item }));
             const txtIdx = newContent.findIndex((c) => c?.type === "text");
             if (txtIdx >= 0) {
@@ -4333,51 +4926,77 @@ export class ComputerUseBrokerServer {
             if (
               (tool.name === "get_app_state" || tool.name === "query") &&
               tool.inputSchema?.properties &&
-              !tool.inputSchema.properties.allow_launch
+              (!tool.inputSchema.properties.allow_launch || !tool.inputSchema.properties.allow_renderer_wake)
             ) {
               nextSchema = {
                 ...tool.inputSchema,
                 properties: {
                   ...tool.inputSchema.properties,
-                  allow_launch: {
-                    type: "boolean",
-                    default: false,
-                    description:
-                      tool.name === "query"
-                        ? "Launch the target app in the background if it is not running. Defaults to false (only queries already-running apps)."
-                        : "Launch the target app in the background if it is not running. Defaults to false (read-only observation).",
-                  },
+                  ...(tool.inputSchema.properties.allow_launch
+                    ? {}
+                    : {
+                        allow_launch: {
+                          type: "boolean",
+                          default: false,
+                          description:
+                            tool.name === "query"
+                              ? "Launch the target app in the background if it is not running. Defaults to false (only queries already-running apps)."
+                              : "Launch the target app in the background if it is not running. Defaults to false (read-only observation).",
+                        },
+                      }),
+                  ...(tool.inputSchema.properties.allow_renderer_wake
+                    ? {}
+                    : {
+                        allow_renderer_wake: {
+                          type: "boolean",
+                          default: true,
+                          description:
+                            tool.name === "query"
+                              ? "Allow one-time AXManualAccessibility wake per process generation for Chromium/Electron apps. Pass false for strictly read-only queries."
+                              : "Allow one-time AXManualAccessibility wake per process generation for Chromium/Electron apps. Pass false for strictly read-only observation.",
+                        },
+                      }),
                 },
               };
             } else if (
               tool.name === "click" &&
               Array.isArray(tool.inputSchema?.properties?.click_method?.enum) &&
-              !tool.inputSchema.properties.click_method.enum.includes("window_post")
+              (!tool.inputSchema.properties.click_method.enum.includes("window_post") ||
+                tool.inputSchema.properties.click_method.enum.includes("global"))
             ) {
               const cm = tool.inputSchema.properties.click_method;
+              const filtered = cm.enum.filter((v) => v !== "global");
+              const nextEnum = filtered.includes("window_post")
+                ? filtered
+                : [...filtered, "window_post"];
               nextSchema = {
                 ...tool.inputSchema,
                 properties: {
                   ...tool.inputSchema.properties,
                   click_method: {
                     ...cm,
-                    enum: [...cm.enum, "window_post"],
+                    enum: nextEnum,
                   },
                 },
               };
             } else if (
               (tool.name === "press_key" || tool.name === "type_text") &&
               Array.isArray(tool.inputSchema?.properties?.key_method?.enum) &&
-              !tool.inputSchema.properties.key_method.enum.includes("window_key")
+              (!tool.inputSchema.properties.key_method.enum.includes("window_key") ||
+                tool.inputSchema.properties.key_method.enum.includes("global"))
             ) {
               const km = tool.inputSchema.properties.key_method;
+              const filtered = km.enum.filter((v) => v !== "global");
+              const nextEnum = filtered.includes("window_key")
+                ? filtered
+                : [...filtered, "window_key"];
               nextSchema = {
                 ...tool.inputSchema,
                 properties: {
                   ...tool.inputSchema.properties,
                   key_method: {
                     ...km,
-                    enum: [...km.enum, "window_key"],
+                    enum: nextEnum,
                   },
                 },
               };
@@ -4434,6 +5053,33 @@ export class ComputerUseBrokerServer {
                 },
               },
               timeout_ms: { type: "integer", minimum: 40, maximum: 25000 },
+            },
+          },
+        });
+      }
+      if (!tools.some((t) => t?.name === "invoke_menu")) {
+        tools.push({
+          name: "invoke_menu",
+          description:
+            "Invoke a native macOS menu bar item in the target app's focused window via live AXPress without opening menus, raising windows, or falling back to hotkeys.",
+          inputSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["app", "window_id", "path"],
+            properties: {
+              app: { type: "string", description: "Target application name or bundle ID." },
+              window_id: {
+                type: "integer",
+                minimum: 1,
+                description: "Target CGWindowNumber; must match the app's live AXFocusedWindow.",
+              },
+              path: {
+                type: "array",
+                minItems: 2,
+                maxItems: 6,
+                items: { type: "string", minLength: 1 },
+                description: "Exact menu path segments from menu bar down to the AXMenuItem leaf.",
+              },
             },
           },
         });

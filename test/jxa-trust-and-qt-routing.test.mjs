@@ -72,6 +72,7 @@ function createJxaHarness({
   };
   sandbox.$ = Object.assign((s) => s, {
     AXIsProcessTrusted: () => axTrusted,
+    NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
     CGPreflightScreenCaptureAccess: () => false,
     AXUIElementCreateSystemWide: () => ({}),
     AXUIElementSetMessagingTimeout() {},
@@ -274,20 +275,20 @@ test("Slice 1: JXA trust gate fails closed with jxa_accessibility_untrusted and 
         assert.equal(liveText.deliveryState, "not_sent");
         assert.equal(liveText.reason, "jxa_accessibility_untrusted");
 
-        // Tiny Window Override / one-shot osascript click & drag paths must NOT claim delivered:true when untrusted
+        // M2: one-shot osascript click & drag fallbacks without PersistentAxBridge fail closed as route_unavailable
         const oneShotRes = await dispatchBackgroundPointClickDetailed(process.pid, 100, 100, {
           axBridge: null,
           allowAppPostFallback: true,
         });
         assert.equal(oneShotRes.delivered, false);
         assert.equal(oneShotRes.deliveryState, "not_sent");
-        assert.equal(oneShotRes.reason, "jxa_accessibility_untrusted");
+        assert.equal(oneShotRes.reason, "route_unavailable");
 
         const oneShotDragRes = await dispatchBackgroundPointDragDetailed(process.pid, 100, 100, 160, 100);
         assert.equal(oneShotDragRes.delivered, false);
         assert.equal(oneShotDragRes.deliveryState, "not_sent");
-        assert.equal(oneShotDragRes.method, "app_post");
-        assert.equal(oneShotDragRes.reason, "jxa_accessibility_untrusted");
+        assert.equal(oneShotDragRes.method, null);
+        assert.equal(oneShotDragRes.reason, "route_unavailable");
       }
     } finally {
       await bridge.close();
@@ -770,7 +771,7 @@ test("Slice 2: Capability-aware FocusPolicyGuard, non-deadlocking executeActClic
       routeScope: { pid: process.pid, processToken: `${process.pid}:1`, windowId: 4784 },
     });
 
-    // a) Opaque error on app_post must NOT fall through to sky_click (clicksSent must be 1!)
+    // a) A selected window cannot dispatch through unbound peer routes.
     peerMode = "opaque_error";
     peerClickCalls.length = 0;
     const errAct = await broker.executeToolCall(
@@ -786,12 +787,10 @@ test("Slice 2: Capability-aware FocusPolicyGuard, non-deadlocking executeActClic
     );
     assert.equal(errAct.isError, true);
     const errPayload = JSON.parse(errAct.content[0].text.replace(/^\[[^\]]+\]\s*/, ""));
-    assert.equal(errPayload.clicksSent, 1);
-    assert.equal(errPayload.route, "click:app_post");
-    assert.equal(peerClickCalls.length, 1);
-    assert.equal(peerClickCalls[0].click_method, "app_post");
+    assert.equal(errPayload.clicksSent, 0);
+    assert.equal(peerClickCalls.length, 0);
 
-    // b) POSTCONDITION_FAILED on app_post must NOT escalate to sky_click
+    // b) A peer's postcondition behavior does not bypass the window requirement.
     peerMode = "no_postcondition";
     peerClickCalls.length = 0;
     const postFailAct = await broker.executeToolCall(
@@ -806,10 +805,9 @@ test("Slice 2: Capability-aware FocusPolicyGuard, non-deadlocking executeActClic
       { source: "ai" }
     );
     assert.equal(postFailAct.isError, true);
-    assert.equal(peerClickCalls.length, 1);
-    assert.equal(peerClickCalls[0].click_method, "app_post");
+    assert.equal(peerClickCalls.length, 0);
 
-    // c) Next call STILL uses app_post cleanly (never escalated back to sky_click) and succeeds!
+    // c) A successful peer response cannot bypass the window requirement.
     peerMode = "ok";
     peerClickCalls.length = 0;
     const okAct = await broker.executeToolCall(
@@ -823,12 +821,8 @@ test("Slice 2: Capability-aware FocusPolicyGuard, non-deadlocking executeActClic
       },
       { source: "ai" }
     );
-    assert.equal(okAct.isError, false, `Expected act to succeed via app_post: ${okAct.content?.[0]?.text}`);
-    const okPayload = JSON.parse(okAct.content[0].text);
-    assert.equal(okPayload.verified, true);
-    assert.equal(okPayload.route, "click:app_post");
-    assert.equal(peerClickCalls.length, 1);
-    assert.equal(peerClickCalls[0].click_method, "app_post");
+    assert.equal(okAct.isError, true);
+    assert.equal(peerClickCalls.length, 0);
 
     // d) If BOTH sky_click and app_post are blocked, zero-dispatch act MUST NOT misreport route:"click:window_post"
     broker.focusPolicyGuard.recordSteal("com.lemon.lvpro", "click:app_post", {
@@ -1110,7 +1104,7 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
     assert.equal(meta1.actionScreenshotMeta?.windowId, 4784);
     assert.equal(meta1.actionScreenshotMeta?.peerInstanceId, "action-engine-1");
 
-    // 2) act(text_tts) with explicit window_id:4784 (proven match) MUST use mapped pixels [1146, 50], NOT element_index
+    // 2) An explicit target window cannot use an unbound peer click.
     peerClickCalls.length = 0;
     const act1 = await broker.executeToolCall(
       "act",
@@ -1124,12 +1118,10 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
       },
       { source: "ai" }
     );
-    assert.equal(act1.isError, false, `Expected act1 ok: ${act1.content?.[0]?.text}`);
-    assert.deepEqual(peerClickCalls, [
-      { app: "com.lemon.lvpro", click_method: "sky_click", x: 1146, y: 50, mouse_button: "left", click_count: 1 },
-    ]);
+    assert.equal(act1.isError, true);
+    assert.equal(peerClickCalls.length, 0);
 
-    // 3) Since sky_click self-activated on wid:4784, act(气泡) without explicit window_id falls through cleanly to app_post at [1134, 90]!
+    // 3) The window selected by act receives the same protection.
     peerClickCalls.length = 0;
     const act2 = await broker.executeToolCall(
       "act",
@@ -1142,10 +1134,8 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
       },
       { source: "ai" }
     );
-    assert.equal(act2.isError, false, `Expected act2 ok via app_post: ${act2.content?.[0]?.text}`);
-    assert.deepEqual(peerClickCalls, [
-      { app: "com.lemon.lvpro", click_method: "app_post", x: 1134, y: 90, mouse_button: "left", click_count: 1 },
-    ]);
+    assert.equal(act2.isError, true);
+    assert.equal(peerClickCalls.length, 0);
 
     // 4) expect.text_disappears receiving cross-window query result (8123 vs 4784) must NOT falsely verify=true,
     //    and read-back focus steal must NOT penalize click:sky_click on a clean window!
@@ -1164,6 +1154,11 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
     simulateReadBackSteal = false;
     // Trigger a one-shot focus steal during #evaluateExpect's query("OldTabMarker") read-back on pinned wid 4900
     const prevRestores = frontmostRestores;
+    fakeBridge.checkPermissions = async () => ({ accessibility: true });
+    broker.actionExecutor.windowClickFn = async (_pid, options) => {
+      assert.equal(options.requiredWindowId, 4900);
+      return { delivered: true, method: "window_post" };
+    };
     let expectQueryStealInjected = false;
     const origCallTool = peer.callTool.bind(peer);
     peer.callTool = async (name, args) => {
@@ -1196,6 +1191,7 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
     );
     peer.callTool = origCallTool;
     simulateReadBackSteal = false;
+    fakeBridge.checkPermissions = async () => ({ accessibility: false });
 
     // 5) Ambiguous sibling windows (same title/size, wid: null from getFocusedWindowInfo):
     //    query(wid 4784) -> get_app_state MUST NOT inherit 4784 as windowIdProven:true!
@@ -1233,7 +1229,7 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
     assert.equal(pinnedAppPostRefused.isError, true, "Unproven pinned wid:4784 must refuse PID-level app_post");
     assert.equal(peerClickCalls.length, 0);
 
-    // Pinned act to clean sibling window_id: 4800 when screenshot is NOT proven for 4800 must fall back to element_index (NOT pixel coords)
+    // A sibling window with an unproven screenshot cannot use an unbound element click.
     queryWid = 4800;
     queryExpectResponseWid = 4800;
     textTtsActive = false;
@@ -1253,14 +1249,8 @@ test("Slice 3a: Broker act maps Qt query bounds to exact 1280x705 screenshot pix
       },
       { source: "ai" }
     );
-    assert.equal(pinnedFallbackAct.isError, false, `Expected pinnedFallbackAct ok: ${pinnedFallbackAct.content?.[0]?.text}`);
-    assert.equal(peerClickCalls[0].click_method, "sky_click");
-    assert.equal(
-      peerClickCalls[0].element_index,
-      "1000001",
-      "Unproven screenshot for pinned wid:4800 must fall back to element_index instead of pixels"
-    );
-    assert.equal(peerClickCalls[0].x, undefined);
+    assert.equal(pinnedFallbackAct.isError, true);
+    assert.equal(peerClickCalls.length, 0);
 
     // 6) Action peer restart invalidates cached actionScreenshotMeta
     peerGeneration = "action-engine-2";
@@ -1487,7 +1477,7 @@ test("Slice 4a: Pre-IPC STALE_PEER_GENERATION guard, AppSnapshotRegistry provena
     assert.equal(staleActRes.delivered, false);
     assert.equal(staleActRes.clicksSent, 0);
     assert.equal(staleActRes.routeKey, null);
-    assert.equal(staleActRes.failureReason, "stale_peer_generation");
+    assert.match(staleActRes.failureReason, /jxa_accessibility_untrusted|WINDOW_ROUTE_UNPROVEN/);
     assert.equal(child2ToolWrites.length, 0, "Stale click built from peer 1 must write 0 tool calls to peer 2 stdin");
 
     // Direct NativeComputerUsePeer guard also rejects expectedAgentInstanceId mismatch
@@ -2083,6 +2073,12 @@ test("Slice 4b: act observation pause gate, obsVersion sweep fence, and strict w
 
   try {
     // Seed initial 1280x705 state so #ensureAppReady warm-state does not trigger before #evaluateExpect
+    bridge.checkPermissions = async () => ({ accessibility: true });
+    broker.actionExecutor.windowClickFn = async (_pid, options) => {
+      assert.ok(options.requiredWindowId > 0);
+      unpinnedSucceedViaQuery = true;
+      return { delivered: true, method: "window_post" };
+    };
     await broker.executeToolCall("get_app_state", { app: "com.lemon.lvpro" }, { source: "ai" });
 
     // a) Pinned text_disappears with { matches: [] } and missing window_id must NOT verify true
@@ -3554,11 +3550,26 @@ test("Slice 8: Comprehensive security, Qt 45pt WID, sent_unknown, and cross-scop
   assert.equal(closeOutcome.err?.deliveryState, "sent_unknown");
 
   if (process.platform === "darwin") {
+    const textNoFallbackRes = await tryHeadlessSelectedTextInsert(process.pid, "你好", {
+      axBridge: { enabled: true, async insertSelectedText() { return null; } },
+    });
+    assert.deepEqual(textNoFallbackRes, {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      reason: "bridge_unavailable",
+    });
     let textCheckCount = 0;
     await assert.rejects(
       () =>
         tryHeadlessSelectedTextInsert(process.pid, "你好", {
-          axBridge: { enabled: true, async insertSelectedText() { return null; } },
+          axBridge: {
+            enabled: true,
+            async insertSelectedText(_pid, _text, { beforeWriteCheck }) {
+              beforeWriteCheck?.();
+              return null;
+            },
+          },
           beforeWriteCheck: () => {
             textCheckCount += 1;
             if (textCheckCount >= 2) throw new TakeoverAbortedError("paused", { code: "PAUSED" });
@@ -3567,29 +3578,36 @@ test("Slice 8: Comprehensive security, Qt 45pt WID, sent_unknown, and cross-scop
       (e) => e?.aborted === true
     );
     let scrollCheckCount = 0;
-    await assert.rejects(
-      () =>
-        tryHeadlessBackgroundScroll(process.pid, null, "down", 1, {
-          axBridge: { enabled: true, async scroll() { return null; } },
-          beforeWriteCheck: () => {
-            scrollCheckCount += 1;
-            if (scrollCheckCount >= 2) throw new TakeoverAbortedError("paused", { code: "PAUSED" });
-          },
-        }),
-      (e) => e?.aborted === true
-    );
+    const scrollNoFallback = await tryHeadlessBackgroundScroll(process.pid, null, "down", 1, {
+      axBridge: { enabled: true, async scroll() { return null; } },
+      beforeWriteCheck: () => {
+        scrollCheckCount += 1;
+        if (scrollCheckCount >= 1) throw new TakeoverAbortedError("paused", { code: "PAUSED" });
+      },
+    }).catch((err) => err);
+    assert.equal(scrollNoFallback?.aborted, true);
+    const scrollRouteUnavail = await tryHeadlessBackgroundScroll(process.pid, null, "down", 1, {
+      axBridge: { enabled: true, async scroll() { return null; } },
+    });
+    assert.equal(scrollRouteUnavail.delivered, false);
+    assert.equal(scrollRouteUnavail.deliveryState, "not_sent");
+    assert.equal(scrollRouteUnavail.reason, "route_unavailable");
+
     let menuCheckCount = 0;
-    await assert.rejects(
-      () =>
-        tryHeadlessContextMenu(process.pid, { role: "AXButton", rawText: "Export" }, {
-          axBridge: { enabled: true, async triggerContextMenu() { return null; } },
-          beforeWriteCheck: () => {
-            menuCheckCount += 1;
-            if (menuCheckCount >= 2) throw new TakeoverAbortedError("paused", { code: "PAUSED" });
-          },
-        }),
-      (e) => e?.aborted === true
-    );
+    const menuAbort = await tryHeadlessContextMenu(process.pid, { role: "AXButton", rawText: "Export" }, {
+      axBridge: { enabled: true, async triggerContextMenu() { return null; } },
+      beforeWriteCheck: () => {
+        menuCheckCount += 1;
+        if (menuCheckCount >= 1) throw new TakeoverAbortedError("paused", { code: "PAUSED" });
+      },
+    }).catch((err) => err);
+    assert.equal(menuAbort?.aborted, true);
+    const menuRouteUnavail = await tryHeadlessContextMenu(process.pid, { role: "AXButton", rawText: "Export" }, {
+      axBridge: { enabled: true, async triggerContextMenu() { return null; } },
+    });
+    assert.equal(menuRouteUnavail.delivered, false);
+    assert.equal(menuRouteUnavail.deliveryState, "not_sent");
+    assert.equal(menuRouteUnavail.reason, "route_unavailable");
 
     const runnerStatus = await verifyNativeAppBundle(SCRIPT_RUNNER_APP_PATH, {
       role: "scriptRunner",

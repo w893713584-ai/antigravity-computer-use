@@ -308,7 +308,7 @@ export class TakeoverController {
         pauseEpoch: this.#pauseEpoch,
       });
     }
-    if (isAi && isMutating && this.paused) {
+    if (isAi && isMutating && !allowReadWhenPaused && this.paused) {
       throw new TakeoverAbortedError(
         "Computer Use 已被用户暂停（人类接管/暂停刹车）。请先停止自动操作，等待用户点击「继续」。",
         {
@@ -379,6 +379,7 @@ export class TakeoverController {
     if (nextTarget.routeKey) {
       operation.lastRouteKey = nextTarget.routeKey;
     }
+    operation.target = nextTarget;
     this.#activeTarget = nextTarget;
     this.#lastTarget = nextTarget;
     this.onTargetChanged?.(this.activeTarget);

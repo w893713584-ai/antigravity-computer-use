@@ -13,8 +13,8 @@ The system is built across **4 coordinated layers** centered around a single sha
 | Layer | Core Files / Directories | Responsibilities |
 | :--- | :--- | :--- |
 | **MCP Entry Points** | [`src/mcp-server.mjs`](./src/mcp-server.mjs)<br>[`src/mcp-repl-server.mjs`](./src/mcp-repl-server.mjs) | Exposes `computer-use` tools and `computer-use-js` (`js` / `js_reset`) persistent sandboxed REPL tools to Antigravity; attaches `[Computer Use 小窗](sidecar://computer-use-preview/)` once on the first successful call. |
-| **Broker & Deep Modules** | [`src/broker-sidecar.mjs`](./src/broker-sidecar.mjs)<br>[`src/action-executor.mjs`](./src/action-executor.mjs)<br>[`src/act-executor.mjs`](./src/act-executor.mjs)<br>[`src/focus-policy-guard.mjs`](./src/focus-policy-guard.mjs)<br>[`src/app-snapshot-registry.mjs`](./src/app-snapshot-registry.mjs) | Unified AX snapshot & `@sN:index` ledger, window-scoped focus-steal guard (Route Scope), Pre-IPC human takeover write gate, Same-Window Proof coordinate contract, structured `Delivery Receipt`, and closed-loop read-back verification. |
-| **Native Bridge & Video Plane** | [`src/ax-bridge.mjs`](./src/ax-bridge.mjs)<br>[`native/DesktopHelper/`](./native/DesktopHelper/)<br>[`src/preview-stream.mjs`](./src/preview-stream.mjs)<br>[`src/sidecar-web.mjs`](./src/sidecar-web.mjs) | Resident JXA Accessibility hot bridge (`PersistentAxBridge`) + Swift `CUADesktopHelper.app` for `ScreenCaptureKit` + `VideoToolbox` H.264 streaming, strict AX-to-WID lookup, `CGEventTap` hardware takeover sensing, and the Sidecar web UI. |
+| **Broker & Deep Modules** | [`src/broker-sidecar.mjs`](./src/broker-sidecar.mjs)<br>[`src/action-executor.mjs`](./src/action-executor.mjs)<br>[`src/act-executor.mjs`](./src/act-executor.mjs)<br>[`src/focus-policy-guard.mjs`](./src/focus-policy-guard.mjs)<br>[`src/app-snapshot-registry.mjs`](./src/app-snapshot-registry.mjs)<br>[`src/security-prompt-guard.mjs`](./src/security-prompt-guard.mjs)<br>[`src/state-verifier.mjs`](./src/state-verifier.mjs)<br>[`src/action-receipt.mjs`](./src/action-receipt.mjs)<br>[`src/action-metrics.mjs`](./src/action-metrics.mjs) | Unified AX snapshot & `@sN:index` ledger, window-scoped focus-steal guard (Route Scope), dual-channel security-prompt guard, Pre-IPC human takeover write gate, Same-Window Proof coordinate contract, unified `ActionReceipt` (`structuredContent` v1), completeness-aware `StateVerifier`, and privacy-safe `actionMetricsV1`. |
+| **Native Bridge & Video Plane** | [`src/ax-bridge.mjs`](./src/ax-bridge.mjs)<br>[`native/DesktopHelper/`](./native/DesktopHelper/)<br>[`src/preview-stream.mjs`](./src/preview-stream.mjs)<br>[`src/sidecar-web-adapter.mjs`](./src/sidecar-web-adapter.mjs) | Resident JXA Accessibility hot bridge (`PersistentAxBridge`) + Swift `CUADesktopHelper.app` for `ScreenCaptureKit` + `VideoToolbox` H.264 streaming, strict AX-to-WID lookup, live macOS prompt scanning (`SecurityPromptMonitor`), `CGEventTap` hardware takeover sensing, and the Sidecar web UI. |
 | **Sandbox & Packaging** | [`native/ScriptRunner/`](./native/ScriptRunner/)<br>[`scripts/`](./scripts/) | `CUAScriptRunner.app` (default-deny macOS Seatbelt profile + JIT/WASM/`eval`-disabled JSC VM with vendored `acorn`); native build (`build:native`), Antigravity live installer (`install-agy`), and share-bundle packager (`pack-share`). |
 
 ---
@@ -112,8 +112,8 @@ Grant permissions as needed (missing permissions degrade individual features gra
   - Interact directly inside the live view (left/right click, double-click, scroll, type text, send hotkeys).
   - **Emergency Stop**: Press `Control + Option + Escape` globally at any time to freeze and cancel AI writes before native dispatch.
 - **MCP Tool Reference**:
-  - `computer-use`: `list_apps`, `get_app_state`, `query`, `click`, `drag`, `scroll`, `type_text`, `press_key`, `set_value`, `select_text`, `perform_secondary_action`, `act`.
-  - `computer-use-js`: `js` (sandboxed persistent REPL exposing `cua.getApp`, `app.getAXState`, `app.query`, `app.act`, `app.click`, `app.typeText`, `app.pressKey`, `app.scroll`, `app.setValue`, etc., returning `{ ok, delivery, route, executedRoute, requestedRoute }`) and `js_reset`.
+  - `computer-use`: `list_apps`, `get_app_state` (with `allow_renderer_wake` read/write gate), `query`, `click`, `drag`, `scroll`, `type_text`, `press_key`, `set_value`, `select_text`, `perform_secondary_action`, `act`, `invoke_menu` (narrow focused-window `AXMenuBar` `AXPress` invocation).
+  - `computer-use-js`: `js` (sandboxed persistent REPL exposing `cua.getApp`, `app.getAXState`, `app.query`, `app.verifyState`, `app.act`, `app.click`, `app.typeText`, `app.pressKey`, `app.scroll`, `app.setValue`, etc., returning `ActionReceipt` / `structuredContent` and safe read-only recovery hints) and `js_reset`.
 
 ```js
 // Example using computer-use-js (`js` tool)
@@ -142,7 +142,7 @@ npm run uninstall-agy
 
 ## 5. Repository Structure & Documentation
 
-- [`src/`](./src/) — Broker server, MCP & sandboxed REPL servers, `FocusPolicyGuard`, `AppSnapshotRegistry`, `BackgroundActionExecutor`, `AtomicActExecutor`, `TakeoverController`, `PersistentAxBridge`, `PreviewStreamManager`, WebSocket hub, and Sidecar UI
+- [`src/`](./src/) — Broker server, MCP & sandboxed REPL servers, `FocusPolicyGuard`, `AppSnapshotRegistry`, `SecurityPromptGuard`, `StateVerifier`, `ActionReceipt`, `ActionMetricsRegistry`, `BackgroundActionExecutor`, `AtomicActExecutor`, `TakeoverController`, `PersistentAxBridge`, `PreviewStreamManager`, WebSocket hub, and Sidecar UI
 - [`native/DesktopHelper/`](./native/DesktopHelper/) — Swift helper for ScreenCaptureKit capture, VideoToolbox H.264 encoding, window inventory, and `CGEventTap` input sensing
 - [`native/ScriptRunner/`](./native/ScriptRunner/) — Swift/C Seatbelt + JavaScriptCore sandbox runner (with vendored `acorn`)
 - [`scripts/`](./scripts/) — Native build (`build-native.mjs`), installer/uninstaller, and share-bundle packager (`pack-share.mjs`)

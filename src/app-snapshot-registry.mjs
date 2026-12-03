@@ -89,6 +89,187 @@ export function areWindowTitlesConsistent(expectedTitle, observedTitle, appDispl
 /**
  * Derive a `{ pid, processToken, windowId }` route scope from cached snapshot/meta records.
  */
+export const OBSERVATION_INCOMPLETE_REASONS = Object.freeze([
+  "node_limit",
+  "time_limit",
+  "row_limit",
+  "byte_limit",
+  "ax_read_error",
+  "window_mismatch",
+  "process_changed",
+  "unrealized_content",
+  "untrusted_source",
+]);
+
+const OBSERVATION_REASON_SET = new Set(OBSERVATION_INCOMPLETE_REASONS);
+
+function normalizeObservationTarget(rawTarget, fallbackTarget = null) {
+  const src = rawTarget && typeof rawTarget === "object" ? rawTarget : {};
+  const fb = fallbackTarget && typeof fallbackTarget === "object" ? fallbackTarget : {};
+  const rawPid = Number(src.pid ?? fb.pid ?? 0);
+  const rawWid = Number(src.windowId ?? src.wid ?? fb.windowId ?? fb.wid ?? 0);
+  const rawBundle =
+    typeof (src.bundleId ?? fb.bundleId) === "string" ? (src.bundleId ?? fb.bundleId).trim() : "";
+  const rawToken =
+    typeof (src.processToken ?? fb.processToken) === "string"
+      ? (src.processToken ?? fb.processToken).trim()
+      : "";
+  return {
+    bundleId: rawBundle ? rawBundle.slice(0, 200) : null,
+    pid: Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null,
+    processToken: rawToken ? rawToken.slice(0, 96) : null,
+    windowId: Number.isInteger(rawWid) && rawWid > 0 ? rawWid : null,
+  };
+}
+
+/**
+ * Validate and normalize a read-only `WindowObservation` without touching `SnapshotLedger`
+ * or minting any `@sN:index` action tokens.
+ */
+export function normalizeWindowObservation(rawObs, fallbackTarget = null) {
+  const obs = rawObs && typeof rawObs === "object" ? rawObs : {};
+  const target = normalizeObservationTarget(obs.target, fallbackTarget);
+  const reasons = [];
+  const seen = new Set();
+  if (Array.isArray(obs.incompleteReasons)) {
+    for (const r of obs.incompleteReasons) {
+      const key = typeof r === "string" ? r.trim() : "";
+      if (OBSERVATION_REASON_SET.has(key) && !seen.has(key)) {
+        seen.add(key);
+        reasons.push(key);
+      }
+    }
+  }
+  const hasObservations = Array.isArray(obs.observations);
+  const observations = hasObservations
+    ? obs.observations
+        .filter((row) => row && typeof row === "object")
+        .map((row) => {
+          const isSec = Boolean(row.redacted) || isSecureTextRole(row.role);
+          if (isSec) {
+            return {
+              kind: "redacted",
+              role: String(row.role || "AXSecureTextField"),
+              redacted: true,
+              ...(typeof row.title === "string" && row.title ? { title: row.title } : {}),
+              ...(typeof row.description === "string" && row.description
+                ? { description: row.description }
+                : {}),
+            };
+          }
+          return {
+            kind: typeof row.kind === "string" ? row.kind : "text",
+            role: String(row.role || "AXUnknown"),
+            ...(typeof row.text === "string" && row.text ? { text: row.text } : {}),
+            ...(typeof row.title === "string" && row.title ? { title: row.title } : {}),
+            ...(typeof row.description === "string" && row.description
+              ? { description: row.description }
+              : {}),
+            ...(typeof row.value === "string" ? { value: row.value } : {}),
+            ...(typeof row.identifier === "string" && row.identifier
+              ? { identifier: row.identifier }
+              : {}),
+            ...(row.windowId ? { windowId: Number(row.windowId) } : {}),
+            ...(row.virtualized ? { virtualized: true } : {}),
+          };
+        })
+    : undefined;
+
+  const elements = Array.isArray(obs.elements)
+    ? obs.elements
+        .filter((el) => el && typeof el === "object")
+        .map((el) => {
+          const isSec = Boolean(el.redacted) || isSecureTextRole(el.role);
+          const bounds = normalizeElementBounds(el.bounds);
+          return {
+            role: String(el.role || "AXUnknown"),
+            ...(isSec ? { redacted: true } : {}),
+            ...(typeof el.title === "string" && el.title ? { title: el.title } : {}),
+            ...(typeof el.description === "string" && el.description
+              ? { description: el.description }
+              : {}),
+            ...(!isSec && typeof el.value === "string" ? { value: el.value } : {}),
+            ...(typeof el.identifier === "string" && el.identifier
+              ? { identifier: el.identifier }
+              : {}),
+            ...(typeof el.enabled === "boolean" ? { enabled: el.enabled } : {}),
+            ...(bounds ? { bounds } : {}),
+          };
+        })
+    : [];
+
+  return {
+    target,
+    title: typeof obs.title === "string" && obs.title.length > 0 ? obs.title : null,
+    source: typeof obs.source === "string" && obs.source ? obs.source : "native_ax",
+    sourceTrusted: Boolean(obs.sourceTrusted) && !seen.has("untrusted_source"),
+    walk_complete: Boolean(obs.walk_complete),
+    elements_complete: Boolean(obs.elements_complete),
+    ...(observations !== undefined ? { observations } : {}),
+    observations_truncated: Boolean(obs.observations_truncated),
+    elements,
+    incompleteReasons: reasons,
+  };
+}
+
+/**
+ * Determine whether a normalized `WindowObservation` proves search-scope completeness
+ * (so an absent match can safely return satisfied/unsatisfied instead of `unknown`).
+ */
+export function evaluateWindowObservationCompleteness(obs, expectedTarget = null) {
+  const norm = normalizeWindowObservation(obs, expectedTarget);
+  if (!norm.sourceTrusted) {
+    return {
+      complete: false,
+      reason: norm.incompleteReasons[0] || "untrusted_source",
+      observation: norm,
+    };
+  }
+  if (expectedTarget) {
+    const expPid = Number(expectedTarget.pid || 0);
+    const expWid = Number(expectedTarget.windowId || expectedTarget.wid || 0);
+    const expTok = typeof expectedTarget.processToken === "string" ? expectedTarget.processToken : "";
+    const expBundle = typeof expectedTarget.bundleId === "string" ? expectedTarget.bundleId : "";
+    if (expPid > 0 && norm.target.pid && norm.target.pid !== expPid) {
+      return { complete: false, reason: "process_changed", observation: norm };
+    }
+    if (expTok && norm.target.processToken && norm.target.processToken !== expTok) {
+      return { complete: false, reason: "process_changed", observation: norm };
+    }
+    if (expBundle && norm.target.bundleId && norm.target.bundleId.toLowerCase() !== expBundle.toLowerCase()) {
+      return { complete: false, reason: "window_mismatch", observation: norm };
+    }
+    if (expWid > 0 && (!(norm.target.windowId > 0) || norm.target.windowId !== expWid)) {
+      return { complete: false, reason: "window_mismatch", observation: norm };
+    }
+  }
+  const hasBlockingReason = norm.incompleteReasons.length > 0;
+  const complete = Boolean(
+    norm.sourceTrusted &&
+      norm.walk_complete &&
+      norm.elements_complete &&
+      Array.isArray(norm.observations) &&
+      !norm.observations_truncated &&
+      !hasBlockingReason
+  );
+  return {
+    complete,
+    reason: complete
+      ? null
+      : norm.incompleteReasons[0] ||
+        (!norm.walk_complete
+          ? "walk_incomplete"
+          : !norm.elements_complete
+            ? "elements_incomplete"
+            : !Array.isArray(norm.observations)
+              ? "observations_missing"
+              : norm.observations_truncated
+                ? "row_limit"
+                : "incomplete"),
+    observation: norm,
+  };
+}
+
 export function buildRouteScopeFromMeta(meta, { snapshot = null, windowId = null } = {}) {
   const pid = Number(meta?.pid || snapshot?.pid || 0) || null;
   const processToken = meta?.processToken || snapshot?.processToken || null;
@@ -422,6 +603,7 @@ export class AppSnapshotRegistry {
   #processIdentityFn;
   #rendererAccessibilityFn;
   #onSnapshotIssued;
+  #onHotTargetChecked;
   #manualAxWokenByPid = new Map();
   #pendingSnapshotBind = null;
 
@@ -431,12 +613,14 @@ export class AppSnapshotRegistry {
     processIdentityFn = null,
     rendererAccessibilityFn = null,
     onSnapshotIssued = null,
+    onHotTargetChecked = null,
   } = {}) {
     this.#ledger = snapshotLedger;
     this.#axBridge = axBridge;
     this.#processIdentityFn = processIdentityFn;
     this.#rendererAccessibilityFn = rendererAccessibilityFn;
     this.#onSnapshotIssued = onSnapshotIssued;
+    this.#onHotTargetChecked = onHotTargetChecked;
   }
 
   get ledger() {
@@ -771,11 +955,21 @@ export class AppSnapshotRegistry {
     if (!Number.isInteger(pid) || pid <= 0 || typeof this.#rendererAccessibilityFn !== "function") {
       return { supported: false, changed: false, enabled: false };
     }
+    const validToken =
+      typeof processToken === "string" && processToken.trim().length > 0
+        ? processToken.trim()
+        : null;
+    if (!validToken) {
+      return {
+        supported: false,
+        changed: false,
+        enabled: false,
+        skipped: "missing_process_token",
+      };
+    }
     const prevToken = this.#manualAxWokenByPid.get(pid);
-    if (prevToken) {
-      if (!processToken || prevToken === processToken) {
-        return { supported: true, changed: false, enabled: true };
-      }
+    if (prevToken && prevToken === validToken) {
+      return { supported: true, changed: false, enabled: true };
     }
     if (typeof beforeWriteCheck === "function") {
       beforeWriteCheck();
@@ -784,7 +978,7 @@ export class AppSnapshotRegistry {
       const res = await this.#rendererAccessibilityFn(pid, { axBridge: this.#axBridge });
       if (res && typeof res === "object") {
         if ((res.supported && res.enabled) || res.definitive === true) {
-          this.#manualAxWokenByPid.set(pid, processToken || "pid-only");
+          this.#manualAxWokenByPid.set(pid, validToken);
         }
         return res;
       }
@@ -1076,6 +1270,10 @@ export class AppSnapshotRegistry {
       ) {
         // Unpinned ref when JXA did not retain/reach element (and window/app checks passed): allow dispatch
         liveCheck = { ok: true, skipped: liveCheck.skipped };
+      }
+
+      if (parsedRef.hasElementRef) {
+        this.#onHotTargetChecked?.(Boolean(liveCheck?.ok && !liveCheck?.skipped), liveCheck || null);
       }
 
       if (liveCheck && liveCheck.ok === false) {

@@ -8,7 +8,7 @@ import {
   AppSnapshotRegistry,
   areWindowTitlesConsistent,
 } from "../src/app-snapshot-registry.mjs";
-import { BRIDGE_JXA_SOURCE } from "../src/ax-bridge.mjs";
+import { BRIDGE_JXA_SOURCE, PersistentAxBridge } from "../src/ax-bridge.mjs";
 import { parseSnapshotMetadata } from "../src/background-policy.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
@@ -54,6 +54,7 @@ function createBridgeVm({
 
   sandbox.$ = Object.assign((s) => s, {
     AXIsProcessTrusted: () => axTrusted,
+    NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
     CGPreflightScreenCaptureAccess: () => true,
     AXUIElementCreateSystemWide: () => ({}),
     AXUIElementSetMessagingTimeout() {},
@@ -73,7 +74,15 @@ function createBridgeVm({
           out[0] = { count: wins.length, objectAtIndex: (i) => wins[i] };
           return 0;
         }
+        if (attr === "AXMenuBar" && el.menuBar) {
+          out[0] = el.menuBar;
+          return 0;
+        }
         return -25212;
+      }
+      if (attr === "AXEnabled" && typeof el.enabled === "boolean") {
+        out[0] = el.enabled;
+        return 0;
       }
       if (attr === "AXRole") {
         out[0] = el.kind === "win" ? "AXWindow" : el.role || "AXStaticText";
@@ -1539,4 +1548,125 @@ test("10. Bug #5 & shared browser suffix regex: non-Chromium explicit accessibil
   const appEl = vmTitle.sandbox.createAppElement(pid, 0.5);
   const picked = vmTitle.sandbox.selectTargetWindow(appEl, "饮食日记", 0);
   assert.equal(picked, wTarget);
+});
+
+test("M4 AXWebArea observation layering and JXA handleInvokeMenu safety & refusals in VM", async () => {
+  const pid = 4567;
+  const focusedWid = 701;
+  const win = { kind: "win", wid: focusedWid, role: "AXWindow", title: "Editor", bounds: { x: 0, y: 0, w: 900, h: 700 }, children: [] };
+  const webText = { kind: "el", role: "AXStaticText", title: "Web Body Text", winEl: win, children: [] };
+  const webBtn = { kind: "el", role: "AXButton", title: "Web Submit", winEl: win, children: [] };
+  const webArea = { kind: "el", role: "AXWebArea", title: "WebView", winEl: win, children: [webText, webBtn] };
+  const nativeBtn = { kind: "el", role: "AXButton", title: "Native Save", winEl: win, children: [] };
+  win.children = [nativeBtn, webArea];
+
+  const vmObs = createBridgeVm({
+    axWindows: { [pid]: [win] },
+    cgWindows: [{ kCGWindowOwnerPID: pid, kCGWindowNumber: focusedWid, kCGWindowLayer: 0, kCGWindowIsOnscreen: true, kCGWindowAlpha: 1, kCGWindowName: "Editor", kCGWindowBounds: { X: 0, Y: 0, Width: 900, Height: 700 } }],
+  });
+  vmObs.sandbox.resolveJxaPidIdentity = () => ({ alive: true, bundleId: "com.example.App", execName: "App", processToken: `${pid}:1` });
+  const obsRes = vmObs.sandbox.handleObserveWindow({ pid, wid: focusedWid, bundleId: "com.example.App" });
+  assert.equal(obsRes.sourceTrusted, true);
+  assert.equal(obsRes.walk_complete, true);
+  assert.equal(obsRes.observations.some((r) => r.kind === "web_text" && r.text === "Web Body Text"), true);
+  assert.equal(obsRes.observations.some((r) => r.kind === "control" && r.text === "Native Save"), true);
+  assert.equal(obsRes.elements.some((e) => e.title === "Web Submit" && e.webSurface === true), true);
+  assert.equal(obsRes.elements.some((e) => e.title === "Native Save" && e.webSurface !== true), true);
+
+  // JXA handleInvokeMenu tests: build menu hierarchy with unnamed AXMenu wrappers
+  let nextPerformCode = 0;
+  let pressedTitles = [];
+  const makeMenuFixture = ({ duplicateSave = false, leafEnabled = true, leafRole = "AXMenuItem", leafActions = ["AXPress"] } = {}) => {
+    const saveItem1 = { kind: "el", role: leafRole, title: "Save\u2026", enabled: leafEnabled, actions: leafActions };
+    const saveItem2 = { kind: "el", role: "AXMenuItem", title: "Save...", enabled: true, actions: ["AXPress"] };
+    const disabledItem = { kind: "el", role: "AXMenuItem", title: "DisabledAction", enabled: false, actions: ["AXPress"] };
+    const fileSubMenu = {
+      kind: "el",
+      role: "AXMenu",
+      title: "",
+      children: duplicateSave ? [saveItem1, saveItem2] : [saveItem1, disabledItem],
+    };
+    const fileBarItem = { kind: "el", role: "AXMenuBarItem", title: "File", enabled: true, children: [fileSubMenu] };
+    return { kind: "el", role: "AXMenuBar", title: "", children: [fileBarItem] };
+  };
+
+  let activeMenuBar = makeMenuFixture();
+  const vmMenu = createBridgeVm({
+    axWindows: { [pid]: [win] },
+    cgWindows: [{ kCGWindowOwnerPID: pid, kCGWindowNumber: focusedWid, kCGWindowLayer: 0, kCGWindowIsOnscreen: true, kCGWindowAlpha: 1, kCGWindowName: "Editor", kCGWindowBounds: { X: 0, Y: 0, Width: 900, Height: 700 } }],
+    onPerformAction: (el, action) => {
+      pressedTitles.push(`${el.title}:${action}`);
+      return nextPerformCode;
+    },
+  });
+  const origCreateApp = vmMenu.sandbox.$.AXUIElementCreateApplication;
+  vmMenu.sandbox.$.AXUIElementCreateApplication = (p) => {
+    const app = origCreateApp(p);
+    app.menuBar = activeMenuBar;
+    return app;
+  };
+  vmMenu.sandbox.resolveJxaPidIdentity = () => ({ alive: true, bundleId: "com.example.App", execName: "App", processToken: `${pid}:1` });
+  vmMenu.sandbox.evaluateJxaSecurityPromptGuard = () => ({ ok: true });
+
+  // 1. Happy path through unnamed AXMenu wrapper + ellipsis normalization ("Save..." matches "Save…")
+  const okMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
+  assert.equal(okMenu.delivered, true);
+  assert.equal(okMenu.route, "invoke_menu:ax_press");
+  assert.deepEqual(pressedTitles, ["Save\u2026:AXPress"]);
+
+  // 2. Non-focused window_id fails with MENU_CONTEXT_UNPROVEN
+  const wrongWid = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid + 99, path: ["File", "Save..."] });
+  assert.equal(wrongWid.delivered, false);
+  assert.equal(wrongWid.code, "MENU_CONTEXT_UNPROVEN");
+
+  // 3. Disabled leaf fails with MENU_DISABLED
+  const disabledMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "DisabledAction"] });
+  assert.equal(disabledMenu.delivered, false);
+  assert.equal(disabledMenu.code, "MENU_DISABLED");
+
+  // 4. Ambiguous sibling match fails with MENU_PATH_AMBIGUOUS
+  activeMenuBar = makeMenuFixture({ duplicateSave: true });
+  const ambigMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
+  assert.equal(ambigMenu.delivered, false);
+  assert.equal(ambigMenu.code, "MENU_PATH_AMBIGUOUS");
+
+  // 5. Missing AXPress or wrong role fails with MENU_ACTION_UNSUPPORTED
+  activeMenuBar = makeMenuFixture({ leafActions: [] });
+  const unsupportedAction = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
+  assert.equal(unsupportedAction.delivered, false);
+  assert.equal(unsupportedAction.code, "MENU_ACTION_UNSUPPORTED");
+
+  // 6. Indeterminate AXPerformAction (-25204) returns sent_unknown (zero retry)
+  activeMenuBar = makeMenuFixture();
+  nextPerformCode = -25204;
+  const unkMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
+  assert.equal(unkMenu.delivered, false);
+  assert.equal(unkMenu.deliveryState, "sent_unknown");
+
+  // 7. Review #1 regression guard: ObjC NSString wrapper whose raw String(v) is "[id __NSCFConstantString]"
+  // must STILL succeed when unwrapped cleanly via ObjC.unwrap / readStr in handleInvokeMenu recheck
+  const wrapNsStr = (s) => ({
+    toString: () => "[id __NSCFConstantString]",
+    valueOf: () => s,
+  });
+  const saveNs = { kind: "el", role: wrapNsStr("AXMenuItem"), title: wrapNsStr("Save\u2026"), enabled: true, actions: ["AXPress"] };
+  const fileNsMenu = { kind: "el", role: wrapNsStr("AXMenu"), title: "", children: [saveNs] };
+  const fileNsBar = { kind: "el", role: wrapNsStr("AXMenuBarItem"), title: wrapNsStr("File"), enabled: true, children: [fileNsMenu] };
+  activeMenuBar = { kind: "el", role: wrapNsStr("AXMenuBar"), title: "", children: [fileNsBar] };
+  nextPerformCode = 0;
+  vmMenu.sandbox.ObjC.unwrap = (v) => (v && typeof v.valueOf === "function" && typeof v === "object" ? v.valueOf() : v);
+  const nsOkMenu = vmMenu.sandbox.handleInvokeMenu({ pid, windowId: focusedWid, path: ["File", "Save..."] });
+  assert.equal(nsOkMenu.delivered, true);
+
+  // 8. Review #2 regression guard: PersistentAxBridge.postWindowKey/Text propagate requiresForegroundFocus=true by default
+  const stubBridge = new PersistentAxBridge({ enabled: true });
+  const sentReqs = [];
+  stubBridge.request = async (method, params) => {
+    sentReqs.push({ method, params });
+    return { delivered: true, deliveryState: "delivered" };
+  };
+  await stubBridge.postWindowKey(pid, { key: "Return", wid: focusedWid });
+  await stubBridge.postWindowText(pid, { text: "hello", wid: focusedWid });
+  assert.equal(sentReqs[0].params.requiresForegroundFocus, true);
+  assert.equal(sentReqs[1].params.requiresForegroundFocus, true);
 });

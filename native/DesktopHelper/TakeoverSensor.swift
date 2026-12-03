@@ -14,6 +14,7 @@ struct HelperCapabilities: Codable, Equatable {
   let secureInputActive: Bool
   let sessionLocked: Bool
   let fallbackReason: String?
+  let securityPromptVersion: Int
 }
 
 struct SensorEventPayload: Encodable {
@@ -266,7 +267,8 @@ final class TakeoverSensor {
       hotkeyActive: effHotkey,
       secureInputActive: secureInput,
       sessionLocked: locked,
-      fallbackReason: effectiveFallback
+      fallbackReason: effectiveFallback,
+      securityPromptVersion: 1
     )
   }
 

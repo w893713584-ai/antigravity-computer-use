@@ -31,6 +31,7 @@
     "- `await cua.getApp(nameOrBundleID, { initialState? })`: bind an app in the background.",
     "- `await app.query({ text?, role?, exact?, limit?, maxNodes?, windowId? })`: macOS AX search.",
     "- `await app.act({ target, expect, windowId?, mouseButton?, clickCount?, reveal?, timeoutMs? })`: atomic locate+scroll+click+verify.",
+    "- `await app.verifyState({ windowId?, expectedTarget?, predicates, timeoutMs?, stableSamples? })`: read-only multi-predicate window state assertion.",
     "- `await app.getAXState(options?)`, `await app.getScreenshot(options?)`, `await app.getAXStateAndScreenshot(options?)`.",
     "- `await app.click(elementIndexOrPoint, options?)`, `await app.scroll(elementIndex, direction, pages?)`, `await app.drag(from, to)`, `await app.typeText(text, options?)`, `await app.pressKey(key, options?)`, `await app.setValue(elementIndex, value)`, `await app.selectText(elementIndex, text, options?)`, `await app.performSecondaryAction(elementIndex, action)`.",
     "",
@@ -302,9 +303,8 @@
     "window_post",
     "app_post",
     "accessibility",
-    "global",
   ]);
-  const ALLOWED_KEY_METHODS = new Set(["auto", "sky_key", "window_key", "global"]);
+  const ALLOWED_KEY_METHODS = new Set(["auto", "sky_key", "window_key"]);
 
   function validateMouseButton(value, label = "click") {
     if (typeof value !== "string" || !ALLOWED_MOUSE_BUTTONS.has(value)) {
@@ -328,13 +328,14 @@
     const args = {};
     const mouseButton = resolveOptionAlias(opts, "mouseButton", "mouse_button", "click");
     const clickCount = resolveOptionAlias(opts, "clickCount", "click_count", "click");
-    const clickMethod = resolveOptionAlias(opts, "clickMethod", "click_method", "click");
+    const clickMethodRaw = resolveOptionAlias(opts, "clickMethod", "click_method", "click");
     if (mouseButton !== undefined) args.mouse_button = validateMouseButton(mouseButton, "click");
     if (clickCount !== undefined) args.click_count = validateClickCount(clickCount, "click");
-    if (clickMethod !== undefined) {
+    if (clickMethodRaw !== undefined) {
+      const clickMethod = clickMethodRaw === "global" ? "auto" : clickMethodRaw;
       if (typeof clickMethod !== "string" || !ALLOWED_CLICK_METHODS.has(clickMethod)) {
         throw new Error(
-          `Invalid clickMethod: ${String(clickMethod)} (expected auto, sky_click, window_post, app_post, accessibility, or global)`
+          `Invalid clickMethod: ${String(clickMethodRaw)} (expected auto, sky_click, window_post, app_post, or accessibility)`
         );
       }
       args.click_method = clickMethod;
@@ -348,11 +349,12 @@
     }
     const opts = options || {};
     const args = {};
-    const keyMethod = resolveOptionAlias(opts, "keyMethod", "key_method", "key");
+    const keyMethodRaw = resolveOptionAlias(opts, "keyMethod", "key_method", "key");
+    const keyMethod = keyMethodRaw === "global" ? "auto" : keyMethodRaw;
     if (keyMethod !== undefined) {
       if (typeof keyMethod !== "string" || !ALLOWED_KEY_METHODS.has(keyMethod)) {
         throw new Error(
-          `Invalid keyMethod: ${String(keyMethod)} (expected auto, sky_key, window_key, or global)`
+          `Invalid keyMethod: ${String(keyMethodRaw)} (expected auto, sky_key, or window_key)`
         );
       }
       args.key_method = keyMethod;
@@ -610,6 +612,26 @@
           app: appName,
           element_index: elementIndex,
           action,
+        });
+      },
+
+      async verifyState(options = {}) {
+        if (!isPlainObject(options)) {
+          throw new Error("verifyState expects an options object");
+        }
+        for (const key of Object.keys(options)) {
+          if (!["windowId", "expectedTarget", "predicates", "timeoutMs", "stableSamples"].includes(key)) {
+            throw new Error(`Unknown verifyState option: ${key}`);
+          }
+        }
+        return await callBroker("app.verifyState", {
+          handleId,
+          app: appName,
+          windowId: options.windowId,
+          expectedTarget: options.expectedTarget,
+          predicates: options.predicates,
+          timeoutMs: options.timeoutMs,
+          stableSamples: options.stableSamples,
         });
       },
     });

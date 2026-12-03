@@ -24,6 +24,23 @@ const SAFE_TEXT_ROLES = new Set([
 const SELF_ACTIVATING_TEXT_BUNDLE_RE = /^(?:com\.lemon\.lvpro|com\.google\.Chrome|com\.microsoft\.edgemac|org\.chromium\.Chromium)/iu;
 const CJK_OR_NON_ASCII_RE = /[^\x20-\x7e]/u;
 
+export const TERMINAL_BUNDLE_IDS = new Set([
+  "co.zeit.hyper",
+  "com.apple.Terminal",
+  "com.github.wez.wezterm",
+  "com.googlecode.iterm2",
+  "com.mitchellh.ghostty",
+  "dev.warp.Warp-Stable",
+  "dev.zed.Zed.Helper",
+  "io.alacritty",
+  "net.kovidgoyal.kitty",
+  "org.alacritty",
+]);
+
+export function isTerminalBundleId(bundleId) {
+  return typeof bundleId === "string" && TERMINAL_BUNDLE_IDS.has(bundleId.trim());
+}
+
 export const SNAPSHOT_REF_DOC =
   "Refs: snapshots include `[Snapshot: sN]`. You may pass `@sN:index` inside `element_index` for stale-ref protection (`STALE_REF` on UI change).";
 
@@ -126,6 +143,7 @@ export function sanitizeToolArgsForNative(args = {}, parsedRef = null) {
   const clean = { ...args };
   delete clean.snapshot_id;
   delete clean.allow_launch;
+  delete clean.allow_renderer_wake;
   if (parsedRef?.hasElementRef) {
     clean.element_index =
       typeof args.element_index === "number" ? Number(parsedRef.rawIndex) : parsedRef.rawIndex;
@@ -809,9 +827,10 @@ export async function verifyEditableTextFocus(
   return { editable: false, role: null, singleLine: false, reason: "unavailable" };
 }
 
-export function shouldAttemptSelectedTextFastPath(appKey, text) {
+export function shouldAttemptSelectedTextFastPath(appKey, text, { bundleId = null } = {}) {
   if (typeof text !== "string" || !text.length) return false;
   if (!CJK_OR_NON_ASCII_RE.test(text)) return false;
+  if (isTerminalBundleId(bundleId) || isTerminalBundleId(appKey)) return false;
   if (appKey && SELF_ACTIVATING_TEXT_BUNDLE_RE.test(String(appKey).trim())) return false;
   return true;
 }
@@ -873,83 +892,53 @@ export async function resolveJxaPostTrust({
 }
 
 /**
- * Headless macOS `AXSelectedText` insertion (inspired by `agent-desktop`'s `type_text.rs`).
- * Only succeeds when the target PID's `AXFocusedUIElement` is an editable, non-secure text control
- * whose `AXSelectedText` attribute is explicitly settable AND readback confirms the write stuck.
+ * Headless macOS `AXSelectedText` insertion via PersistentAxBridge.
+ * Only succeeds when the target PID's `AXFocusedUIElement` is an editable, non-secure,
+ * non-terminal text control whose `AXSelectedText` attribute is explicitly settable AND
+ * readback confirms the write produced a concrete change.
+ * Never falls back to bypassing PersistentAxBridge via one-shot osascript.
  */
 export async function tryHeadlessSelectedTextInsert(
   pid,
   text,
-  { axBridge = null, wid = null, beforeWriteCheck = null } = {}
+  {
+    axBridge = null,
+    wid = null,
+    expectedBundleId = null,
+    expectedProcessToken = null,
+    beforeWriteCheck = null,
+  } = {}
 ) {
-  if (process.platform !== "darwin") return { delivered: false, verified: false, reason: "non_darwin" };
+  if (process.platform !== "darwin") {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "non_darwin" };
+  }
   if (!Number.isInteger(pid) || pid <= 0 || typeof text !== "string" || !text.length) {
-    return { delivered: false, verified: false, reason: "invalid_args" };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "invalid_args" };
   }
   if (typeof beforeWriteCheck === "function") {
     beforeWriteCheck();
   }
-  if (axBridge && typeof axBridge.insertSelectedText === "function") {
-    try {
-      const res = await axBridge.insertSelectedText(pid, text, { wid, beforeWriteCheck });
-      if (res) return res;
-    } catch (err) {
-      rethrowIfWriteOutcomeUnknown(err);
-    }
+  if (!axBridge || axBridge.enabled === false || typeof axBridge.insertSelectedText !== "function") {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "bridge_unavailable" };
   }
-  const textLiteral = JSON.stringify(text);
-  const safeRolesLiteral = JSON.stringify(Array.from(SAFE_TEXT_ROLES));
-  const script = `
-    ObjC.import("ApplicationServices");
-    ObjC.import("Foundation");
-    var pid = ${pid};
-    var text = ${textLiteral};
-    var allowedRoles = ${safeRolesLiteral};
-    var appEl = $.AXUIElementCreateApplication(pid);
-    var focusOut = Ref();
-    if ($.AXUIElementCopyAttributeValue(appEl, $("AXFocusedUIElement"), focusOut) !== 0 || !focusOut[0]) {
-      JSON.stringify({ delivered: false, verified: false, reason: "no_focused_element" });
-    } else {
-      var focused = ObjC.castRefToObject(focusOut[0]);
-      var roleOut = Ref();
-      var role = null;
-      if ($.AXUIElementCopyAttributeValue(focused, $("AXRole"), roleOut) === 0 && roleOut[0]) {
-        role = ObjC.unwrap(ObjC.castRefToObject(roleOut[0]));
-      }
-      var subOut = Ref();
-      var subrole = ($.AXUIElementCopyAttributeValue(focused, $("AXSubrole"), subOut) === 0 && subOut[0])
-        ? String(ObjC.unwrap(ObjC.castRefToObject(subOut[0])) || "")
-        : "";
-      if (!role || allowedRoles.indexOf(role) < 0) {
-        JSON.stringify({ delivered: false, verified: false, reason: "unsupported_role", role: role });
-      } else if (subrole === "AXSecureTextField") {
-        JSON.stringify({ delivered: false, verified: false, reason: "secure_field", role: role });
-      } else {
-        var settableRef = Ref();
-        var canSetErr = $.AXUIElementIsAttributeSettable(focused, $("AXSelectedText"), settableRef);
-        if (canSetErr !== 0 || !settableRef[0]) {
-          JSON.stringify({ delivered: false, verified: false, reason: "not_settable", role: role });
-        } else {
-          var beforeValOut = Ref();
-          var beforeVal = ($.AXUIElementCopyAttributeValue(focused, $("AXValue"), beforeValOut) === 0 && beforeValOut[0])
-            ? String(ObjC.unwrap(ObjC.castRefToObject(beforeValOut[0])) || "")
-            : null;
-          var setErr = $.AXUIElementSetAttributeValue(focused, $("AXSelectedText"), $(text));
-          if (setErr !== 0) {
-            JSON.stringify({ delivered: false, verified: false, reason: "ax_set_error", code: Number(setErr) });
-          } else {
-            var afterValOut = Ref();
-            var afterVal = ($.AXUIElementCopyAttributeValue(focused, $("AXValue"), afterValOut) === 0 && afterValOut[0])
-              ? String(ObjC.unwrap(ObjC.castRefToObject(afterValOut[0])) || "")
-              : null;
-            var verified = afterVal !== null && (afterVal.indexOf(text) >= 0 || afterVal !== beforeVal);
-            JSON.stringify({ delivered: true, verified: Boolean(verified), reason: verified ? "ok" : "unverified" });
-          }
-        }
-      }
-    }
-  `;
-  return runOneShotJxa(script, { timeout: 2500, beforeWriteCheck });
+  try {
+    const res = await axBridge.insertSelectedText(pid, text, {
+      wid,
+      expectedBundleId,
+      expectedProcessToken,
+      beforeWriteCheck,
+    });
+    if (res) return res;
+  } catch (err) {
+    rethrowIfWriteOutcomeUnknown(err);
+    return {
+      delivered: false,
+      verified: false,
+      deliveryState: "not_sent",
+      reason: "bridge_unavailable",
+    };
+  }
+  return { delivered: false, verified: false, deliveryState: "not_sent", reason: "bridge_unavailable" };
 }
 
 /**
@@ -962,16 +951,26 @@ export async function tryHeadlessBackgroundScroll(
   elementMeta,
   direction = "down",
   pages = 1,
-  { axBridge = null, snapshotId = null, elementIndex = null, windowTitle = "", wid = null, beforeWriteCheck = null } = {}
+  {
+    axBridge = null,
+    snapshotId = null,
+    elementIndex = null,
+    windowTitle = "",
+    wid = null,
+    requiredWindowId = null,
+    beforeWriteCheck = null,
+  } = {}
 ) {
-  if (process.platform !== "darwin") return { delivered: false, verified: false, reason: "non_darwin" };
+  if (process.platform !== "darwin") {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "non_darwin" };
+  }
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { delivered: false, verified: false, reason: "invalid_pid" };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "invalid_pid" };
   }
   if (typeof beforeWriteCheck === "function") {
     beforeWriteCheck();
   }
-  if (axBridge && typeof axBridge.scroll === "function") {
+  if (axBridge && axBridge.enabled !== false && typeof axBridge.scroll === "function") {
     try {
       const res = await axBridge.scroll(pid, {
         snapshotId,
@@ -979,6 +978,7 @@ export async function tryHeadlessBackgroundScroll(
         elementMeta,
         windowTitle,
         wid,
+        requiredWindowId,
         direction,
         pages,
         beforeWriteCheck,
@@ -986,85 +986,15 @@ export async function tryHeadlessBackgroundScroll(
       if (res) return res;
     } catch (err) {
       rethrowIfWriteOutcomeUnknown(err);
+      if (err?.aborted) throw err;
     }
   }
-  const dir = String(direction || "down").toLowerCase();
-  const isVertical = dir === "up" || dir === "down";
-  const barAttr = isVertical ? "AXVerticalScrollBar" : "AXHorizontalScrollBar";
-  const stepAction = dir === "down" || dir === "right" ? "AXIncrement" : "AXDecrement";
-  const sign = dir === "down" || dir === "right" ? 1 : -1;
-  const pageAmount = Math.max(0.1, Math.min(10, Number(pages) || 1));
-  const targetId = elementMeta?.identifier ? JSON.stringify(elementMeta.identifier) : "null";
-
-  const script = `
-    ObjC.import("ApplicationServices");
-    ObjC.import("Foundation");
-    var pid = ${pid};
-    var barAttr = ${JSON.stringify(barAttr)};
-    var stepAction = ${JSON.stringify(stepAction)};
-    var sign = ${sign};
-    var pageAmount = ${pageAmount};
-    var targetId = ${targetId};
-    var appEl = $.AXUIElementCreateApplication(pid);
-
-    function readAttr(el, name) {
-      var out = Ref();
-      if ($.AXUIElementCopyAttributeValue(el, $(name), out) === 0 && out[0]) {
-        return ObjC.castRefToObject(out[0]);
-      }
-      return null;
-    }
-
-    function readStr(el, name) {
-      var obj = readAttr(el, name);
-      return obj ? String(ObjC.unwrap(obj) || "") : "";
-    }
-
-    function findScrollBarInSubtree(root, maxVisits) {
-      var queue = [root];
-      var visits = 0;
-      var matchedArea = null;
-      var anyAreaBar = null;
-      while (queue.length > 0 && visits < maxVisits) {
-        var cur = queue.shift();
-        visits += 1;
-        var bar = readAttr(cur, barAttr);
-        if (bar) {
-          if (!anyAreaBar) anyAreaBar = bar;
-          if (targetId && (readStr(cur, "AXIdentifier") === targetId || readStr(cur, "AXDOMIdentifier") === targetId)) {
-            matchedArea = bar;
-            break;
-          }
-          if (!targetId && readStr(cur, "AXRole") === "AXScrollArea") {
-            matchedArea = bar;
-            break;
-          }
-        }
-        var ch = readAttr(cur, "AXChildren");
-        if (ch && ch.count) {
-          var limit = Math.min(Number(ch.count), 40);
-          for (var i = 0; i < limit; i++) {
-            queue.push(ch.objectAtIndex(i));
-          }
-        }
-      }
-      return matchedArea || anyAreaBar;
-    }
-
-    ${AX_SCROLLBAR_PERFORM_JXA}
-    var win = readAttr(appEl, "AXMainWindow") || readAttr(appEl, "AXFocusedWindow");
-    if (!win) {
-      var wins = readAttr(appEl, "AXWindows");
-      if (wins && wins.count > 0) win = wins.objectAtIndex(0);
-    }
-    var bar = win ? findScrollBarInSubtree(win, 180) : null;
-    if (!bar) {
-      JSON.stringify({ delivered: false, verified: false, reason: "no_scrollbar" });
-    } else {
-      JSON.stringify(performAxScrollOnBar(bar, sign, pageAmount, stepAction));
-    }
-  `;
-  return runOneShotJxa(script, { timeout: 3000, beforeWriteCheck });
+  return {
+    delivered: false,
+    verified: false,
+    deliveryState: "not_sent",
+    reason: "route_unavailable",
+  };
 }
 
 /**
@@ -1085,122 +1015,48 @@ export function matchAdvertisedAction(advertisedList = [], requestedAction = "")
 export async function tryHeadlessContextMenu(
   pid,
   elementMeta,
-  { axBridge = null, snapshotId = null, elementIndex = null, beforeWriteCheck = null } = {}
+  {
+    axBridge = null,
+    snapshotId = null,
+    elementIndex = null,
+    windowTitle = "",
+    wid = null,
+    requiredWindowId = null,
+    beforeWriteCheck = null,
+  } = {}
 ) {
-  if (process.platform !== "darwin") return { delivered: false, verified: false, reason: "non_darwin" };
+  if (process.platform !== "darwin") {
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "non_darwin" };
+  }
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { delivered: false, verified: false, reason: "invalid_pid" };
+    return { delivered: false, verified: false, deliveryState: "not_sent", reason: "invalid_pid" };
   }
   if (typeof beforeWriteCheck === "function") {
     beforeWriteCheck();
   }
-  if (axBridge && typeof axBridge.triggerContextMenu === "function") {
+  if (axBridge && axBridge.enabled !== false && typeof axBridge.triggerContextMenu === "function") {
     try {
       const res = await axBridge.triggerContextMenu(pid, {
         snapshotId,
         elementIndex,
         elementMeta,
+        windowTitle,
+        wid,
+        requiredWindowId,
         beforeWriteCheck,
       });
       if (res) return res;
     } catch (err) {
       rethrowIfWriteOutcomeUnknown(err);
+      if (err?.aborted) throw err;
     }
   }
-  const hasCriterion = Boolean(
-    elementMeta?.identifier || elementMeta?.rawText || elementMeta?.help || elementMeta?.role
-  );
-  if (!hasCriterion) {
-    return { delivered: false, verified: false, reason: "missing_criteria" };
-  }
-  const targetIdLiteral = JSON.stringify(elementMeta?.identifier || "");
-  const roleLiteral = JSON.stringify(String(elementMeta?.role || "").trim().toLowerCase());
-  const hintLiteral = JSON.stringify(
-    String(elementMeta?.rawText || "")
-      .replace(/,?\s*Value:\s*.*$/iu, "")
-      .trim()
-      .toLowerCase()
-  );
-  const helpLiteral = JSON.stringify(String(elementMeta?.help || "").trim().toLowerCase());
-  const script = `
-    ObjC.import("ApplicationServices");
-    ObjC.import("Foundation");
-    var pid = ${pid};
-    var targetId = ${targetIdLiteral};
-    var wantRole = ${roleLiteral};
-    var wantHint = ${hintLiteral};
-    var wantHelp = ${helpLiteral};
-    var appEl = $.AXUIElementCreateApplication(pid);
-
-    function readAttr(el, name) {
-      var out = Ref();
-      if ($.AXUIElementCopyAttributeValue(el, $(name), out) === 0 && out[0]) {
-        return ObjC.castRefToObject(out[0]);
-      }
-      return null;
-    }
-
-    function readStr(el, name) {
-      var obj = readAttr(el, name);
-      return obj ? String(ObjC.unwrap(obj) || "") : "";
-    }
-
-    function matchesNode(el) {
-      var id = readStr(el, "AXIdentifier") || readStr(el, "AXDOMIdentifier");
-      if (targetId) return id === targetId;
-      var axRole = readStr(el, "AXRole").toLowerCase();
-      var roleDesc = readStr(el, "AXRoleDescription").toLowerCase();
-      if (wantRole && wantRole !== axRole && wantRole !== roleDesc && wantRole.replace(/^ax/, "") !== axRole.replace(/^ax/, "")) {
-        return false;
-      }
-      if (!wantHint && !wantHelp) return false;
-      var t = readStr(el, "AXTitle").toLowerCase();
-      var d = readStr(el, "AXDescription").toLowerCase();
-      var hp = readStr(el, "AXHelp").toLowerCase();
-      if (wantHint && (t === wantHint || d === wantHint || (t && wantHint.indexOf(t) === 0))) return true;
-      if (wantHelp && hp === wantHelp) return true;
-      return false;
-    }
-
-    function findTarget(root, maxVisits) {
-      var queue = [root];
-      var visits = 0;
-      while (queue.length > 0 && visits < maxVisits) {
-        var cur = queue.shift();
-        visits += 1;
-        if (matchesNode(cur)) return cur;
-        var ch = readAttr(cur, "AXChildren");
-        if (ch && ch.count) {
-          var limit = Math.min(Number(ch.count), 40);
-          for (var i = 0; i < limit; i++) queue.push(ch.objectAtIndex(i));
-        }
-      }
-      return null;
-    }
-
-    var win = readAttr(appEl, "AXMainWindow") || readAttr(appEl, "AXFocusedWindow");
-    var target = win ? findTarget(win, 240) : null;
-    if (!target) {
-      JSON.stringify({ delivered: false, verified: false, reason: "not_found" });
-    } else {
-      var actionsOut = Ref();
-      var hasShowMenu = false;
-      if ($.AXUIElementCopyActionNames(target, actionsOut) === 0 && actionsOut[0]) {
-        var nsArr = ObjC.castRefToObject(actionsOut[0]);
-        var len = nsArr ? Number(nsArr.count) : 0;
-        for (var i = 0; i < len; i++) {
-          if (String(ObjC.unwrap(nsArr.objectAtIndex(i))) === "AXShowMenu") { hasShowMenu = true; break; }
-        }
-      }
-      if (!hasShowMenu) {
-        JSON.stringify({ delivered: false, verified: false, reason: "not_advertised" });
-      } else {
-        var err = $.AXUIElementPerformAction(target, $("AXShowMenu"));
-        JSON.stringify({ delivered: err === 0, verified: err === 0, reason: err === 0 ? "ok" : "ax_error" });
-      }
-    }
-  `;
-  return runOneShotJxa(script, { timeout: 2500, beforeWriteCheck });
+  return {
+    delivered: false,
+    verified: false,
+    deliveryState: "not_sent",
+    reason: "route_unavailable",
+  };
 }
 
 async function callAxBridgeWindowMethod(

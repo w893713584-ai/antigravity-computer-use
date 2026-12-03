@@ -526,7 +526,7 @@ test("Mini-Window click-after-scroll preserves AX indexes and screenshot geometr
       source: "ai",
     });
 
-    // 2. Mini-Window Scroll then Click on AppA -> BOTH must succeed, and actionPeer must never get include_ax: false!
+    // 2. Scroll succeeds; the window-bound click is blocked without trusted JXA.
     const scrollRes = await (
       await fetch(`http://127.0.0.1:${webPort}/api/interact`, {
         method: "POST",
@@ -543,8 +543,8 @@ test("Mini-Window click-after-scroll preserves AX indexes and screenshot geometr
         body: JSON.stringify({ app: "com.example.AppA", kind: "click", normX: 0.5, normY: 0.25 }),
       })
     ).json();
-    assert.equal(clickRes.ok, true, JSON.stringify(clickRes));
-    assert.deepEqual(clickedCoords[0], { x: 640, y: 200 });
+    assert.equal(clickRes.ok, false, JSON.stringify(clickRes));
+    assert.equal(clickedCoords.length, 0, "A window-bound preview click must not use an unbound peer route");
     assert.equal(includeAxFalseCallsOnActionPeer, 0, "Broker must never wipe actionPeer AX indexes with include_ax: false");
     assert.equal(broker.state.paused, true, "Manual /api/interact must latch human takeover pause");
 
@@ -2530,7 +2530,10 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
     assert.equal(windowClickCalls[0].opts.frameHeight, 803);
     assert.match(extractResultText(c2), /Route: click:window_post/);
     assert.match(extractResultText(c2), /Requested: click:sky_click/);
-    assert.match(extractResultText(c2), /Delivery: delivered_verified/);
+    assert.match(extractResultText(c2), /Delivery: delivered_unverified/);
+    assert.equal(c2.structuredContent?.v, 1);
+    assert.equal(c2.structuredContent?.dispatch, "sent");
+    assert.equal(c2.structuredContent?.effect, "unconfirmed");
 
     // 3. click:sky_click MUST NOT cross-blacklist press_key / type_text;
     //    once press_key:sky_key & type_text:sky_key themselves steal focus on this scope, subsequent calls switch to window_key!
@@ -2989,5 +2992,174 @@ test("ComputerUseBrokerServer with reclaimStaleOwner gracefully terminates orpha
     }
     rmSync(sock, { force: true });
     rmSync(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("M4 Electron/Chromium boundary: allow_renderer_wake=false skips all side effects, missing processToken never permanently memoizes, and paused/security-prompt states annotate partial AX", async () => {
+  const sock = `/tmp/agy-cua-m4-wake-${process.pid}.sock`;
+  let wakeCalls = 0;
+  let promoteCalls = 0;
+  let currentToken = "";
+  let promptBlocked = false;
+
+  const peer = {
+    agentInstanceId: "peer-m4-wake",
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps", description: "list", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "get_app_state",
+            description: "state",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+          {
+            name: "query",
+            description: "query",
+            inputSchema: { type: "object", properties: { app: { type: "string" }, text: { type: "string" } } },
+          },
+        ],
+      };
+    },
+    async callTool(name) {
+      if (name === "list_apps") {
+        return {
+          isError: false,
+          content: [{ type: "text", text: "Slack — com.tinyspeck.slackmacgap [running]" }],
+        };
+      }
+      if (name === "get_app_state") {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: [
+                "App=com.tinyspeck.slackmacgap (pid 7200)",
+                'Window: "Slack - General", App: Slack.',
+                "\t1 AXWindow Slack",
+              ].join("\n"),
+            },
+          ],
+        };
+      }
+      if (name === "query") {
+        return {
+          isError: false,
+          content: [{ type: "text", text: JSON.stringify({ matches: [] }) }],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "m4-wake-tok",
+    socketPath: sock,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async probeSecurityPrompts() {
+        if (promptBlocked) {
+          return {
+            status: "complete",
+            seq: 1,
+            frontmostPid: 9999,
+            entries: [
+              {
+                pid: 7200,
+                windowId: 800,
+                kind: "security_agent",
+                boundsPt: { x: 0, y: 0, width: 100, height: 100 },
+              },
+            ],
+          };
+        }
+        return { status: "complete", seq: 1, frontmostPid: 9999, entries: [] };
+      },
+      async close() {},
+    },
+    processIdentityFn: async (pid) => ({
+      pid,
+      processToken: currentToken,
+    }),
+    rendererAccessibilityFn: async () => {
+      wakeCalls += 1;
+      return { supported: true, changed: false, enabled: true, definitive: true };
+    },
+    promoteMainWindowFn: async () => {
+      promoteCalls += 1;
+      return false;
+    },
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, enableFallback: false });
+
+  try {
+    // 1. Missing processToken never calls or permanently memoizes wake; zero wake/promote while absent
+    currentToken = "";
+    const missingTokenSnap = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.tinyspeck.slackmacgap" },
+      source: "ai",
+    });
+    assert.equal(Boolean(missingTokenSnap.isError), false);
+    assert.equal(wakeCalls, 0);
+
+    // 2. allow_renderer_wake: false performs zero wake/promote even when processToken is valid
+    currentToken = "7200:t1";
+    const noWakeSnap = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.tinyspeck.slackmacgap", allow_renderer_wake: false },
+      source: "ai",
+    });
+    assert.equal(Boolean(noWakeSnap.isError), false);
+    assert.equal(wakeCalls, 0);
+    assert.equal(promoteCalls, 0);
+
+    // 3. Default get_app_state once valid processToken is present wakes cleanly once (not memoized from step 1!)
+    await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.tinyspeck.slackmacgap" },
+      source: "ai",
+    });
+    assert.equal(wakeCalls, 1, "Valid processToken must trigger wake once after missing-token skipped attempt");
+
+    // 3. New processToken under security_prompt_protected skips wake and annotates partial AX
+    currentToken = "7200:t2";
+    promptBlocked = true;
+    const secSnap = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.tinyspeck.slackmacgap" },
+      source: "ai",
+    });
+    assert.equal(Boolean(secSnap.isError), false);
+    assert.equal(wakeCalls, 1, "Security prompt must block renderer wake");
+    assert.match(extractResultText(secSnap), /\[Renderer wake skipped: security_prompt_protected; partial\/unwoken AX returned\]/);
+
+    // 4. Paused query returns pure valid JSON with renderer_wake_skipped field instead of breaking JSON
+    promptBlocked = false;
+    currentToken = "7200:t3";
+    broker.takeoverController.requestPause({ reason: "ui_button", detail: "m4-paused-wake-test" });
+    const pausedQuery = await client.request("tools/call", {
+      name: "query",
+      arguments: { app: "com.tinyspeck.slackmacgap", text: "Send" },
+      source: "ai",
+    });
+    assert.equal(Boolean(pausedQuery.isError), false);
+    const parsedPausedQuery = JSON.parse(extractResultText(pausedQuery));
+    assert.equal(parsedPausedQuery.renderer_wake_skipped, "paused");
+    assert.equal(wakeCalls, 1);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
   }
 });

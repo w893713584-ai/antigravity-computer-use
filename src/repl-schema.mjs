@@ -18,6 +18,7 @@ export const REPL_ALLOWED_OPS = new Set([
   "cua.getApp",
   "app.query",
   "app.act",
+  "app.verifyState",
   "app.getAXState",
   "app.getScreenshot",
   "app.getAXStateAndScreenshot",
@@ -75,7 +76,7 @@ export function getReplToolDefinitions({ host = "antigravity" } = {}) {
     {
       name: "js",
       description:
-        `Run JavaScript in a sandboxed persistent Computer Use REPL with top-level await and the initialized \`cua\` API. Top-level var/let/const bindings and \`session\` persist across calls until \`js_reset\`. Supports \`app.query\`, \`app.act\`, \`app.getAXState\`, \`app.getScreenshot\` (Uint8Array), \`app.click\`, \`app.typeText\`, \`app.pressKey\`, \`app.scroll\`, \`app.setValue\`, \`app.selectText\`, \`app.drag\`, \`app.performSecondaryAction\`, plus \`nodeRepl.write\` / \`nodeRepl.emitImage\`.${note}`,
+        `Run JavaScript in a sandboxed persistent Computer Use REPL with top-level await and the initialized \`cua\` API. Top-level var/let/const bindings and \`session\` persist across calls until \`js_reset\`. Supports \`app.query\`, \`app.act\`, \`app.verifyState\`, \`app.getAXState\`, \`app.getScreenshot\` (Uint8Array), \`app.click\`, \`app.typeText\`, \`app.pressKey\`, \`app.scroll\`, \`app.setValue\`, \`app.selectText\`, \`app.drag\`, \`app.performSecondaryAction\`, plus \`nodeRepl.write\` / \`nodeRepl.emitImage\`.${note}`,
       annotations,
       inputSchema: {
         type: "object",
@@ -125,6 +126,11 @@ export function normalizeReplSnapshotArgs(args = {}) {
   if (args.include_screenshot !== undefined) out.include_screenshot = Boolean(args.include_screenshot);
   if (args.allow_launch !== undefined) out.allow_launch = Boolean(args.allow_launch);
   else if (args.allowLaunch !== undefined) out.allow_launch = Boolean(args.allowLaunch);
+  if (args.allow_renderer_wake !== undefined) {
+    out.allow_renderer_wake = Boolean(args.allow_renderer_wake);
+  } else if (args.allowRendererWake !== undefined) {
+    out.allow_renderer_wake = Boolean(args.allowRendererWake);
+  }
   // Enforce background read-only placement regardless of caller flags
   out.window_placement = "keep";
   return out;
@@ -147,9 +153,10 @@ function validateClickCount(value) {
 }
 
 function validateKeyMethod(value) {
-  const km = String(value);
-  if (!["auto", "sky_key", "window_key", "global"].includes(km)) {
-    throw new Error(`Invalid key_method: ${km}`);
+  const rawKm = String(value);
+  const km = rawKm === "global" ? "auto" : rawKm;
+  if (!["auto", "sky_key", "window_key"].includes(km)) {
+    throw new Error(`Invalid key_method: ${rawKm}`);
   }
   return km;
 }
@@ -175,6 +182,11 @@ export function buildBrokerToolCallForReplOp(op, args = {}, boundApp = null) {
             : args.allowLaunch !== undefined
               ? { allow_launch: Boolean(args.allowLaunch) }
               : {}),
+          ...(args.allow_renderer_wake !== undefined
+            ? { allow_renderer_wake: Boolean(args.allow_renderer_wake) }
+            : args.allowRendererWake !== undefined
+              ? { allow_renderer_wake: Boolean(args.allowRendererWake) }
+              : {}),
         },
       };
     case "app.query":
@@ -192,6 +204,11 @@ export function buildBrokerToolCallForReplOp(op, args = {}, boundApp = null) {
             ? { allow_launch: Boolean(args.allow_launch) }
             : args.allowLaunch !== undefined
               ? { allow_launch: Boolean(args.allowLaunch) }
+              : {}),
+          ...(args.allow_renderer_wake !== undefined
+            ? { allow_renderer_wake: Boolean(args.allow_renderer_wake) }
+            : args.allowRendererWake !== undefined
+              ? { allow_renderer_wake: Boolean(args.allowRendererWake) }
               : {}),
         },
       };
@@ -240,9 +257,10 @@ export function buildBrokerToolCallForReplOp(op, args = {}, boundApp = null) {
         clickArgs.click_count = validateClickCount(args.click_count);
       }
       if (args.click_method !== undefined) {
-        const cm = String(args.click_method);
-        if (!["auto", "sky_click", "window_post", "app_post", "accessibility", "global"].includes(cm)) {
-          throw new Error(`Invalid click_method: ${cm}`);
+        const rawCm = String(args.click_method);
+        const cm = rawCm === "global" ? "auto" : rawCm;
+        if (!["auto", "sky_click", "window_post", "app_post", "accessibility"].includes(cm)) {
+          throw new Error(`Invalid click_method: ${rawCm}`);
         }
         clickArgs.click_method = cm;
       }
@@ -398,31 +416,67 @@ export function truncateMcpResultTo256KiB(
     ? pinnedTailItems.map(sanitizeMcpItem).filter(Boolean)
     : [];
   const isError = Boolean(result?.isError);
-  const baseWithPinned = {
-    content: [...normalizedItems, ...normalizedPinned],
+  let structuredContent =
+    result?.structuredContent &&
+    typeof result.structuredContent === "object" &&
+    !Array.isArray(result.structuredContent)
+      ? result.structuredContent
+      : undefined;
+
+  const buildEnvelope = (content) => ({
+    content,
     isError,
-  };
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
+  });
+
+  const baseWithPinned = buildEnvelope([...normalizedItems, ...normalizedPinned]);
   if (Buffer.byteLength(JSON.stringify(baseWithPinned), "utf8") <= maxBytes) {
     return baseWithPinned;
   }
 
+  // Reserve budget for structured receipt and critical tail error items before truncating body/images.
+  const criticalTailItems = [];
+  let bodyItems = normalizedItems;
+  if (isError && normalizedItems.length > 0) {
+    const last = normalizedItems[normalizedItems.length - 1];
+    if (
+      last?.type === "text" &&
+      /(?:^Error:\s|\[WRITE_OUTCOME_UNKNOWN\]|\[SECURITY_PROMPT_|观察原窗口，勿重发)/u.test(
+        last.text
+      )
+    ) {
+      const cappedErrText =
+        Buffer.byteLength(last.text, "utf8") > 4096
+          ? `${sliceStringToUtf8Bytes(last.text, 4096)}…`
+          : last.text;
+      criticalTailItems.push({ ...last, text: cappedErrText });
+      bodyItems = normalizedItems.slice(0, -1);
+    }
+  }
+
   const noticeText = "\n[结果已截断：总输出超过 256 KiB 限制]";
   const noticeItem = { type: "text", text: noticeText };
+  const reservedWithCritical =
+    criticalTailItems.length > 0 &&
+    Buffer.byteLength(JSON.stringify(buildEnvelope([noticeItem, ...criticalTailItems])), "utf8") <=
+      maxBytes
+      ? criticalTailItems
+      : [];
   const effectivePinned =
     normalizedPinned.length > 0 &&
     Buffer.byteLength(
-      JSON.stringify({ content: [noticeItem, ...normalizedPinned], isError }),
+      JSON.stringify(buildEnvelope([noticeItem, ...reservedWithCritical, ...normalizedPinned])),
       "utf8"
     ) <= maxBytes
       ? normalizedPinned
       : [];
-  const tailItems = [noticeItem, ...effectivePinned];
+  const tailItems = [noticeItem, ...reservedWithCritical, ...effectivePinned];
   const kept = [];
   const envelopeOverhead = () =>
-    Buffer.byteLength(JSON.stringify({ content: [...kept, ...tailItems], isError }), "utf8");
+    Buffer.byteLength(JSON.stringify(buildEnvelope([...kept, ...tailItems])), "utf8");
 
-  for (const item of normalizedItems) {
-    const nextCandidate = { content: [...kept, item, ...tailItems], isError };
+  for (const item of bodyItems) {
+    const nextCandidate = buildEnvelope([...kept, item, ...tailItems]);
     if (Buffer.byteLength(JSON.stringify(nextCandidate), "utf8") <= maxBytes) {
       kept.push(item);
       continue;
@@ -435,7 +489,7 @@ export function truncateMcpResultTo256KiB(
       };
       if (
         Buffer.byteLength(
-          JSON.stringify({ content: [...kept, omittedNote, ...tailItems], isError }),
+          JSON.stringify(buildEnvelope([...kept, omittedNote, ...tailItems])),
           "utf8"
         ) <= maxBytes
       ) {
@@ -452,10 +506,7 @@ export function truncateMcpResultTo256KiB(
         while (trimmed.length < item.text.length) {
           const test = sliceStringToUtf8Bytes(item.text, Buffer.byteLength(trimmed, "utf8") + 64);
           if (test === trimmed) break;
-          const trial = {
-            content: [...kept, { type: "text", text: test }, ...tailItems],
-            isError,
-          };
+          const trial = buildEnvelope([...kept, { type: "text", text: test }, ...tailItems]);
           if (Buffer.byteLength(JSON.stringify(trial), "utf8") <= maxBytes) {
             trimmed = test;
           } else {
@@ -473,16 +524,17 @@ export function truncateMcpResultTo256KiB(
   // Last-resort safety clamp if base overhead was already tight
   while (
     kept.length > 0 &&
-    Buffer.byteLength(
-      JSON.stringify({ content: [...kept, ...tailItems], isError }),
-      "utf8"
-    ) > maxBytes
+    Buffer.byteLength(JSON.stringify(buildEnvelope([...kept, ...tailItems])), "utf8") > maxBytes
   ) {
     kept.pop();
   }
 
-  return {
-    content: [...kept, ...tailItems],
-    isError,
-  };
+  if (
+    structuredContent &&
+    Buffer.byteLength(JSON.stringify(buildEnvelope([...kept, ...tailItems])), "utf8") > maxBytes
+  ) {
+    structuredContent = undefined;
+  }
+
+  return buildEnvelope([...kept, ...tailItems]);
 }

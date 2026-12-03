@@ -57,12 +57,14 @@ export class SidecarWebAdapter {
     onVideoControl = async () => ({ ok: false }),
     wsHub = null,
     captureStreamTick = async () => {},
+    getHeadlessStats = null,
     maxSseClients = 2,
   }) {
     this.webPort = webPort;
     this.uiToken = uiToken;
     this.brokerBootId = brokerBootId;
     this.state = state;
+    this.getHeadlessStats = getHeadlessStats;
     this.getScopedState = getScopedState;
     this.getScopedFrame = getScopedFrame;
     this.hasAnyActivePreviewApp = hasAnyActivePreviewApp;
@@ -212,7 +214,10 @@ export class SidecarWebAdapter {
       runningApps: this.state.runningApps,
       permissions: this.state.permissions,
       ...(this.state.permissionComponents ? { permissionComponents: this.state.permissionComponents } : {}),
-      headlessStats: { ...this.state.headlessStats },
+      headlessStats:
+        typeof this.getHeadlessStats === "function"
+          ? this.getHeadlessStats()
+          : { ...this.state.headlessStats },
     };
   }
 

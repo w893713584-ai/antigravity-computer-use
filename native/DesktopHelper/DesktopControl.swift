@@ -144,6 +144,7 @@ final class DesktopHelperController {
   private var videoClient: UnixVideoClient?
   private var captureManager: CaptureSessionManager?
   private var sensor: TakeoverSensor?
+  private var promptMonitor: SecurityPromptMonitor?
 
   init(config: RendezvousConfig) {
     self.config = config
@@ -187,6 +188,11 @@ final class DesktopHelperController {
     )
     self.sensor = sensor
 
+    let promptMonitor = SecurityPromptMonitor(
+      onStateChanged: { [weak self] state in self?.emitSecurityPromptState(state) }
+    )
+    self.promptMonitor = promptMonitor
+
     // Always send authenticated `hello` BEFORE starting taps so initial `capabilities` /
     // `takeoverEvent` frames never precede the handshake on the Unix socket.
     let capsDict = encodeToJsonObject(sensor.currentCapabilities()) ?? [:]
@@ -202,6 +208,7 @@ final class DesktopHelperController {
     ])
 
     sensor.start()
+    promptMonitor.start()
   }
 
   private func emitStreamStatus(_ status: [String: Any]) {
@@ -227,6 +234,15 @@ final class DesktopHelperController {
       "v": 1,
       "type": "capabilities",
       "capabilities": payload,
+    ])
+  }
+
+  private func emitSecurityPromptState(_ state: SecurityPromptStatePayload) {
+    guard let payload = encodeToJsonObject(state) else { return }
+    client?.sendJson([
+      "v": 1,
+      "type": "securityPromptState",
+      "state": payload,
     ])
   }
 
@@ -283,7 +299,16 @@ final class DesktopHelperController {
       if let trustedRaw = params["trustedPids"] as? [NSNumber] {
         sensor?.setTrustedAutomationPids(trustedRaw.map { $0.int32Value })
       }
+      promptMonitor?.setArmedTargetCount(targets.count)
       replyOk(["count": targets.count])
+
+    case "securityPromptProbe":
+      guard let state = promptMonitor?.probe(),
+            let payload = encodeToJsonObject(state) as? [String: Any] else {
+        replyErr("PROBE_UNAVAILABLE", "SecurityPromptMonitor unavailable")
+        return
+      }
+      replyOk(payload)
 
     case "setEmergencyHotkey":
       let spec = params["hotkey"] as? String
@@ -435,6 +460,7 @@ final class DesktopHelperController {
 
   private func shutdownAndExit(code: Int32) {
     captureManager?.stopAll()
+    promptMonitor?.stop()
     sensor?.stop()
     videoClient?.close()
     client?.close()

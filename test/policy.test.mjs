@@ -16,16 +16,20 @@ import {
   planBackgroundClickMethods,
   planBackgroundKeyMethods,
   promoteMainWindowFocusInBackground,
+  restoreFrontmostAppFast,
 } from "../src/background-policy.mjs";
 import {
   SelfActivationTracker,
   SnapshotLedger,
+  TERMINAL_BUNDLE_IDS,
+  isTerminalBundleId,
   matchAdvertisedAction,
   parseQualifiedElementRef,
   sanitizeToolArgsForNative,
   shouldAttemptSelectedTextFastPath,
   tryHeadlessBackgroundScroll,
   tryHeadlessContextMenu,
+  tryHeadlessSelectedTextInsert,
   verifySetValueObservation,
 } from "../src/headless-engine.mjs";
 import { PersistentAxBridge } from "../src/ax-bridge.mjs";
@@ -49,6 +53,17 @@ test("parseAppsList parses macOS running and frontmost markers", () => {
   assert.equal(apps[1].isRunning, true);
   assert.equal(apps[1].isFrontmost, false);
   assert.equal(apps[2].isRunning, false);
+});
+
+test("guarded focus restore refuses a legacy bridge without a terminal guard", async () => {
+  if (process.platform !== "darwin") return;
+  let calls = 0;
+  const result = await restoreFrontmostAppFast(process.pid, {
+    guarded: true,
+    axBridge: { enabled: true, async restoreFrontmostApp() { calls += 1; return true; } },
+  });
+  assert.equal(result, false);
+  assert.equal(calls, 0);
 });
 
 test("parseSnapshotMetadata extracts pid, window title, and element labels", () => {
@@ -777,4 +792,47 @@ test("promoteMainWindowFocusInBackground & isMiniEmptyDialogSnapshot ignore 92x9
     "\t1 文本 HomePageStartProjectDesp",
   ].join("\n");
   assert.equal(isMiniEmptyDialogSnapshot(realDialogSnap, { width: 184, height: 184 }), false);
+});
+
+test("M1: terminal bundle ID routing table enforces case-sensitive exact match and skips AXSelectedText fast-path", async () => {
+  const expectedTerminals = [
+    "co.zeit.hyper",
+    "com.apple.Terminal",
+    "com.github.wez.wezterm",
+    "com.googlecode.iterm2",
+    "com.mitchellh.ghostty",
+    "dev.warp.Warp-Stable",
+    "dev.zed.Zed.Helper",
+    "io.alacritty",
+    "net.kovidgoyal.kitty",
+    "org.alacritty",
+  ];
+  assert.equal(TERMINAL_BUNDLE_IDS.size, expectedTerminals.length);
+  for (const bid of expectedTerminals) {
+    assert.equal(isTerminalBundleId(bid), true, `Expected ${bid} to be recognized as terminal`);
+    assert.equal(
+      shouldAttemptSelectedTextFastPath(bid, "你好终端"),
+      false,
+      `Expected ${bid} to bypass AXSelectedText fast-path`
+    );
+    assert.equal(
+      shouldAttemptSelectedTextFastPath("TerminalAlias", "你好终端", { bundleId: bid }),
+      false,
+      `Expected { bundleId: ${bid} } to bypass AXSelectedText fast-path`
+    );
+  }
+  // Case sensitivity & no display-name/prefix matching
+  for (const nonTerminal of ["com.apple.terminal", "Terminal", "Ghostty", "com.apple.TextEdit", "com.mitchellh.ghostty.helper", null, ""]) {
+    assert.equal(isTerminalBundleId(nonTerminal), false, `Expected ${String(nonTerminal)} NOT to match terminal set`);
+  }
+  assert.equal(shouldAttemptSelectedTextFastPath("Terminal", "你好", { bundleId: null }), true);
+
+  // tryHeadlessSelectedTextInsert never spawns one-shot osascript when PersistentAxBridge is unavailable
+  const noBridgeRes = await tryHeadlessSelectedTextInsert(process.pid, "你好", { axBridge: null });
+  assert.deepEqual(noBridgeRes, {
+    delivered: false,
+    verified: false,
+    deliveryState: "not_sent",
+    reason: "bridge_unavailable",
+  });
 });

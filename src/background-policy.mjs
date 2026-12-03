@@ -519,37 +519,88 @@ export async function restoreFrontmostAppFast(
     expectedFrontmostPid = null,
     expectedFrontmostProcessToken = null,
     expectedRestoreProcessToken = null,
+    guarded = false,
+    humanGestureLookbackMs = 900,
+    beforeWriteCheck = null,
   } = {}
 ) {
   if (process.platform !== "darwin") return false;
   if (!Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid)) return false;
+  if (typeof beforeWriteCheck === "function") {
+    try {
+      beforeWriteCheck();
+    } catch {
+      return false;
+    }
+  }
+  const normalizedLookbackMs =
+    Number.isFinite(Number(humanGestureLookbackMs)) && Number(humanGestureLookbackMs) > 0
+      ? Number(humanGestureLookbackMs)
+      : 900;
   const opts = {
     expectedFrontmostPid,
     expectedFrontmostProcessToken,
     expectedRestoreProcessToken,
+    guarded: Boolean(guarded),
+    humanGestureLookbackMs: normalizedLookbackMs,
+    ...(typeof beforeWriteCheck === "function" ? { beforeWriteCheck } : {}),
   };
-  if (axBridge && typeof axBridge.restoreFrontmostAppDetailed === "function") {
+  if (axBridge && axBridge.enabled !== false && typeof axBridge.restoreFrontmostAppDetailed === "function") {
     try {
       const det = await axBridge.restoreFrontmostAppDetailed(pid, opts);
       if (det?.ok) return true;
-      if (det?.definitive) return false;
-    } catch {}
-  } else if (axBridge && typeof axBridge.restoreFrontmostApp === "function") {
+      if (det?.definitive || opts.guarded) return false;
+    } catch (err) {
+      if (
+        opts.guarded ||
+        err?.definitive ||
+        err?.aborted ||
+        err?.code === "UNDO_WATCH_LEFT" ||
+        err?.code === "WRITE_OUTCOME_UNKNOWN"
+      ) {
+        return false;
+      }
+    }
+  } else if (!opts.guarded && axBridge && axBridge.enabled !== false && typeof axBridge.restoreFrontmostApp === "function") {
     try {
       const ok = await axBridge.restoreFrontmostApp(pid, opts);
       if (ok) return true;
-    } catch {}
+      if (opts.guarded) return false;
+    } catch (err) {
+      if (
+        opts.guarded ||
+        err?.definitive ||
+        err?.aborted ||
+        err?.code === "UNDO_WATCH_LEFT" ||
+        err?.code === "WRITE_OUTCOME_UNKNOWN"
+      ) {
+        return false;
+      }
+    }
+  }
+  if (opts.guarded) return false;
+  if (typeof beforeWriteCheck === "function") {
+    try {
+      beforeWriteCheck();
+    } catch {
+      return false;
+    }
   }
   const expFrontLit = Number(expectedFrontmostPid) > 0 ? Number(expectedFrontmostPid) : 0;
   const expFrontTokLit = JSON.stringify(expectedFrontmostProcessToken || "");
   const expRestoreTokLit = JSON.stringify(expectedRestoreProcessToken || "");
+  const guardedLit = opts.guarded ? "true" : "false";
+  const lookbackSecLit = Math.max(0.05, Math.min(10.0, normalizedLookbackMs / 1000));
   const script = [
     'ObjC.import("AppKit");',
+    'ObjC.import("CoreGraphics");',
     'function tokOf(app) { if (!app || app.isNil() || !app.launchDate || app.launchDate.isNil()) return null; return Number(app.processIdentifier) + ":" + Number(app.launchDate.timeIntervalSince1970).toFixed(6); }',
-    'function tokMatch(a, b) { if (!a || !b) return true; var pa = String(a).split(":"), pb = String(b).split(":"); return pa[0] === pb[0] && Math.abs(Number(pa[1]) - Number(pb[1])) <= 2.0; }',
-    `var expFrontPid = ${expFrontLit}; var expFrontTok = ${expFrontTokLit}; var expRestoreTok = ${expRestoreTokLit};`,
+    'function tokMatch(a, b) { if (!a || !b) return false; var pa = String(a).split(":"), pb = String(b).split(":"); return pa[0] === pb[0] && Math.abs(Number(pa[1]) - Number(pb[1])) <= 2.0; }',
+    `var expFrontPid = ${expFrontLit}; var expFrontTok = ${expFrontTokLit}; var expRestoreTok = ${expRestoreTokLit}; var guarded = ${guardedLit}; var lookbackSec = ${lookbackSecLit};`,
+    'if (guarded && (!expFrontPid || expFrontPid <= 0)) { "missing_expected_frontmost"; } else if (guarded && typeof $.CGEventSourceSecondsSinceLastEventType !== "function") { "gesture_probe_unavailable"; } else if (guarded && (Number($.CGEventSourceSecondsSinceLastEventType(1, 1)) < lookbackSec || Number($.CGEventSourceSecondsSinceLastEventType(1, 3)) < lookbackSec || Number($.CGEventSourceSecondsSinceLastEventType(1, 25)) < lookbackSec || Number($.CGEventSourceSecondsSinceLastEventType(1, 12)) < lookbackSec)) { "human_gesture_recent"; } else {',
     "var cur = $.NSWorkspace.sharedWorkspace.frontmostApplication;",
-    'if (expFrontPid > 0) { if (!cur || cur.isNil() || Number(cur.processIdentifier) !== expFrontPid) { "foreground_changed"; } else if (expFrontTok && !tokMatch(tokOf(cur), expFrontTok)) { "foreground_token_changed"; } else { var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + pid + '); if (a && !a.isNil() && !Boolean(a.terminated) && (!expRestoreTok || tokMatch(tokOf(a), expRestoreTok))) { a.activateWithOptions(2) ? "ok" : "fail"; } else { "none"; } } } else { var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + pid + '); if (a && !a.isNil() && !Boolean(a.terminated) && (!expRestoreTok || tokMatch(tokOf(a), expRestoreTok))) { a.activateWithOptions(2) ? "ok" : "fail"; } else { "none"; } }',
+    'if (expFrontPid > 0 || expFrontTok) { if (!cur || cur.isNil() || (expFrontPid > 0 && Number(cur.processIdentifier) !== expFrontPid)) { "foreground_changed"; } else if (expFrontTok && !tokMatch(tokOf(cur), expFrontTok)) { "foreground_token_changed"; } else { var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + pid + '); if (a && !a.isNil() && !Boolean(a.terminated) && (!expRestoreTok || tokMatch(tokOf(a), expRestoreTok))) { a.activateWithOptions(2) ? "ok" : "fail"; } else { "none"; } } } else { var a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(' + pid + '); if (a && !a.isNil() && !Boolean(a.terminated) && (!expRestoreTok || tokMatch(tokOf(a), expRestoreTok))) { a.activateWithOptions(2) ? "ok" : "fail"; } else { "none"; } }',
+    "}",
   ].join(" ");
   try {
     const { stdout } = await execFileAsync("/usr/bin/osascript", ["-l", "JavaScript", "-e", script], {
@@ -842,20 +893,25 @@ export async function dispatchBackgroundPointClickDetailed(
     axBridge = null,
     wid = null,
     bounds = null,
-    allowAppPostFallback = true,
+    allowAppPostFallback = false,
+    requiredWindowId = null,
+    expectedProcessToken = null,
     syntheticTag = 0,
     beforeWriteCheck = null,
   } = {}
 ) {
-  if (process.platform !== "darwin") return { delivered: false, method: null };
+  if (process.platform !== "darwin") return { delivered: false, deliveryState: "not_sent", method: null, reason: "non_darwin" };
   if (!Number.isInteger(pid) || pid <= 0 || !isProcessAlive(pid)) {
-    return { delivered: false, method: null };
+    return { delivered: false, deliveryState: "not_sent", method: null, reason: "invalid_pid" };
   }
   if (!Number.isFinite(screenX) || !Number.isFinite(screenY)) {
-    return { delivered: false, method: null };
+    return { delivered: false, deliveryState: "not_sent", method: null, reason: "invalid_coordinates" };
   }
 
-  if (axBridge && typeof axBridge.postWindowClick === "function") {
+  const reqWid = Number(requiredWindowId) > 0 ? Number(requiredWindowId) : 0;
+  const effAllowAppPost = reqWid > 0 ? false : Boolean(allowAppPostFallback);
+
+  if (axBridge && axBridge.enabled !== false && typeof axBridge.postWindowClick === "function") {
     try {
       const res = await axBridge.postWindowClick(pid, {
         x: screenX,
@@ -865,11 +921,24 @@ export async function dispatchBackgroundPointClickDetailed(
         windowBounds: bounds,
         button,
         clickCount,
-        allowAppPostFallback,
+        allowAppPostFallback: effAllowAppPost,
+        requiredWindowId: reqWid > 0 ? reqWid : null,
+        expectedProcessToken,
         syntheticTag,
         beforeWriteCheck,
       });
       throwIfSentUnknown(res, "point_click");
+      if (res?.fatal && (res.code === "SECURITY_PROMPT_PROTECTED" || res.code === "SECURITY_PROMPT_UNVERIFIED")) {
+        return {
+          delivered: false,
+          deliveryState: res.deliveryState || "not_sent",
+          fatal: true,
+          code: res.code,
+          method: res.method || "window_post",
+          reason: res.reason || res.code,
+          securityPrompt: res.securityPrompt,
+        };
+      }
       if (res?.delivered) {
         return {
           delivered: true,
@@ -896,75 +965,34 @@ export async function dispatchBackgroundPointClickDetailed(
           reason: res.reason,
         };
       }
+      if (!effAllowAppPost) {
+        return { delivered: false, method: "window_post" };
+      }
+      return {
+        delivered: false,
+        deliveryState: "not_sent",
+        method: res?.method || "window_post",
+        reason: res?.reason || "route_unavailable",
+      };
     } catch (err) {
       rethrowIfWriteOutcomeUnknown(err);
+      if (err?.aborted) throw err;
+      return {
+        delivered: false,
+        deliveryState: "not_sent",
+        method: "window_post",
+        reason: err?.message || "route_unavailable",
+      };
     }
   }
 
-  if (!allowAppPostFallback) {
-    return { delivered: false, method: "window_post" };
-  }
   beforeWriteCheck?.();
-
-  const btn = String(button || "left").toLowerCase();
-  const count = Math.max(1, Math.min(3, Number.parseInt(String(clickCount ?? 1), 10) || 1));
-  const downConst =
-    btn === "right"
-      ? "$.kCGEventRightMouseDown"
-      : btn === "middle"
-        ? "$.kCGEventOtherMouseDown"
-        : "$.kCGEventLeftMouseDown";
-  const upConst =
-    btn === "right"
-      ? "$.kCGEventRightMouseUp"
-      : btn === "middle"
-        ? "$.kCGEventOtherMouseUp"
-        : "$.kCGEventLeftMouseUp";
-  const btnConst =
-    btn === "right"
-      ? "$.kCGMouseButtonRight"
-      : btn === "middle"
-        ? "$.kCGMouseButtonCenter"
-        : "$.kCGMouseButtonLeft";
-
-  const ptX = Number(screenX.toFixed(2));
-  const ptY = Number(screenY.toFixed(2));
-  const tagNum = Number(syntheticTag) > 0 ? Number(syntheticTag) : 0;
-  const script = [
-    "(function () {",
-    'ObjC.import("ApplicationServices");',
-    'ObjC.import("CoreGraphics");',
-    'ObjC.bindFunction("CFRelease", ["void", ["void*"]]);',
-    JXA_TRUST_GUARD_PREAMBLE,
-    `var pt = { x: ${ptX}, y: ${ptY} };`,
-    `var tag = ${tagNum};`,
-    "var anyPosted = false;",
-    "try {",
-    `for (var c = 1; c <= ${count}; c++) {`,
-    `  var down = $.CGEventCreateMouseEvent(null, ${downConst}, pt, ${btnConst});`,
-    `  var up = $.CGEventCreateMouseEvent(null, ${upConst}, pt, ${btnConst});`,
-    '  if (!down || !up) { if (down) $.CFRelease(down); if (up) $.CFRelease(up); return anyPosted ? "sent_unknown" : "not_sent"; }',
-    `  if (tag) { $.CGEventSetIntegerValueField(down, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag); $.CGEventSetIntegerValueField(up, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag); }`,
-    "  $.CGEventSetIntegerValueField(down, $.kCGMouseEventClickState, c);",
-    "  $.CGEventSetIntegerValueField(up, $.kCGMouseEventClickState, c);",
-    "  anyPosted = true;",
-    `  $.CGEventPostToPid(${pid}, down);`,
-    "  $.CFRelease(down);",
-    "  $.usleep(18000);",
-    `  $.CGEventPostToPid(${pid}, up);`,
-    "  $.CFRelease(up);",
-    "  if (c < " + count + ") $.usleep(28000);",
-    "}",
-    'return "ok";',
-    '} catch (e) { return anyPosted ? "sent_unknown" : "not_sent"; }',
-    "})();",
-  ].join(" ");
-
-  return runJxaPointScript(script, {
-    partialReason: "partial_point_click_post",
-    unknownReason: "point_click_outcome_unknown",
-    timeoutMs: 2500,
-  });
+  return {
+    delivered: false,
+    deliveryState: "not_sent",
+    method: null,
+    reason: "route_unavailable",
+  };
 }
 
 export async function dispatchBackgroundPointClick(pid, screenX, screenY, options = {}) {
@@ -973,7 +1001,8 @@ export async function dispatchBackgroundPointClick(pid, screenX, screenY, option
 }
 
 /**
- * Non-activating PID-targeted background drag (`CGEventPostToPid`) mapped directly in screen points.
+ * Fail-closed PID point-drag stub: one-shot JXA PID drag is disabled in M2 because it lacks a
+ * PersistentAxBridge terminal security-prompt and pinned-window provenance gate.
  */
 export async function dispatchBackgroundPointDragDetailed(
   pid,
@@ -981,7 +1010,7 @@ export async function dispatchBackgroundPointDragDetailed(
   fromScreenY,
   toScreenX,
   toScreenY,
-  { syntheticTag = 0, beforeWriteCheck = null } = {}
+  { beforeWriteCheck = null } = {}
 ) {
   if (process.platform !== "darwin") {
     return { delivered: false, deliveryState: "not_sent", method: null, reason: "unsupported_platform" };
@@ -998,72 +1027,14 @@ export async function dispatchBackgroundPointDragDetailed(
     return { delivered: false, deliveryState: "not_sent", method: null, reason: "invalid_coordinates" };
   }
 
-  const x0 = Number(fromScreenX.toFixed(2));
-  const y0 = Number(fromScreenY.toFixed(2));
-  const x1 = Number(toScreenX.toFixed(2));
-  const y1 = Number(toScreenY.toFixed(2));
-  const tagNum = Number(syntheticTag) > 0 ? Number(syntheticTag) : 0;
-  const script = [
-    "(function () {",
-    'ObjC.import("ApplicationServices");',
-    'ObjC.import("CoreGraphics");',
-    'ObjC.bindFunction("CFRelease", ["void", ["void*"]]);',
-    JXA_TRUST_GUARD_PREAMBLE,
-    `var p0 = { x: ${x0}, y: ${y0} }, p1 = { x: ${x1}, y: ${y1} };`,
-    `var tag = ${tagNum};`,
-    "var anyPosted = false;",
-    "var upPosted = false;",
-    "var lastDragPt = p0;",
-    "var postRescueUp = function () {",
-    "  if (!anyPosted || upPosted) return;",
-    "  try {",
-    "    var rUp = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, lastDragPt, $.kCGMouseButtonLeft);",
-    "    if (rUp) {",
-    `      if (tag) $.CGEventSetIntegerValueField(rUp, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag);`,
-    `      $.CGEventPostToPid(${pid}, rUp);`,
-    "      $.CFRelease(rUp);",
-    "      upPosted = true;",
-    "    }",
-    "  } catch (eu) {}",
-    "};",
-    "try {",
-    "var down = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, p0, $.kCGMouseButtonLeft);",
-    'if (!down) { return "not_sent"; }',
-    `if (tag) $.CGEventSetIntegerValueField(down, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag);`,
-    "anyPosted = true;",
-    `$.CGEventPostToPid(${pid}, down);`,
-    "$.CFRelease(down);",
-    "for (var s = 1; s <= 5; s++) {",
-    "  $.usleep(14000);",
-    "  var t = s / 5;",
-    "  var pm = { x: p0.x + (p1.x - p0.x) * t, y: p0.y + (p1.y - p0.y) * t };",
-    "  lastDragPt = pm;",
-    "  var drag = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDragged, pm, $.kCGMouseButtonLeft);",
-    '  if (!drag) { postRescueUp(); return "sent_unknown"; }',
-    `  if (tag) $.CGEventSetIntegerValueField(drag, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag);`,
-    `  $.CGEventPostToPid(${pid}, drag);`,
-    "  $.CFRelease(drag);",
-    "}",
-    "$.usleep(18000);",
-    "lastDragPt = p1;",
-    "var up = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, p1, $.kCGMouseButtonLeft);",
-    'if (!up) { return "sent_unknown"; }',
-    `if (tag) $.CGEventSetIntegerValueField(up, ${CG_EVENT_SOURCE_USER_DATA_FIELD}, tag);`,
-    "upPosted = true;",
-    `$.CGEventPostToPid(${pid}, up);`,
-    "$.CFRelease(up);",
-    'return "ok";',
-    '} catch (e) { postRescueUp(); return anyPosted ? "sent_unknown" : "not_sent"; }',
-    "})();",
-  ].join(" ");
-
   beforeWriteCheck?.();
 
-  return runJxaPointScript(script, {
-    partialReason: "partial_point_drag_post",
-    unknownReason: "point_drag_outcome_unknown",
-    timeoutMs: 3000,
-  });
+  return {
+    delivered: false,
+    deliveryState: "not_sent",
+    method: null,
+    reason: "route_unavailable",
+  };
 }
 
 export async function dispatchBackgroundPointDrag(

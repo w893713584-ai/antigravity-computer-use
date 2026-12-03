@@ -1,8 +1,15 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { existsSync, statSync } from "node:fs";
+import {
+  buildActionReceipt,
+  extractReusableQueryTerm,
+  normalizeToReceiptV1,
+} from "./action-receipt.mjs";
+import { attachDeliveryReceipt } from "./action-executor.mjs";
 import { isWriteOutcomeUnknown } from "./ax-bridge.mjs";
 import { extractResultImage, extractResultText } from "./background-policy.mjs";
+import { verifyWindowState } from "./state-verifier.mjs";
 import {
   REPL_MAX_BINDINGS_BYTES,
   REPL_MAX_CALLS_PER_RUN,
@@ -11,6 +18,7 @@ import {
   SCRIPT_RUNNER_APP_PATH,
   SCRIPT_RUNNER_BIN_PATH,
   isLocalHttpPreviewHost,
+  isStrictlyReadOnlyToolCall,
 } from "./constants.mjs";
 import { verifyNativeAppBundle } from "./native-distribution.mjs";
 import {
@@ -40,19 +48,48 @@ function classifyToolErrorCode(text) {
 }
 
 function formatWriteUnknownErrorText(message) {
-  const msg = String(message || "Write outcome unknown");
-  return /^\[WRITE_OUTCOME_UNKNOWN\]/u.test(msg)
-    ? `Error: ${msg}`
-    : `Error: [WRITE_OUTCOME_UNKNOWN] ${msg}`;
+  const raw = String(message || "Write outcome unknown");
+  const withAdvice = /观察原窗口，勿重发/u.test(raw) ? raw : `${raw}（观察原窗口，勿重发）`;
+  return /^\[WRITE_OUTCOME_UNKNOWN\]/u.test(withAdvice)
+    ? `Error: ${withAdvice}`
+    : `Error: [WRITE_OUTCOME_UNKNOWN] ${withAdvice}`;
 }
 
-function buildWriteUnknownReplResult(collectedContent) {
-  return {
-    ...truncateMcpResultTo256KiB({ content: collectedContent, isError: true }),
-    deliveryState: "sent_unknown",
-    fatal: true,
-    code: "WRITE_OUTCOME_UNKNOWN",
-  };
+function buildWriteUnknownReplResult(
+  collectedContent,
+  unknownReceipt = null,
+  fallbackTarget = null,
+  fallbackRoute = null,
+  queryTerm = ""
+) {
+  const v1 = unknownReceipt
+    ? normalizeToReceiptV1({
+        ...unknownReceipt,
+        dispatch: "sent_unknown",
+        effect: "not_checked",
+        queryTerm: unknownReceipt.next_call?.arguments?.text || queryTerm,
+      })
+    : buildActionReceipt({
+        dispatch: "sent_unknown",
+        effect: "not_checked",
+        route: fallbackRoute || undefined,
+        target: fallbackTarget || undefined,
+        queryTerm,
+      });
+  const clamped = truncateMcpResultTo256KiB({
+    content: collectedContent,
+    isError: true,
+    structuredContent: v1,
+  });
+  return attachDeliveryReceipt(
+    {
+      ...clamped,
+      deliveryState: "sent_unknown",
+      fatal: true,
+      code: "WRITE_OUTCOME_UNKNOWN",
+    },
+    v1
+  );
 }
 
 function validateBindingsPayload(bindings, sessionData) {
@@ -429,6 +466,10 @@ export class StrictReplSessionManager {
     let callInFlight = false;
     let timedOut = false;
     let abortedReason = null;
+    let lastMutatingTarget = null;
+    let lastMutatingRoute = null;
+    let lastMutatingQueryTerm = "";
+    let lastUnknownReceipt = null;
 
     let slotAcquired = false;
     let child = null;
@@ -598,6 +639,27 @@ export class StrictReplSessionManager {
           return;
         }
 
+        const abortOnUnknownOutcome = (toolRes, fallbackLabel) => {
+          if (!isWriteOutcomeUnknown(toolRes)) return false;
+          const errText = extractResultText(toolRes) || `${fallbackLabel} outcome unknown`;
+          lastUnknownReceipt =
+            toolRes?.structuredContent ||
+            buildActionReceipt({
+              dispatch: "sent_unknown",
+              effect: "not_checked",
+              route: toolRes?._deliveryReceipt?.route || lastMutatingRoute,
+              target: toolRes?._deliveryReceipt?.target || lastMutatingTarget,
+              queryTerm: lastMutatingQueryTerm,
+            });
+          killChildNow({
+            code: "WRITE_OUTCOME_UNKNOWN",
+            message: errText,
+            deliveryState: "sent_unknown",
+          });
+          replyErr("WRITE_OUTCOME_UNKNOWN", errText);
+          return true;
+        };
+
         if (op === "cua.getApp") {
           const reqApp = typeof args.app === "string" ? args.app.trim() : "";
           if (!reqApp) {
@@ -607,17 +669,19 @@ export class StrictReplSessionManager {
           let initialStateText = "";
           if (args.initialState !== false) {
             const allowLaunch = args.allow_launch === true || args.allowLaunch === true;
-            if (allowLaunch) {
-              callInFlightMutating = true;
-            }
+            const allowWake =
+              args.allow_renderer_wake !== false && args.allowRendererWake !== false;
+            const getAppArgs = {
+              app: reqApp,
+              text_limit: "max",
+              window_placement: "keep",
+              ...(allowLaunch ? { allow_launch: true } : {}),
+              ...(!allowWake ? { allow_renderer_wake: false } : {}),
+            };
+            callInFlightMutating = !isStrictlyReadOnlyToolCall("get_app_state", getAppArgs);
             const stateRes = await this.#broker.executeToolCall(
               "get_app_state",
-              {
-                app: reqApp,
-                text_limit: "max",
-                window_placement: "keep",
-                ...(allowLaunch ? { allow_launch: true } : {}),
-              },
+              getAppArgs,
               {
                 source: "ai-repl",
                 parentOperation: operation,
@@ -626,6 +690,9 @@ export class StrictReplSessionManager {
                 previewScope,
               }
             );
+            if (abortOnUnknownOutcome(stateRes, "get_app_state")) {
+              return;
+            }
             if (stateRes?.isError) {
               const msgTxt = extractResultText(stateRes);
               replyErr(classifyToolErrorCode(msgTxt), msgTxt);
@@ -687,10 +754,60 @@ export class StrictReplSessionManager {
           handle.processToken = liveMeta.processToken || handle.processToken || null;
         }
 
+        if (op === "app.verifyState") {
+          const verifyRes = await verifyWindowState({
+            windowId: args.windowId,
+            expectedTarget: args.expectedTarget,
+            predicates: args.predicates,
+            timeoutMs: args.timeoutMs,
+            stableSamples: args.stableSamples,
+            signal: operation.signal,
+            actionMetrics: this.#broker?.actionMetrics || null,
+            readObservation: ({ remainingBudgetMs, signal: obsSignal }) =>
+              this.#broker.sampleWindowObservation({
+                app: handle.app,
+                windowId: args.windowId,
+                expectedTarget: args.expectedTarget,
+                budgetMs: Math.min(450, Math.max(80, remainingBudgetMs || 450)),
+                signal: obsSignal,
+                operation,
+              }),
+          });
+          sendToChild({
+            v: 1,
+            type: "reply",
+            runId,
+            id: msg.id,
+            ok: true,
+            value: verifyRes,
+          });
+          return;
+        }
+
         const { toolName, toolArgs } = buildBrokerToolCallForReplOp(op, args, handle.app);
         callInFlightMutating =
           MUTATING_REPL_TOOLS.has(toolName) ||
-          ((toolName === "get_app_state" || toolName === "query") && toolArgs?.allow_launch === true);
+          !isStrictlyReadOnlyToolCall(toolName, toolArgs);
+        if (callInFlightMutating) {
+          const curMeta = this.#broker.registry.getMeta(handle.app);
+          const preEl =
+            toolArgs?.element_index !== undefined
+              ? curMeta?.elements?.get(String(toolArgs.element_index).replace(/^@s\d+:/iu, "")) || null
+              : null;
+          lastMutatingTarget = {
+            bundleId: curMeta?.bundleId || (handle.app.includes(".") ? handle.app : null),
+            pid: curMeta?.pid || handle.pid || null,
+            processToken: curMeta?.processToken || handle.processToken || null,
+            windowId: toolArgs?.window_id || curMeta?.windowId || null,
+          };
+          lastMutatingRoute = toolName;
+          lastMutatingQueryTerm = extractReusableQueryTerm({
+            toolName,
+            cleanArgs: toolArgs,
+            preElement: preEl,
+            isSecure: Boolean(preEl?.isSecure),
+          });
+        }
         if (timedOut || runAbort.signal.aborted || operation.signal.aborted) {
           replyErr(timedOut ? "TIMEOUT" : "CANCELLED", "REPL execution aborted before broker dispatch");
           return;
@@ -707,15 +824,23 @@ export class StrictReplSessionManager {
           handle.pid = postMeta.pid;
           handle.processToken = postMeta.processToken || handle.processToken || null;
         }
+        if (callInFlightMutating) {
+          if (toolRes?.structuredContent?.target) {
+            lastMutatingTarget = toolRes.structuredContent.target;
+          } else if (postMeta?.pid && postMeta?.windowId) {
+            lastMutatingTarget = {
+              bundleId: postMeta.bundleId || lastMutatingTarget?.bundleId || null,
+              pid: postMeta.pid,
+              processToken: postMeta.processToken || lastMutatingTarget?.processToken || null,
+              windowId: postMeta.windowId,
+            };
+          }
+          if (toolRes?.structuredContent?.route) {
+            lastMutatingRoute = toolRes.structuredContent.route;
+          }
+        }
 
-        if (isWriteOutcomeUnknown(toolRes)) {
-          const errText = extractResultText(toolRes) || `${toolName} outcome unknown`;
-          killChildNow({
-            code: "WRITE_OUTCOME_UNKNOWN",
-            message: errText,
-            deliveryState: "sent_unknown",
-          });
-          replyErr("WRITE_OUTCOME_UNKNOWN", errText);
+        if (abortOnUnknownOutcome(toolRes, toolName)) {
           return;
         }
         if (toolRes?.isError) {
@@ -794,6 +919,7 @@ export class StrictReplSessionManager {
         }
 
         const receipt = toolRes?._deliveryReceipt || null;
+        const v1Receipt = toolRes?.structuredContent || receipt?.v1 || null;
         sendToChild({
           v: 1,
           type: "reply",
@@ -807,6 +933,9 @@ export class StrictReplSessionManager {
                 ...(receipt.route ? { route: receipt.route } : {}),
                 ...(receipt.executedRoute ? { executedRoute: receipt.executedRoute } : {}),
                 ...(receipt.requestedRoute ? { requestedRoute: receipt.requestedRoute } : {}),
+                ...(receipt.deliveryScope ? { deliveryScope: receipt.deliveryScope } : {}),
+                ...(v1Receipt?.target ? { target: v1Receipt.target } : {}),
+                ...(v1Receipt ? { structuredContent: v1Receipt } : {}),
               }
             : { ok: true },
         });
@@ -820,6 +949,10 @@ export class StrictReplSessionManager {
             ...(isWriteUnk ? { deliveryState: "sent_unknown" } : {}),
           });
           replyErr(err.code || "PAUSED", err.message);
+          return;
+        }
+        if (err?.code === "INVALID_ARGS") {
+          replyErr("INVALID_ARGS", err.message);
           return;
         }
         replyErr("REPL_RPC_ERROR", err instanceof Error ? err.message : String(err));
@@ -1020,12 +1153,22 @@ export class StrictReplSessionManager {
       }
 
       if (abortedReason?.code === "WRITE_OUTCOME_UNKNOWN" || abortedReason?.deliveryState === "sent_unknown") {
+        const preservedTarget = lastMutatingTarget;
+        const preservedReceipt = lastUnknownReceipt;
+        const preservedRoute = lastMutatingRoute;
+        const preservedQuery = lastMutatingQueryTerm;
         this.#wipeSessionState(session);
         collectedContent.push({
           type: "text",
           text: formatWriteUnknownErrorText(abortedReason.message),
         });
-        return buildWriteUnknownReplResult(collectedContent);
+        return buildWriteUnknownReplResult(
+          collectedContent,
+          preservedReceipt,
+          preservedTarget,
+          preservedRoute,
+          preservedQuery
+        );
       }
 
       if (outcome.kind === "done" && outcome.ok) {
@@ -1077,6 +1220,10 @@ export class StrictReplSessionManager {
         const isWriteUnk = errCode === "WRITE_OUTCOME_UNKNOWN";
         const isTakeoverErr = errCode === "PAUSED" || errCode === "CANCELLED";
         const isCpuErr = errCode === "CPU_TIME_LIMIT";
+        const preservedTarget = lastMutatingTarget;
+        const preservedReceipt = lastUnknownReceipt;
+        const preservedRoute = lastMutatingRoute;
+        const preservedQuery = lastMutatingQueryTerm;
         if (isTakeoverErr || isCpuErr || isWriteUnk) {
           // Wipe bindings & handles on CPU limit, write-unknown, or takeover/cancel; preserve only on ordinary JS errors
           this.#wipeSessionState(session);
@@ -1090,11 +1237,21 @@ export class StrictReplSessionManager {
               : `Error: ${errMsg}`,
         });
         return isWriteUnk
-          ? buildWriteUnknownReplResult(collectedContent)
+          ? buildWriteUnknownReplResult(
+              collectedContent,
+              preservedReceipt,
+              preservedTarget,
+              preservedRoute,
+              preservedQuery
+            )
           : truncateMcpResultTo256KiB({ content: collectedContent, isError: true });
       }
 
       // Timeout, CPU kill, crash, fatal sandbox error, pause, cancel, or write-unknown -> ALWAYS wipe session!
+      const preservedTarget = lastMutatingTarget;
+      const preservedReceipt = lastUnknownReceipt;
+      const preservedRoute = lastMutatingRoute;
+      const preservedQuery = lastMutatingQueryTerm;
       this.#wipeSessionState(session);
       const isWriteUnkOutcome =
         outcome.code === "WRITE_OUTCOME_UNKNOWN" || outcome.deliveryState === "sent_unknown";
@@ -1107,7 +1264,13 @@ export class StrictReplSessionManager {
           : `Error: ${outcome.message}`;
       collectedContent.push({ type: "text", text: errText });
       return isWriteUnkOutcome
-        ? buildWriteUnknownReplResult(collectedContent)
+        ? buildWriteUnknownReplResult(
+            collectedContent,
+            preservedReceipt,
+            preservedTarget,
+            preservedRoute,
+            preservedQuery
+          )
         : truncateMcpResultTo256KiB({ content: collectedContent, isError: true });
     } finally {
       clearTimeout(wallTimer);

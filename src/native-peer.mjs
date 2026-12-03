@@ -2,26 +2,31 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import path from "node:path";
-import { OPEN_COMPUTER_USE_BIN, buildNativeEnv, resolveSafeSystemTmpDir } from "./constants.mjs";
+import {
+  OPEN_COMPUTER_USE_BIN,
+  READ_ONLY_DESKTOP_TOOLS,
+  buildNativeEnv,
+  resolveSafeSystemTmpDir,
+} from "./constants.mjs";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
-const READ_ONLY_TOOLS = new Set(["list_apps", "get_app_state", "query"]);
 const TRANSIENT_AGENT_ERR_RE =
   /agent closed the connection|NSCocoaErrorDomain\s+Code=3840|Code=3840|NSPOSIXErrorDomain\s+Code=61|exited\s*\(|child process is not running/iu;
 
 let nextPeerNamespaceSeq = 1;
 
-function isReadOnlyMcpRequest(method, params) {
+function isReadOnlyMcpRequest(method, params, options = {}) {
   if (method === "tools/list" || method === "ping") return true;
-  if (method === "tools/call" && READ_ONLY_TOOLS.has(params?.name)) {
-    if (
-      (params?.name === "get_app_state" || params?.name === "query") &&
-      params?.arguments?.allow_launch === true
-    ) {
-      return false;
-    }
-    return true;
+  if (typeof options?.readOnly === "boolean") return options.readOnly;
+  if (method === "tools/call") {
+    const name = params?.name;
+    const callArgs = params?.arguments;
+    return (
+      READ_ONLY_DESKTOP_TOOLS.has(name) &&
+      callArgs?.allow_launch !== true &&
+      callArgs?.window_placement !== "front"
+    );
   }
   return false;
 }
@@ -379,7 +384,7 @@ export class NativeComputerUsePeer extends EventEmitter {
     method,
     params = {},
     timeoutMs = DEFAULT_TIMEOUT_MS,
-    { beforeWriteCheck = null, expectedAgentInstanceId = null } = {}
+    { beforeWriteCheck = null, expectedAgentInstanceId = null, readOnly = undefined } = {}
   ) {
     if (!this.child) {
       return Promise.reject(new Error(`${this.name} child process is not running`));
@@ -402,7 +407,7 @@ export class NativeComputerUsePeer extends EventEmitter {
       staleErr.notSent = true;
       return Promise.reject(staleErr);
     }
-    const mutating = !isReadOnlyMcpRequest(method, params);
+    const mutating = !isReadOnlyMcpRequest(method, params, { readOnly });
     return new Promise((resolve, reject) => {
       const timer =
         timeoutMs > 0
@@ -498,9 +503,11 @@ export class NativeComputerUsePeer extends EventEmitter {
   request(method, params = {}, timeoutMs = DEFAULT_TIMEOUT_MS, options = {}) {
     const beforeWriteCheck =
       typeof options?.beforeWriteCheck === "function" ? options.beforeWriteCheck : null;
+    const prepareDispatch =
+      typeof options?.prepareDispatch === "function" ? options.prepareDispatch : null;
     const expectedAgentInstanceId = options?.expectedAgentInstanceId || null;
     const signal = options?.signal || null;
-    const readOnly = isReadOnlyMcpRequest(method, params);
+    const readOnly = isReadOnlyMcpRequest(method, params, options);
     const task = this.queue.then(async () => {
       try {
         if (readOnly && signal?.aborted) {
@@ -511,9 +518,16 @@ export class NativeComputerUsePeer extends EventEmitter {
         if (readOnly && signal?.aborted) {
           throw createCancelledError();
         }
+        if (prepareDispatch) {
+          await prepareDispatch();
+          if (readOnly && signal?.aborted) {
+            throw createCancelledError();
+          }
+        }
         const res = await this.#rawRequest(method, params, timeoutMs, {
           beforeWriteCheck,
           expectedAgentInstanceId,
+          readOnly,
         });
         if (
           res?.isError &&
@@ -542,6 +556,7 @@ export class NativeComputerUsePeer extends EventEmitter {
           return this.#rawRequest(method, params, timeoutMs, {
             beforeWriteCheck,
             expectedAgentInstanceId,
+            readOnly,
           });
         }
         throw err;

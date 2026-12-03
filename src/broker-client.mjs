@@ -8,6 +8,7 @@ import {
   BROKER_SOCKET_PATH,
   BROKER_SPAWN_LOCK_PATH,
   MAX_LINE_BUFFER_BYTES,
+  isStrictlyReadOnlyToolCall,
   resolvePreviewScope,
   sanitizeHostEnv,
   sanitizePreviewScope,
@@ -17,20 +18,13 @@ import { ComputerUseBrokerServer } from "./broker-sidecar.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BROKER_SCRIPT_PATH = path.join(__dirname, "broker-sidecar.mjs");
 const DEFAULT_TIMEOUT_MS = 45_000;
-const READ_ONLY_TOOLS = new Set(["list_apps", "get_app_state", "query"]);
 const RECONNECTABLE_ERR_RE = /ENOENT|ECONNREFUSED|EACCES|EPIPE|ECONNRESET|socket closed/i;
 const MISSING_DAEMON_ERR_RE = /ENOENT|ECONNREFUSED/i;
 
 function isMutatingRpc(method, params) {
   if (method === "repl/run" || method === "repl/reset") return true;
   if (method !== "tools/call") return false;
-  if (
-    (params?.name === "get_app_state" || params?.name === "query") &&
-    params?.arguments?.allow_launch === true
-  ) {
-    return true;
-  }
-  return !READ_ONLY_TOOLS.has(params?.name);
+  return !isStrictlyReadOnlyToolCall(params?.name, params?.arguments);
 }
 
 function describeRpcAction(method, params) {
@@ -47,7 +41,7 @@ function createWriteOutcomeUnknownError(rawErr, { method, params } = {}) {
   const rawMsg = rawErr instanceof Error ? rawErr.message : String(rawErr || "broker socket closed");
   const label = describeRpcAction(method, params);
   const err = new Error(
-    `[WRITE_OUTCOME_UNKNOWN] 动作请求 (${label}) 已发送至 Broker 后连接中断或超时，执行结果未知且无法判断能否安全重试；请先调用 get_app_state 检查界面状态后再决定下一步 (${rawMsg})`,
+    `[WRITE_OUTCOME_UNKNOWN] 动作请求 (${label}) 已发送至 Broker 后连接中断或超时，执行结果未知且无法判断能否安全重试；请先观察原窗口，勿重发 (${rawMsg})`,
     { cause: rawErr }
   );
   err.code = "WRITE_OUTCOME_UNKNOWN";

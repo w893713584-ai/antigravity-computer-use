@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 import process from "node:process";
+import { buildActionReceipt, formatShortReceiptFooter } from "./action-receipt.mjs";
+import { attachDeliveryReceipt } from "./action-executor.mjs";
 import { isWriteOutcomeUnknown } from "./ax-bridge.mjs";
 import {
   REPL_MAX_RESULT_BYTES,
@@ -111,21 +113,30 @@ export async function runReplMcpServer() {
         }
         const msg = err instanceof Error ? err.message : String(err);
         if (isWriteOutcomeUnknown(err)) {
-          return {
-            ...truncateMcpResultTo256KiB({
-              isError: true,
-              content: [
-                {
-                  type: "text",
-                  text: `${msg}\n[Delivery: sent_unknown | ErrorCode: WRITE_OUTCOME_UNKNOWN | SafeToRetry: false]`,
-                },
-              ],
-            }),
-            code: "WRITE_OUTCOME_UNKNOWN",
-            deliveryState: "sent_unknown",
-            safeToRetry: false,
-            fatal: true,
-          };
+          const v1 = buildActionReceipt({
+            dispatch: "sent_unknown",
+            effect: "not_checked",
+            route: params?.name || undefined,
+          });
+          return attachDeliveryReceipt(
+            {
+              ...truncateMcpResultTo256KiB({
+                isError: true,
+                structuredContent: v1,
+                content: [
+                  {
+                    type: "text",
+                    text: `${msg}\n${formatShortReceiptFooter(v1)}`,
+                  },
+                ],
+              }),
+              code: "WRITE_OUTCOME_UNKNOWN",
+              deliveryState: "sent_unknown",
+              safeToRetry: false,
+              fatal: true,
+            },
+            v1
+          );
         }
         const text =
           err?.code === "BROKER_UNAVAILABLE" || /BROKER_UNAVAILABLE/u.test(msg)

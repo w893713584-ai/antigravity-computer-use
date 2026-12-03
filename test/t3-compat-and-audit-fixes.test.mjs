@@ -113,7 +113,8 @@ test("T2 & T7 & T1 static fallback: safe short TMPDIR, sanitized host env, host 
 
   const t3Tools = getStaticFallbackTools({ host: "t3" });
   const agyTools = getStaticFallbackTools({ host: "antigravity" });
-  assert.equal(t3Tools.length, 12);
+  assert.equal(t3Tools.length, 13);
+  assert.equal(t3Tools.some((t) => t.name === "invoke_menu"), true);
   assert.equal(t3Tools.some((t) => t.description.includes("sidecar://")), false);
   assert.equal(agyTools.some((t) => t.description.includes(SIDECAR_PILL_MARKDOWN)), true);
 });
@@ -616,6 +617,13 @@ test("B2, B3, B6, B7, B8, B11, B12: takeover multi-chord guard, unknown-agent re
         return 0;
       }
       return -25212;
+    },
+    NSRunningApplication: {
+      runningApplicationWithProcessIdentifier: () => ({
+        isNil: () => false,
+        terminated: false,
+        bundleIdentifier: null,
+      }),
     },
     NSBundle: { bundleWithPath: () => ({ load: false }) },
     NSFileHandle: { fileHandleWithStandardInput: {}, fileHandleWithStandardOutput: {} },

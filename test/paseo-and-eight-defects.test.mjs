@@ -833,3 +833,124 @@ test("Defect #7: Disconnect after mutating click or js dispatch marks WRITE_OUTC
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("M4 read-write boundaries: allow_renderer_wake=false reconnects on broker disconnect while default wake and invoke_menu never replay, and REPL excludes invoke_menu", async () => {
+  const dir = makeShortTmpDir("cua-m4-rw-");
+  const sockPath = path.join(dir, "broker.sock");
+  let noWakeCalls = 0;
+  let wakeCalls = 0;
+  let menuCalls = 0;
+
+  const broker = createFakeUdsBroker(sockPath, (msg, conn) => {
+    if (msg.method === "sidecar/info") {
+      return { result: { webPort: 0, uiToken: "t", brokerBootId: "b-m4" } };
+    }
+    if (msg.method === "tools/call") {
+      const toolName = msg.params?.name;
+      const toolArgs = msg.params?.arguments || {};
+      if (toolName === "get_app_state" && toolArgs.allow_renderer_wake === false) {
+        noWakeCalls += 1;
+        if (noWakeCalls === 1) {
+          conn.destroy();
+          return undefined;
+        }
+        return { result: { isError: false, content: [{ type: "text", text: "strict-read-ok" }] } };
+      }
+      if (toolName === "get_app_state") {
+        wakeCalls += 1;
+        conn.destroy();
+        return undefined;
+      }
+      if (toolName === "invoke_menu") {
+        menuCalls += 1;
+        conn.destroy();
+        return undefined;
+      }
+    }
+    return { result: { ok: true } };
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sockPath, autoSpawn: false });
+
+  try {
+    // 1. Strict read-only get_app_state(allow_renderer_wake: false) auto-replays after disconnect
+    const readRes = await client.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.apple.finder", allow_renderer_wake: false },
+      source: "ai",
+    });
+    assert.equal(noWakeCalls, 2);
+    assert.equal(readRes.content[0].text, "strict-read-ok");
+
+    // 2. Default get_app_state(include_ax: true, wake allowed) fails closed as WRITE_OUTCOME_UNKNOWN without replay
+    await assert.rejects(
+      () =>
+        client.request("tools/call", {
+          name: "get_app_state",
+          arguments: { app: "com.apple.finder" },
+          source: "ai",
+        }),
+      (err) => err?.code === "WRITE_OUTCOME_UNKNOWN" && err?.deliveryState === "sent_unknown"
+    );
+    assert.equal(wakeCalls, 1);
+
+    // 3. invoke_menu fails closed as WRITE_OUTCOME_UNKNOWN without replay
+    await assert.rejects(
+      () =>
+        client.request("tools/call", {
+          name: "invoke_menu",
+          arguments: { app: "com.apple.finder", window_id: 55, path: ["File", "Save"] },
+          source: "ai",
+        }),
+      (err) => err?.code === "WRITE_OUTCOME_UNKNOWN" && err?.deliveryState === "sent_unknown"
+    );
+    assert.equal(menuCalls, 1);
+
+    // 4. invoke_menu is ONLY on main MCP static/broker tools, never REPL JS docs/tools
+    const replTools = getReplToolDefinitions({ host: "paseo" });
+    assert.equal(replTools.some((t) => /invoke_menu|invokeMenu/.test(JSON.stringify(t))), false);
+
+    // 5. Review #7: cua.getApp hitting WRITE_OUTCOME_UNKNOWN terminates REPL child and wipes state
+    const { StrictReplSessionManager } = await import("../src/repl-runner.mjs");
+    const { TakeoverController } = await import("../src/takeover-controller.mjs");
+    const mockBroker = {
+      takeoverController: new TakeoverController(),
+      registry: { getMeta: () => ({ pid: process.pid, bundleId: "com.apple.finder", processToken: `${process.pid}:1`, windowId: 1 }) },
+      async executeToolCall(name) {
+        if (name === "get_app_state") {
+          return {
+            isError: true,
+            code: "WRITE_OUTCOME_UNKNOWN",
+            deliveryState: "sent_unknown",
+            content: [{ type: "text", text: "wake outcome unknown" }],
+          };
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+    };
+    const { SCRIPT_RUNNER_BIN_PATH } = await import("../src/constants.mjs");
+    const replMgr = new StrictReplSessionManager({
+      broker: mockBroker,
+      scriptRunnerBinPath: SCRIPT_RUNNER_BIN_PATH,
+      verifyRunner: false,
+    });
+    try {
+      const tInit = await replMgr.run("m4-getapp-unk", { code: `var survivingBinding = 42; nodeRepl.write("ok");` });
+      assert.equal(tInit.isError, false);
+      const tUnk = await replMgr.run("m4-getapp-unk", {
+        code: `try { await cua.getApp("com.apple.finder"); nodeRepl.write("SURVIVED"); } catch (e) { nodeRepl.write("CAUGHT"); }`,
+      });
+      assert.equal(tUnk.isError, true);
+      assert.match(tUnk.content.map((c) => c.text).join("\n"), /WRITE_OUTCOME_UNKNOWN/);
+      assert.equal(tUnk.content.some((c) => /SURVIVED|CAUGHT/.test(c.text)), false);
+      const tAfter = await replMgr.run("m4-getapp-unk", { code: `nodeRepl.write(typeof survivingBinding);` });
+      assert.equal(tAfter.content[0].text, "undefined");
+    } finally {
+      await replMgr.closeAll();
+    }
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

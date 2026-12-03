@@ -11,8 +11,16 @@ import {
   evaluateScreenshotMetaProof,
   normalizeElementBounds,
 } from "./app-snapshot-registry.mjs";
-import { dedupeSpatiallyOverlappingMatches } from "./action-executor.mjs";
+import {
+  buildActionReceipt,
+  extractReusableQueryTerm,
+} from "./action-receipt.mjs";
+import { attachDeliveryReceipt, dedupeSpatiallyOverlappingMatches } from "./action-executor.mjs";
 import { normalizeRectPt } from "./preview-geometry.mjs";
+import {
+  evaluateObservationPredicates,
+  legacyExpectToPredicates,
+} from "./state-verifier.mjs";
 import { isTakeoverAbortedError } from "./takeover-controller.mjs";
 
 /**
@@ -30,9 +38,35 @@ export function buildActToolResult({
   steps = 0,
   matchCount = 0,
   route = null,
+  deliveryScope = null,
+  dispatchTarget = null,
+  queryTerm = "",
   windowTitle = null,
   latestImage = null,
+  fatal = false,
+  securityPrompt = null,
 } = {}) {
+  const isSecurityPromptCode =
+    code === "SECURITY_PROMPT_PROTECTED" || code === "SECURITY_PROMPT_UNVERIFIED";
+  const receiptDispatch =
+    deliveryState === "sent_unknown" ? "sent_unknown" : sent ? "sent" : "not_sent";
+  const receiptEffect =
+    receiptDispatch !== "sent" ? "not_checked" : verified ? "verified" : "unconfirmed";
+  const receiptCode =
+    receiptDispatch === "sent_unknown"
+      ? "WRITE_OUTCOME_UNKNOWN"
+      : isError
+        ? code || (typeof status === "string" ? status.toUpperCase() : undefined)
+        : undefined;
+  const receiptV1 = buildActionReceipt({
+    dispatch: receiptDispatch,
+    effect: receiptEffect,
+    code: receiptCode,
+    route,
+    deliveryScope,
+    target: dispatchTarget,
+    queryTerm,
+  });
   const payload = {
     status,
     ...(code ? { code } : {}),
@@ -45,18 +79,23 @@ export function buildActToolResult({
     ...(route ? { route } : {}),
     ...(windowTitle ? { windowTitle } : {}),
     ...(message ? { message } : {}),
+    ...(receiptDispatch === "sent_unknown" && receiptV1.hint ? { hint: receiptV1.hint } : {}),
+    ...(securityPrompt ? { securityPrompt } : {}),
   };
   const prefix = code && isError ? `[${code}] ` : "";
   const content = [{ type: "text", text: `${prefix}${JSON.stringify(payload)}` }];
   if (latestImage?.type === "image" && latestImage.data) {
     content.push(latestImage);
   }
-  return {
+  const out = {
     isError: Boolean(isError),
+    ...(code ? { code } : {}),
     ...(deliveryState ? { deliveryState } : {}),
-    ...(deliveryState === "sent_unknown" ? { fatal: true } : {}),
+    ...(deliveryState === "sent_unknown" || isSecurityPromptCode || fatal ? { fatal: true } : {}),
+    ...(securityPrompt ? { securityPrompt } : {}),
     content,
   };
+  return attachDeliveryReceipt(out, receiptV1);
 }
 
 /**
@@ -74,9 +113,11 @@ export class AtomicActExecutor {
     registry,
     actionExecutor,
     takeoverController,
+    actionMetrics = null,
     getRunningAppIdentityFn = () => null,
     isBrokerPaused = () => false,
     checkAppRunning,
+    readWindowObservation = null,
     safeGetAppState,
     processQueryResult,
     registerOperationTarget = () => {},
@@ -90,9 +131,11 @@ export class AtomicActExecutor {
     this.registry = registry;
     this.actionExecutor = actionExecutor;
     this.takeoverController = takeoverController;
+    this.actionMetrics = actionMetrics;
     this.getRunningAppIdentityFn = getRunningAppIdentityFn;
     this.isBrokerPaused = isBrokerPaused;
     this.checkAppRunning = checkAppRunning;
+    this.readWindowObservation = readWindowObservation;
     this.safeGetAppState = safeGetAppState;
     this.processQueryResult = processQueryResult;
     this.registerOperationTarget = registerOperationTarget;
@@ -103,7 +146,14 @@ export class AtomicActExecutor {
   }
 
   #buildToolResult(opts = {}) {
-    return buildActToolResult(opts);
+    const built = buildActToolResult(opts);
+    if (opts?.deliveryState === "sent_unknown") {
+      this.actionMetrics?.recordDispatchUnknown();
+    }
+    if (opts?.code === "SECURITY_PROMPT_PROTECTED" || opts?.code === "SECURITY_PROMPT_UNVERIFIED") {
+      this.actionMetrics?.recordPromptRefusal();
+    }
+    return built;
   }
 
   #buildTakeoverAbortResult(err, steps = 0, matchCount = 0) {
@@ -540,6 +590,8 @@ export class AtomicActExecutor {
     pid,
     expectSpec,
     {
+      predicates = null,
+      dispatchTarget = null,
       windowId = null,
       defaultWindowId = null,
       explicitWindowPinned = false,
@@ -557,6 +609,13 @@ export class AtomicActExecutor {
         (explicitWindowPinned || (Number(defaultWindowId) > 0 && wantWid !== Number(defaultWindowId)))
     );
     const rem = () => Math.max(50, Math.min(8000, deadlineAt - Date.now()));
+    const mapped = Array.isArray(predicates)
+      ? { ok: true, predicates }
+      : legacyExpectToPredicates(expectSpec);
+    if (!mapped.ok) {
+      return { matched: false, windowTitle: null, image: null };
+    }
+    const activePredicates = mapped.predicates;
 
     let stateReadOk = false;
     let stateAmbiguousMultiWindow = false;
@@ -566,6 +625,43 @@ export class AtomicActExecutor {
 
     focusScope?.enterObservationPhase?.();
     try {
+      const canUseNativeObserve = Boolean(
+        wantWid > 0 &&
+          typeof this.readWindowObservation === "function" &&
+          axBridge &&
+          axBridge.enabled !== false &&
+          typeof axBridge.observeWindow === "function"
+      );
+
+      if (canUseNativeObserve) {
+        if (Date.now() < deadlineAt && !signal?.aborted) {
+          const nativeObs = await this.readWindowObservation(
+            dispatchTarget || {
+              bundleId: this.registry.getMeta(app)?.bundleId || null,
+              pid,
+              processToken: this.registry.getMeta(app)?.processToken || null,
+              windowId: wantWid,
+            },
+            { budgetMs: Math.min(450, rem()), signal }
+          ).catch(() => null);
+          await this.#reclaimObservationFocus(focusScope);
+          if (nativeObs) {
+            const evalOut = evaluateObservationPredicates(nativeObs, activePredicates, {
+              expectedTarget: dispatchTarget || (wantWid > 0 ? { windowId: wantWid, pid } : null),
+            });
+            this.actionMetrics?.recordRendererCoverage(evalOut.observation);
+            return {
+              matched: evalOut.status === "satisfied",
+              status: evalOut.status,
+              windowTitle: evalOut.observation?.title || null,
+              image: null,
+            };
+          }
+          this.actionMetrics?.recordRendererCoverage("unavailable");
+        }
+        return { matched: false, status: "unknown", windowTitle: null, image: null };
+      }
+
       if (!isPinnedNonDefaultWin && Date.now() < deadlineAt && !signal?.aborted) {
         const prevShotMeta = this.registry.getMeta(app)?.actionScreenshotMeta || null;
         const stateRes = await this.safeGetAppState(
@@ -614,15 +710,32 @@ export class AtomicActExecutor {
         }
       }
 
-      const inspectTerm = async (term) => {
-        if (!term) return "inconclusive";
+      // Single-sample observation assembly for mock/peer-only environments without AX observeWindow
+      const sharedObsRows = [];
+      let allQueriesComplete = true;
+      let queriesUsedForAbsence = false;
+      if (!isPinnedNonDefaultWin && stateReadOk && bodyText) {
+        sharedObsRows.push({ kind: "text", role: "AXStaticText", text: bodyText });
+      } else if (!(wantWid > 0) && stateAmbiguousMultiWindow) {
+        allQueriesComplete = false;
+      }
+
+      const seenQueryTerms = new Set();
+      const collectTerm = async (term) => {
+        if (!term || seenQueryTerms.has(term)) return;
+        seenQueryTerms.add(term);
         if (!isPinnedNonDefaultWin && stateReadOk && bodyText && bodyText.includes(term)) {
-          return "present";
+          return;
         }
         if (!(wantWid > 0) && stateAmbiguousMultiWindow) {
-          return "inconclusive";
+          allQueriesComplete = false;
+          return;
         }
-        if (signal?.aborted || Date.now() > deadlineAt) return "inconclusive";
+        if (signal?.aborted || Date.now() > deadlineAt) {
+          allQueriesComplete = false;
+          return;
+        }
+        queriesUsedForAbsence = true;
         const queryLim = wantWid > 0 ? 25 : 5;
         const qRes = await actionPeer
           .callTool(
@@ -632,12 +745,17 @@ export class AtomicActExecutor {
               text: term,
               ...(wantWid > 0 ? { window_id: wantWid } : {}),
               limit: queryLim,
+              allow_launch: false,
+              allow_renderer_wake: false,
             },
             rem()
           )
           .catch(() => null);
         await this.#reclaimObservationFocus(focusScope);
-        if (!qRes || qRes.isError) return "inconclusive";
+        if (!qRes || qRes.isError) {
+          allQueriesComplete = false;
+          return;
+        }
         try {
           const parsed = JSON.parse(extractResultText(qRes));
           const responseWid = Number(parsed?.window_id || 0);
@@ -649,106 +767,81 @@ export class AtomicActExecutor {
             winTitle = String(parsed.window_title);
           }
           if (wantWid > 0 && responseWid > 0 && responseWid !== wantWid) {
-            return "inconclusive";
+            allQueriesComplete = false;
+            return;
           }
           const matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
           if (wantWid > 0 && responseWid === 0) {
-            if (matches.some((m) => Number(m?.window_id || 0) === wantWid)) {
-              return "present";
+            const exactHits = matches.filter((m) => Number(m?.window_id || 0) === wantWid);
+            for (const m of exactHits) {
+              const txt = m.title || m.description || (typeof m.value === "string" ? m.value : "") || m.text || "";
+              if (txt) sharedObsRows.push({ kind: "control", role: m.role || "AXUnknown", text: txt });
             }
-            return "inconclusive";
+            allQueriesComplete = false;
+            return;
           }
-          const matched = matches.some((m) => {
-            if (wantWid > 0) {
-              return Number(m?.window_id || responseWid || 0) === wantWid;
+          for (const m of matches) {
+            if (wantWid > 0 && Number(m?.window_id || responseWid || 0) !== wantWid) {
+              continue;
             }
-            return true;
-          });
-          if (matched) return "present";
+            const txt = m.title || m.description || (typeof m.value === "string" ? m.value : "") || m.text || "";
+            if (txt) sharedObsRows.push({ kind: "control", role: m.role || "AXUnknown", text: txt });
+          }
           if (parsed?.truncated === true || (wantWid > 0 && matches.length >= queryLim)) {
-            return "inconclusive";
+            allQueriesComplete = false;
           }
-          return "absent";
         } catch {
-          return "inconclusive";
+          allQueriesComplete = false;
         }
       };
 
-      const normalizeList = (v) =>
-        Array.isArray(v)
-          ? v
-              .filter((s) => typeof s === "string")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : typeof v === "string" && v.trim()
-            ? [v.trim()]
-            : [];
-
-      const titleTerms = normalizeList(expectSpec.window_title_contains);
-      const allTerms = normalizeList(expectSpec.all_text);
-      const anyTerms = normalizeList(expectSpec.any_text);
-      const vanishTerms = normalizeList(expectSpec.text_disappears);
-      if (
-        titleTerms.length === 0 &&
-        allTerms.length === 0 &&
-        anyTerms.length === 0 &&
-        vanishTerms.length === 0
-      ) {
-        return {
-          matched: false,
-          windowTitle: winTitle || null,
-          image,
-        };
-      }
-
-      if (wantWid > 0 && titleTerms.length > 0 && !winTitle && pid > 0 && typeof axBridge?.resolveActionTarget === "function") {
+      const titlePreds = activePredicates.filter((p) => p.kind === "window_title");
+      const hasTerms = activePredicates.some((p) => p.kind === "text" || p.kind === "any_text");
+      if (wantWid > 0 && titlePreds.length > 0 && !winTitle && pid > 0 && typeof axBridge?.resolveActionTarget === "function") {
         const resolvedWin = await axBridge.resolveActionTarget(pid, { wid: wantWid }).catch(() => null);
         await this.#reclaimObservationFocus(focusScope);
         if (Number(resolvedWin?.wid || 0) === wantWid && resolvedWin?.windowTitle) {
           winTitle = String(resolvedWin.windowTitle);
         }
       }
-
-      let ok = true;
-      if (titleTerms.length > 0) {
-        if (!winTitle || !titleTerms.every((t) => winTitle.includes(t))) {
-          ok = false;
-        }
-      }
-      if (ok && allTerms.length > 0) {
-        for (const term of allTerms) {
-          if (signal?.aborted || (await inspectTerm(term)) !== "present") {
-            ok = false;
-            break;
-          }
-        }
-      }
-      if (ok && anyTerms.length > 0) {
-        let anyMatched = false;
-        for (const term of anyTerms) {
-          if (signal?.aborted) break;
-          if ((await inspectTerm(term)) === "present") {
-            anyMatched = true;
-            break;
-          }
-        }
-        if (!anyMatched) ok = false;
-      }
-      if (ok && vanishTerms.length > 0) {
-        if ((!isPinnedNonDefaultWin && !stateReadOk) || (wantWid === 0 && stateAmbiguousMultiWindow)) {
-          ok = false;
-        } else {
-          for (const term of vanishTerms) {
-            if (signal?.aborted || (await inspectTerm(term)) !== "absent") {
-              ok = false;
-              break;
+      if (hasTerms) {
+        for (const pred of activePredicates) {
+          if (pred.kind === "text") {
+            await collectTerm(pred.text);
+          } else if (pred.kind === "any_text") {
+            for (const t of pred.texts) {
+              await collectTerm(t);
             }
           }
         }
       }
 
+      const hasVanish = activePredicates.some((p) => p.kind === "text" && p.present === false);
+      if (hasVanish && ((!isPinnedNonDefaultWin && !stateReadOk) || (wantWid === 0 && stateAmbiguousMultiWindow))) {
+        allQueriesComplete = false;
+      }
+
+      const fallbackObs = {
+        target: {
+          bundleId: this.registry.getMeta(app)?.bundleId || null,
+          pid: pid || null,
+          processToken: this.registry.getMeta(app)?.processToken || null,
+          windowId: wantWid > 0 ? wantWid : null,
+        },
+        title: winTitle || null,
+        source: "peer_query",
+        sourceTrusted: true,
+        walk_complete: allQueriesComplete && (stateReadOk || queriesUsedForAbsence || !hasTerms),
+        elements_complete: allQueriesComplete,
+        observations: sharedObsRows,
+        observations_truncated: !allQueriesComplete,
+        elements: [],
+        incompleteReasons: allQueriesComplete ? [] : ["ax_read_error"],
+      };
+      const evalOut = evaluateObservationPredicates(fallbackObs, activePredicates);
       return {
-        matched: ok,
+        matched: evalOut.status === "satisfied",
+        status: evalOut.status,
         windowTitle: winTitle || null,
         image,
       };
@@ -786,29 +879,8 @@ export class AtomicActExecutor {
     const hasQuerySelector = Boolean(
       rawTarget && (String(rawTarget.text || "").trim() || String(rawTarget.role || "").trim())
     );
-    const parseExpectField = (v) => {
-      if (v === undefined || v === null) return { valid: true, terms: [] };
-      if (typeof v === "string") {
-        const t = v.trim();
-        return { valid: true, terms: t ? [t] : [] };
-      }
-      if (Array.isArray(v) && v.every((item) => typeof item === "string")) {
-        return { valid: true, terms: v.map((s) => s.trim()).filter(Boolean) };
-      }
-      return { valid: false, terms: [] };
-    };
-    const expAny = expectSpec ? parseExpectField(expectSpec.any_text) : { valid: false, terms: [] };
-    const expAll = expectSpec ? parseExpectField(expectSpec.all_text) : { valid: false, terms: [] };
-    const expVanish = expectSpec ? parseExpectField(expectSpec.text_disappears) : { valid: false, terms: [] };
-    const expTitle = expectSpec ? parseExpectField(expectSpec.window_title_contains) : { valid: false, terms: [] };
-    const hasExpectClause = Boolean(
-      expectSpec &&
-        expAny.valid &&
-        expAll.valid &&
-        expVanish.valid &&
-        expTitle.valid &&
-        expAny.terms.length + expAll.terms.length + expVanish.terms.length + expTitle.terms.length > 0
-    );
+    const mappedExpect = expectSpec ? legacyExpectToPredicates(expectSpec) : { ok: false };
+    const hasExpectClause = mappedExpect.ok;
     const hasExplicitWindowId = args?.window_id !== undefined && args?.window_id !== null;
     const validExplicitWindowId =
       !hasExplicitWindowId ||
@@ -818,15 +890,21 @@ export class AtomicActExecutor {
         Number(args.window_id) > 0);
     const mouseButton = String(args?.mouse_button ?? "left").toLowerCase();
     const validButton = ["left", "right", "middle"].includes(mouseButton);
-    if (!app || !hasQuerySelector || !hasExpectClause || !validButton || !validExplicitWindowId) {
+    if (!app || !hasQuerySelector || !hasExpectClause || !mappedExpect.ok || !validButton || !validExplicitWindowId) {
       return this.#buildToolResult({
         isError: true,
         status: "invalid_args",
         code: "INVALID_ACT_ARGS",
         message:
+          mappedExpect.message ||
           "act requires valid `app`, `target` (`text` and/or `role`), non-empty `expect`, optional positive integer `window_id`, and `mouse_button` (left|right|middle).",
       });
     }
+    const compiledPredicates = mappedExpect.predicates;
+    const actQueryTerm = extractReusableQueryTerm({
+      toolName: "act",
+      cleanArgs: { target: rawTarget },
+    });
 
     const reveal =
       args?.reveal && typeof args.reveal === "object" && !Array.isArray(args.reveal) ? args.reveal : {};
@@ -1096,10 +1174,16 @@ export class AtomicActExecutor {
           });
         }
         if (!scrollRes.delivered) {
+          const isSecPrompt =
+            scrollRes.code === "SECURITY_PROMPT_PROTECTED" ||
+            scrollRes.code === "SECURITY_PROMPT_UNVERIFIED";
           return this.#buildToolResult({
             isError: true,
-            status: "no_progress",
-            code: "SCROLL_FAILED",
+            status: isSecPrompt ? "cancelled" : "no_progress",
+            code: isSecPrompt ? scrollRes.code : "SCROLL_FAILED",
+            deliveryState: scrollRes.deliveryState || "not_sent",
+            fatal: Boolean(scrollRes.fatal) || isSecPrompt,
+            securityPrompt: scrollRes.securityPrompt || null,
             message: `滚动揭示未能发送 (${scrollRes.reason || "unavailable"})，已中止操作。`,
             sent: false,
             clicksSent: 0,
@@ -1216,6 +1300,10 @@ export class AtomicActExecutor {
     }
 
     markOsTouched("act:click");
+    this.actionMetrics?.recordDispatchAttempt();
+    if (pid > 0 && typeof this.getAxBridge?.()?.resolveActionTarget === "function") {
+      this.actionMetrics?.recordHotTarget(Boolean(resolvedTarget?.pressTargetId));
+    }
     let clickRes;
     try {
       clickRes = await this.actionExecutor.executeActClick({
@@ -1299,11 +1387,20 @@ export class AtomicActExecutor {
 
     if (!clickRes.delivered) {
       const sentUnknown = clickRes.deliveryState === "sent_unknown";
+      const isSecPrompt =
+        clickRes.code === "SECURITY_PROMPT_PROTECTED" ||
+        clickRes.code === "SECURITY_PROMPT_UNVERIFIED";
       return this.#buildToolResult({
         isError: true,
-        status: sentUnknown ? "cancelled" : "click_failed",
-        code: sentUnknown ? "WRITE_OUTCOME_UNKNOWN" : "ACT_CLICK_FAILED",
+        status: sentUnknown || isSecPrompt ? "cancelled" : "click_failed",
+        code: sentUnknown
+          ? "WRITE_OUTCOME_UNKNOWN"
+          : isSecPrompt
+            ? clickRes.code
+            : "ACT_CLICK_FAILED",
         ...(clickRes.deliveryState ? { deliveryState: clickRes.deliveryState } : {}),
+        fatal: sentUnknown || isSecPrompt || Boolean(clickRes.fatal),
+        securityPrompt: clickRes.securityPrompt || null,
         message: sentUnknown
           ? `目标点击写入结果未知 (${clickRes.failureReason || "write_outcome_unknown"})，已阻断后续操作。`
           : `目标点击未能发送 (${clickRes.failureReason || "unavailable"})。`,
@@ -1325,20 +1422,52 @@ export class AtomicActExecutor {
             : Number(resolvedTarget?.wid || 0) > 0
               ? Number(resolvedTarget.wid)
               : null;
+    const postClickMeta = this.registry.getMeta(app) || curMeta;
+    const frozenDispatchTarget = Object.freeze({
+      bundleId: postClickMeta?.bundleId || curMeta?.bundleId || null,
+      pid: postClickMeta?.pid || pid || null,
+      processToken: postClickMeta?.processToken || null,
+      windowId: dispatchWindowId || postClickMeta?.windowId || null,
+    });
+    const requiredStableSamples =
+      typeof this.readWindowObservation === "function" &&
+      this.getAxBridge?.()?.enabled !== false &&
+      this.getAxBridge?.()?.observeWindow &&
+      compiledPredicates.some((p) => p.present === false)
+        ? 2
+        : 1;
+    let consecutiveMatched = 0;
     const pollGapsMs = [60, 130, 240, 400];
     let pollIdx = 0;
     let latestEval = null;
+    const expectStartedAt = Date.now();
+    let expectSamples = 0;
+    const finishVerifyAct = (status, resPayload) => {
+      this.actionMetrics?.recordVerify({
+        durationMs: Math.max(0, Date.now() - expectStartedAt),
+        samples: expectSamples,
+        status,
+      });
+      return this.#buildToolResult(resPayload);
+    };
     for (;;) {
       const preStopCode = resolveExpectStopCode();
       if (preStopCode) {
-        return postSendStopResult(
-          preStopCode,
-          "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-          { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
-        );
+        return finishVerifyAct("unknown", {
+          ...postSendStopResult(
+            preStopCode,
+            "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
+            { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
+          ),
+          dispatchTarget: frozenDispatchTarget,
+          queryTerm: actQueryTerm,
+        });
       }
 
+      expectSamples += 1;
       latestEval = await this.#evaluateExpect(app, pid, expectSpec, {
+        predicates: compiledPredicates,
+        dispatchTarget: frozenDispatchTarget,
         windowId: dispatchWindowId,
         defaultWindowId: curMeta?.windowId || null,
         explicitWindowPinned: Boolean(callerExplicitWindowId > 0),
@@ -1355,33 +1484,65 @@ export class AtomicActExecutor {
 
       const postStopCode = resolveExpectStopCode();
       if (postStopCode) {
-        return postSendStopResult(
-          postStopCode,
-          "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-          { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
-        );
-      }
-      if (latestEval.matched) {
-        this.onVerifiedMutationRecorded();
-        return this.#buildToolResult({
-          isError: false,
-          status: "ok",
-          verified: true,
+        return finishVerifyAct("unknown", {
+          isError: true,
+          status: "cancelled",
+          code: postStopCode,
+          message: "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
           sent: true,
+          verified: false,
           clicksSent,
           steps: scrollStepsDone,
           matchCount: 1,
           route: clickRoute,
-          windowTitle: latestEval.windowTitle || selectedWindowTitle,
-          latestImage: latestEval.image,
+          dispatchTarget: frozenDispatchTarget,
+          queryTerm: actQueryTerm,
+          windowTitle: latestEval?.windowTitle || selectedWindowTitle,
+          latestImage: latestEval?.image || null,
         });
+      }
+      if (latestEval.matched) {
+        consecutiveMatched += 1;
+        if (consecutiveMatched >= requiredStableSamples) {
+          this.onVerifiedMutationRecorded();
+          return finishVerifyAct("satisfied", {
+            isError: false,
+            status: "ok",
+            verified: true,
+            sent: true,
+            clicksSent,
+            steps: scrollStepsDone,
+            matchCount: 1,
+            route: clickRoute,
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+            windowTitle: latestEval.windowTitle || selectedWindowTitle,
+            latestImage: latestEval.image,
+          });
+        }
+      } else {
+        consecutiveMatched = 0;
       }
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
-        return postSendStopResult(
-          "POSTCONDITION_FAILED",
-          "点击已发送，但语义 expect 后置条件在超时前未成立。",
-          { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
+        return finishVerifyAct(
+          latestEval?.status === "unsatisfied" ? "unsatisfied" : "unknown",
+          {
+            isError: true,
+            status: "postcondition_failed",
+            code: "POSTCONDITION_FAILED",
+            message: "点击已发送，但语义 expect 后置条件在超时前未成立。",
+            sent: true,
+            verified: false,
+            clicksSent,
+            steps: scrollStepsDone,
+            matchCount: 1,
+            route: clickRoute,
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
+            latestImage: latestEval?.image || null,
+          }
         );
       }
 
@@ -1390,10 +1551,24 @@ export class AtomicActExecutor {
       await this.#sleepWithSignal(waitMs, effectiveSignal);
       const sleepStopCode = resolveExpectStopCode();
       if (Date.now() >= deadlineAt && !sleepStopCode) {
-        return postSendStopResult(
-          "POSTCONDITION_FAILED",
-          "点击已发送，但语义 expect 后置条件在超时前未成立。",
-          { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
+        return finishVerifyAct(
+          latestEval?.status === "unsatisfied" ? "unsatisfied" : "unknown",
+          {
+            isError: true,
+            status: "postcondition_failed",
+            code: "POSTCONDITION_FAILED",
+            message: "点击已发送，但语义 expect 后置条件在超时前未成立。",
+            sent: true,
+            verified: false,
+            clicksSent,
+            steps: scrollStepsDone,
+            matchCount: 1,
+            route: clickRoute,
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
+            latestImage: latestEval?.image || null,
+          }
         );
       }
     }

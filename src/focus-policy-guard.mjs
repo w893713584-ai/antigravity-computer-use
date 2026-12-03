@@ -394,17 +394,20 @@ export class FocusPolicyGuard {
   #humanFocusTargetPid = null;
   #activeObservationScopes = new Set();
   #globalObsVersion = 0;
+  #syntheticEventTag = 0;
 
   constructor({
     focusController,
     tracker = new SelfActivationTracker(),
     resolveTargetInfo = (app) => ({ appQuery: app, pid: null, bundleId: null, appDisplayName: null }),
     onFocusStealPrevented = null,
+    syntheticEventTag = 0,
   } = {}) {
     this.#focusController = focusController;
     this.#tracker = tracker;
     this.#resolveTargetInfo = resolveTargetInfo;
     this.#onFocusStealPrevented = onFocusStealPrevented;
+    this.#syntheticEventTag = Number(syntheticEventTag) || 0;
   }
 
   get tracker() {
@@ -433,13 +436,31 @@ export class FocusPolicyGuard {
     this.#sweepTimers.clear();
   }
 
+  #markWatchLeft(watch, reason = "vetoed") {
+    if (!watch || watch.state === "left") return;
+    watch.state = "left";
+    watch.leftReason = reason || "vetoed";
+    watch.inObservationPhase = false;
+    this.#activeObservationScopes.delete(watch.scopeId);
+    this.#activeGuards.delete(watch.scopeId);
+    this.#clearSweepTimersForScope(watch.scopeId);
+  }
+
+  #markWatchExpired(watch) {
+    if (!watch || watch.state === "left" || watch.state === "expired") return;
+    watch.state = "expired";
+    watch.inObservationPhase = false;
+    this.#activeObservationScopes.delete(watch.scopeId);
+    this.#activeGuards.delete(watch.scopeId);
+    this.#clearSweepTimersForScope(watch.scopeId);
+  }
+
   #pruneExpiredGuards(now = Date.now()) {
-    for (const [id, guard] of this.#activeGuards.entries()) {
-      if (guard.epoch !== this.#epoch || now >= guard.expiresAt) {
-        this.#activeGuards.delete(id);
-        this.#activeObservationScopes.delete(id);
-        if (guard.scopeState) guard.scopeState.inObservationPhase = false;
-        this.#clearSweepTimersForScope(id);
+    for (const [, guard] of Array.from(this.#activeGuards.entries())) {
+      if (guard.epoch !== this.#epoch) {
+        this.#markWatchLeft(guard, "epoch_changed");
+      } else if (now >= guard.expiresAt && guard.state !== "restoring") {
+        this.#markWatchExpired(guard);
       }
     }
   }
@@ -480,33 +501,165 @@ export class FocusPolicyGuard {
     });
   }
 
+  #canWatchRestore(watch, targetInfo, frontNow) {
+    if (!watch || watch.state !== "armed") return false;
+    if (watch.epoch !== this.#epoch || !this.#focusController) {
+      this.#markWatchLeft(watch, "epoch_changed");
+      return false;
+    }
+    if (!watch.frontBefore?.pid || !watch.app) {
+      this.#markWatchExpired(watch);
+      return false;
+    }
+    if (this.#isHumanTakeoverActive(watch, targetInfo, frontNow)) {
+      this.#markWatchLeft(watch, "human_takeover_active");
+      return false;
+    }
+    return true;
+  }
+
+  async #restoreWatch(
+    watch,
+    {
+      frontNow,
+      targetInfo,
+      routeKey = null,
+      penaltyAllowed = true,
+      routeScope = undefined,
+      preObsVersion = watch?.obsVersion || 0,
+      preInObs = Boolean(watch?.inObservationPhase),
+      preGlobalObsVersion = this.#globalObsVersion,
+      preGlobalObsActive = this.#activeObservationScopes.size > 0,
+    } = {}
+  ) {
+    if (!this.#canWatchRestore(watch, targetInfo, frontNow)) {
+      return false;
+    }
+    if (watch.restoreInFlight) {
+      await watch.restoreInFlight;
+      return false;
+    }
+
+    const effectiveScope = routeScope !== undefined ? routeScope : (watch.routeScope ?? null);
+
+    watch.state = "restoring";
+    const restorePromise = (async () => {
+      let restored = false;
+      try {
+        restored = await this.#focusController.restoreFrontmostApp(watch.frontBefore.pid, {
+          expectedFrontmostPid: frontNow.pid,
+          expectedFrontmostProcessToken: frontNow.processToken || null,
+          expectedRestoreProcessToken: watch.frontBefore.processToken || null,
+          guarded: true,
+          humanGestureLookbackMs: 900,
+          beforeWriteCheck: () => {
+            if (watch.state !== "restoring") {
+              const err = new Error(`UndoWatch state is ${watch.state} (${watch.leftReason || "vetoed"})`);
+              err.code = "UNDO_WATCH_LEFT";
+              err.definitive = true;
+              throw err;
+            }
+            if (watch.epoch !== this.#epoch) {
+              this.#markWatchLeft(watch, "epoch_changed");
+              const err = new Error("UndoWatch invalidated by explicit raise epoch");
+              err.code = "UNDO_WATCH_LEFT";
+              err.definitive = true;
+              throw err;
+            }
+            if (this.#isHumanTakeoverActive(watch, this.#resolveTargetInfo(watch.app), frontNow)) {
+              this.#markWatchLeft(watch, "human_takeover_active");
+              const err = new Error("UndoWatch invalidated by human takeover");
+              err.code = "UNDO_WATCH_LEFT";
+              err.definitive = true;
+              throw err;
+            }
+          },
+        });
+      } catch {
+        restored = false;
+      }
+
+      if (restored === false || watch.state !== "restoring" || watch.epoch !== this.#epoch) {
+        this.#markWatchLeft(watch, watch.leftReason || "restore_refused");
+        return false;
+      }
+      if (this.#isHumanTakeoverActive(watch, this.#resolveTargetInfo(watch.app), frontNow)) {
+        this.#markWatchLeft(watch, "human_takeover_active");
+        return false;
+      }
+
+      watch.state = "armed";
+      const effectivePenalty =
+        penaltyAllowed &&
+        watch.recordRoutePenalty !== false &&
+        !preInObs &&
+        !watch.inObservationPhase &&
+        (watch.obsVersion || 0) === preObsVersion &&
+        !preGlobalObsActive &&
+        this.#activeObservationScopes.size === 0 &&
+        this.#globalObsVersion === preGlobalObsVersion;
+      const effectiveRoute = routeKey || watch.routeKey || null;
+      this.#recordScopeStealOutcome(watch.app, watch, effectiveRoute, {
+        penaltyAllowed: effectivePenalty,
+        routeScope: effectiveScope,
+      });
+      return true;
+    })();
+
+    watch.restoreInFlight = restorePromise;
+    try {
+      return await restorePromise;
+    } finally {
+      if (watch.restoreInFlight === restorePromise) {
+        watch.restoreInFlight = null;
+      }
+    }
+  }
+
   async #captureProtectedFrontmost(app) {
     if (!app || !this.#focusController) return null;
     this.#pruneExpiredGuards();
+    for (const guard of Array.from(this.#activeGuards.values())) {
+      if (guard.restoreInFlight) {
+        await guard.restoreInFlight;
+      }
+    }
     const preGlobalObsVersion = this.#globalObsVersion;
     const preGlobalObsActive = this.#activeObservationScopes.size > 0;
     const preObsSnapshots = new Map();
     for (const [id, guard] of this.#activeGuards.entries()) {
       preObsSnapshots.set(id, {
-        obsVersion: guard.scopeState?.obsVersion || 0,
-        inObservationPhase: Boolean(guard.scopeState?.inObservationPhase),
+        obsVersion: guard.obsVersion || 0,
+        inObservationPhase: Boolean(guard.inObservationPhase),
       });
     }
     const frontNow = await this.#focusController.getFrontmostApp();
     if (!frontNow?.pid) return null;
 
     this.#pruneExpiredGuards();
-    for (const [id, guard] of this.#activeGuards.entries()) {
+    for (const [id, guard] of Array.from(this.#activeGuards.entries())) {
+      if (guard.state !== "armed") continue;
       const guardedApp = guard.app || app;
       const targetInfo = this.#resolveTargetInfo(guardedApp);
       if (didTargetStealFocus(guard.frontBefore, frontNow, targetInfo)) {
         if (this.#isHumanTakeoverActive(guard, targetInfo, frontNow)) {
+          this.#markWatchLeft(guard, "human_takeover_active");
           continue;
         }
-        const restored = await this.#focusController.restoreFrontmostApp(guard.frontBefore.pid, {
-          expectedFrontmostPid: frontNow.pid,
-          expectedFrontmostProcessToken: frontNow.processToken || null,
-          expectedRestoreProcessToken: guard.frontBefore.processToken || null,
+        const preObs = preObsSnapshots.get(id) || {
+          obsVersion: guard.obsVersion || 0,
+          inObservationPhase: Boolean(guard.inObservationPhase),
+        };
+        const restored = await this.#restoreWatch(guard, {
+          frontNow,
+          targetInfo,
+          routeKey: guard.routeKey,
+          penaltyAllowed: guard.recordRoutePenalty !== false && !preObs.inObservationPhase,
+          routeScope: guard.routeScope ?? null,
+          preObsVersion: preObs.obsVersion,
+          preInObs: preObs.inObservationPhase,
+          preGlobalObsVersion,
+          preGlobalObsActive,
         });
         if (restored === false) {
           const refreshed = await this.#focusController.getFrontmostApp().catch(() => null);
@@ -515,23 +668,6 @@ export class FocusPolicyGuard {
           }
           return refreshed;
         }
-        const preObs = preObsSnapshots.get(id) || {
-          obsVersion: guard.scopeState?.obsVersion || 0,
-          inObservationPhase: Boolean(guard.scopeState?.inObservationPhase),
-        };
-        const penaltyAllowed =
-          guard.recordRoutePenalty !== false &&
-          guard.scopeState?.recordRoutePenalty !== false &&
-          !preObs.inObservationPhase &&
-          !guard.scopeState?.inObservationPhase &&
-          (guard.scopeState?.obsVersion || 0) === preObs.obsVersion &&
-          !preGlobalObsActive &&
-          this.#activeObservationScopes.size === 0 &&
-          this.#globalObsVersion === preGlobalObsVersion;
-        this.#recordScopeStealOutcome(guardedApp, guard.scopeState, guard.routeKey, {
-          penaltyAllowed,
-          routeScope: guard.routeScope ?? guard.scopeState?.routeScope ?? null,
-        });
         return guard.frontBefore;
       }
     }
@@ -559,70 +695,61 @@ export class FocusPolicyGuard {
     return false;
   }
 
-  async #enforce(
-    frontBefore,
-    app,
-    epoch,
-    _scopeId,
-    scopeState,
+  async #enforceWatch(
+    watch,
     routeKey = null,
     { recordRoutePenalty = true, routeScope = undefined } = {}
   ) {
-    const preObsVersion = scopeState.obsVersion || 0;
+    if (!watch || !this.#focusController) return false;
+    if (watch.restoreInFlight) {
+      await watch.restoreInFlight;
+    }
+    if (watch.state !== "armed") return false;
+    if (!watch.frontBefore?.pid || !watch.app || watch.epoch !== this.#epoch) {
+      if (watch.epoch !== this.#epoch) this.#markWatchLeft(watch, "epoch_changed");
+      return false;
+    }
+    const preObsVersion = watch.obsVersion || 0;
+    const preInObs = Boolean(watch.inObservationPhase);
     const preGlobalObsVersion = this.#globalObsVersion;
     const preGlobalObsActive = this.#activeObservationScopes.size > 0;
-    const effectivePenalty =
-      recordRoutePenalty !== false &&
-      scopeState.recordRoutePenalty !== false &&
-      !scopeState.inObservationPhase &&
-      !preGlobalObsActive;
-    const effectiveScope =
-      routeScope !== undefined ? routeScope : (scopeState.routeScope ?? null);
-    if (!frontBefore?.pid || !app || epoch !== this.#epoch || !this.#focusController) return false;
-    if (scopeState.humanIntentVersion !== undefined && scopeState.humanIntentVersion !== this.#humanFocusIntentVersion) {
-      const targetInfoPre = this.#resolveTargetInfo(app);
-      if (!this.#humanFocusTargetPid || this.#humanFocusTargetPid === targetInfoPre?.pid) {
-        return false;
-      }
+    const targetInfoPre = this.#resolveTargetInfo(watch.app);
+    if (this.#isHumanTakeoverActive(watch, targetInfoPre, null)) {
+      this.#markWatchLeft(watch, "human_takeover_active");
+      return false;
     }
     const frontNow = await this.#focusController.getFrontmostApp();
-    if (!frontNow?.pid || epoch !== this.#epoch) return false;
-    const targetInfo = this.#resolveTargetInfo(app);
-    if (didTargetStealFocus(frontBefore, frontNow, targetInfo)) {
-      if (this.#isHumanTakeoverActive(scopeState, targetInfo, frontNow)) {
-        return false;
-      }
-      const restored = await this.#focusController.restoreFrontmostApp(frontBefore.pid, {
-        expectedFrontmostPid: frontNow.pid,
-        expectedFrontmostProcessToken: frontNow.processToken || null,
-        expectedRestoreProcessToken: frontBefore.processToken || null,
-      });
-      if (restored === false) {
-        return false;
-      }
-      const penaltyAllowedNow =
-        effectivePenalty &&
-        !scopeState.inObservationPhase &&
-        scopeState.recordRoutePenalty !== false &&
-        (scopeState.obsVersion || 0) === preObsVersion &&
-        this.#activeObservationScopes.size === 0 &&
-        this.#globalObsVersion === preGlobalObsVersion;
-      const effectiveRoute = routeKey || scopeState.routeKey || null;
-      this.#recordScopeStealOutcome(app, scopeState, effectiveRoute, {
-        penaltyAllowed: penaltyAllowedNow,
-        routeScope: effectiveScope,
-      });
-      return true;
+    if (!frontNow?.pid) return false;
+    if (watch.state !== "armed" || watch.epoch !== this.#epoch) {
+      if (watch.epoch !== this.#epoch) this.#markWatchLeft(watch, "epoch_changed");
+      return false;
     }
-    return false;
+    const targetInfo = this.#resolveTargetInfo(watch.app);
+    if (!didTargetStealFocus(watch.frontBefore, frontNow, targetInfo)) {
+      return false;
+    }
+    const effectivePenalty =
+      recordRoutePenalty !== false &&
+      watch.recordRoutePenalty !== false &&
+      !preInObs &&
+      !preGlobalObsActive;
+    const effectiveScope =
+      routeScope !== undefined ? routeScope : (watch.routeScope ?? null);
+    return this.#restoreWatch(watch, {
+      frontNow,
+      targetInfo,
+      routeKey: routeKey || watch.routeKey,
+      penaltyAllowed: effectivePenalty,
+      routeScope: effectiveScope,
+      preObsVersion,
+      preInObs,
+      preGlobalObsVersion,
+      preGlobalObsActive,
+    });
   }
 
   #scheduleSweep(
-    frontBefore,
-    app,
-    epoch,
-    scopeId,
-    scopeState,
+    watch,
     {
       routeKey = null,
       alreadyRecorded = false,
@@ -630,58 +757,56 @@ export class FocusPolicyGuard {
       routeScope = undefined,
     } = {}
   ) {
-    if (routeKey) scopeState.routeKey = routeKey;
-    if (recordRoutePenalty === false) scopeState.recordRoutePenalty = false;
-    if (routeScope !== undefined) scopeState.routeScope = routeScope;
+    if (!watch) return;
+    if (routeKey) watch.routeKey = routeKey;
+    if (recordRoutePenalty === false) watch.recordRoutePenalty = false;
+    if (routeScope !== undefined) watch.routeScope = routeScope;
     if (alreadyRecorded) {
-      scopeState.recordedRoutes.add(scopeState.routeKey || "__default__");
+      watch.recordedRoutes.add(watch.routeKey || "__default__");
     }
-    if (!frontBefore?.pid || !app || epoch !== this.#epoch || !this.#focusController) return;
-    if (
-      scopeState.humanIntentVersion !== undefined &&
-      scopeState.humanIntentVersion !== this.#humanFocusIntentVersion
-    ) {
-      const tInfo = this.#resolveTargetInfo(app);
-      if (!this.#humanFocusTargetPid || this.#humanFocusTargetPid === tInfo?.pid) {
-        return;
-      }
+    if (watch.state === "left" || watch.state === "expired") return;
+    if (!watch.frontBefore?.pid || !watch.app || watch.epoch !== this.#epoch || !this.#focusController) {
+      if (watch.epoch !== this.#epoch) this.#markWatchLeft(watch, "epoch_changed");
+      return;
     }
-    const targetInfo = this.#resolveTargetInfo(app);
-    if (matchesTargetIdentity(frontBefore, targetInfo)) return;
+    const tInfo = this.#resolveTargetInfo(watch.app);
+    if (this.#isHumanTakeoverActive(watch, tInfo, null)) {
+      this.#markWatchLeft(watch, "human_takeover_active");
+      return;
+    }
+    if (matchesTargetIdentity(watch.frontBefore, tInfo)) {
+      this.#markWatchExpired(watch);
+      return;
+    }
 
     const delays = Array.isArray(this.#focusController.sweepDelaysMs)
       ? this.#focusController.sweepDelaysMs.filter((d) => Number.isFinite(d) && d > 0)
       : [];
-    if (delays.length === 0) return;
+    if (delays.length === 0) {
+      watch.expiresAt = Date.now() + 5000;
+      return;
+    }
 
     this.#pruneExpiredGuards();
-    this.#clearSweepTimersForScope(scopeId);
+    if (watch.state === "left" || watch.state === "expired") return;
+    this.#clearSweepTimersForScope(watch.scopeId);
 
     const maxDelay = Math.max(...delays);
-    this.#activeGuards.set(scopeId, {
-      scopeId,
-      scopeState,
-      humanIntentVersion: scopeState.humanIntentVersion ?? this.#humanFocusIntentVersion,
-      frontBefore,
-      app,
-      epoch,
-      routeKey: scopeState.routeKey,
-      routeScope: scopeState.routeScope ?? null,
-      recordRoutePenalty: scopeState.recordRoutePenalty !== false,
-      expiresAt: Date.now() + maxDelay + 120,
-    });
+    watch.expiresAt = Date.now() + maxDelay + 120;
+    this.#activeGuards.set(watch.scopeId, watch);
 
     const scopeTimers = new Set();
-    this.#sweepTimers.set(scopeId, scopeTimers);
+    this.#sweepTimers.set(watch.scopeId, scopeTimers);
     for (const delayMs of delays) {
       const timer = setTimeout(() => {
         scopeTimers.delete(timer);
         if (scopeTimers.size === 0) {
-          this.#sweepTimers.delete(scopeId);
+          this.#sweepTimers.delete(watch.scopeId);
         }
-        void this.#enforce(frontBefore, app, epoch, scopeId, scopeState, scopeState.routeKey, {
-          recordRoutePenalty: scopeState.recordRoutePenalty !== false,
-          routeScope: scopeState.routeScope ?? null,
+        if (watch.state !== "armed" && watch.state !== "restoring") return;
+        void this.#enforceWatch(watch, watch.routeKey, {
+          recordRoutePenalty: watch.recordRoutePenalty !== false,
+          routeScope: watch.routeScope ?? null,
         });
       }, delayMs);
       timer.unref?.();
@@ -691,7 +816,19 @@ export class FocusPolicyGuard {
 
   createScope(app, frontBefore, epoch = this.#epoch, { routeScope = null } = {}) {
     const scopeId = ++this.#nextScopeId;
-    const scopeState = {
+    const targetInfo = app ? this.#resolveTargetInfo(app) : null;
+    const armable = Boolean(
+      frontBefore?.pid &&
+        app &&
+        epoch === this.#epoch &&
+        this.#focusController &&
+        !matchesTargetIdentity(frontBefore, targetInfo || {})
+    );
+    const watch = {
+      scopeId,
+      app,
+      frontBefore,
+      epoch,
       routeKey: null,
       recordedRoutes: new Set(),
       recordedTelemetry: new Set(),
@@ -700,33 +837,48 @@ export class FocusPolicyGuard {
       recordRoutePenalty: true,
       inObservationPhase: false,
       obsVersion: 0,
+      state: armable ? "armed" : "expired",
+      leftReason: null,
+      restoreInFlight: null,
+      expiresAt: Date.now() + 30_000,
     };
+    if (armable) {
+      this.#pruneExpiredGuards();
+      this.#activeGuards.set(scopeId, watch);
+    }
     return {
       scopeId,
       app,
       frontBefore,
       epoch,
+      get watchState() {
+        return watch.state;
+      },
+      get leftReason() {
+        return watch.leftReason;
+      },
       enterObservationPhase: () => {
-        scopeState.obsVersion += 1;
+        if (watch.state === "left" || watch.state === "expired") return;
+        watch.obsVersion += 1;
         this.#globalObsVersion += 1;
-        scopeState.inObservationPhase = true;
+        watch.inObservationPhase = true;
         this.#activeObservationScopes.add(scopeId);
       },
       exitObservationPhase: () => {
-        scopeState.inObservationPhase = false;
+        watch.inObservationPhase = false;
         this.#activeObservationScopes.delete(scopeId);
       },
       enforceObservation: (routeScopeOverride = undefined) =>
-        this.#enforce(frontBefore, app, epoch, scopeId, scopeState, "read_back", {
+        this.#enforceWatch(watch, "read_back", {
           recordRoutePenalty: false,
           routeScope: routeScopeOverride,
         }),
       enforce: (routeKey = null, opts = {}) =>
-        this.#enforce(frontBefore, app, epoch, scopeId, scopeState, routeKey, opts),
+        this.#enforceWatch(watch, routeKey, opts),
       finish: (routeKey = null, { alreadyRecorded = false, recordRoutePenalty = undefined, routeScope: finishScope = undefined } = {}) => {
-        scopeState.inObservationPhase = false;
+        watch.inObservationPhase = false;
         this.#activeObservationScopes.delete(scopeId);
-        return this.#scheduleSweep(frontBefore, app, epoch, scopeId, scopeState, {
+        return this.#scheduleSweep(watch, {
           routeKey,
           alreadyRecorded,
           recordRoutePenalty,
@@ -734,6 +886,84 @@ export class FocusPolicyGuard {
         });
       },
     };
+  }
+
+  noteSensorEvent(evt) {
+    if (!evt || typeof evt !== "object") return { vetoedScopeIds: [] };
+    if (evt.sourceClass === "synthetic" || evt.sourceClass === "unknown") {
+      return { vetoedScopeIds: [] };
+    }
+    if (
+      this.#syntheticEventTag &&
+      evt.sourceTag !== undefined &&
+      evt.sourceTag !== null &&
+      Number(evt.sourceTag) === this.#syntheticEventTag
+    ) {
+      return { vetoedScopeIds: [] };
+    }
+
+    const vetoedScopeIds = [];
+    if (evt.type === "app_activated") {
+      if (evt.sourceClass !== "human" || evt.hasHumanSwitchGesture !== true) {
+        return { vetoedScopeIds: [] };
+      }
+      const actPid = Number(evt.pid || evt.frontmostPid || 0);
+      const actTok = typeof evt.processToken === "string" ? evt.processToken : "";
+      for (const guard of Array.from(this.#activeGuards.values())) {
+        if (guard.state !== "armed" && guard.state !== "restoring") continue;
+        if (guard.frontBefore?.pid && actPid > 0 && guard.frontBefore.pid === actPid) {
+          continue;
+        }
+        const targetInfo = this.#resolveTargetInfo(guard.app);
+        const targetTok = targetInfo?.processToken || guard.routeScope?.processToken || "";
+        if (actPid > 0 && targetInfo?.pid > 0 && actPid === targetInfo.pid) {
+          if (actTok && targetTok && actTok !== targetTok) continue;
+          this.#markWatchLeft(guard, "human_app_activated");
+          vetoedScopeIds.push(guard.scopeId);
+        } else if (actPid > 0 && (!guard.frontBefore?.pid || actPid !== guard.frontBefore.pid)) {
+          this.#markWatchLeft(guard, "human_switched_app");
+          vetoedScopeIds.push(guard.scopeId);
+        }
+      }
+      return { vetoedScopeIds };
+    }
+
+    if (evt.type === "mouse_down") {
+      if (evt.sourceClass !== "human") return { vetoedScopeIds: [] };
+      const hit = evt.hit;
+      if (!hit || hit.state !== "hit" || hit.occludedByOther) {
+        return { vetoedScopeIds: [] };
+      }
+      const hitPid = Number(hit.pid || evt.pid || 0);
+      const hitTok =
+        typeof hit.processToken === "string"
+          ? hit.processToken
+          : typeof evt.processToken === "string"
+            ? evt.processToken
+            : "";
+      const hitWid = Number(hit.windowId || 0);
+      const hitModalParentWid = Number(hit.confirmedModalParentWindowId || 0);
+      for (const guard of Array.from(this.#activeGuards.values())) {
+        if (guard.state !== "armed" && guard.state !== "restoring") continue;
+        const targetInfo = this.#resolveTargetInfo(guard.app);
+        const targetPid = Number(targetInfo?.pid || guard.routeScope?.pid || 0);
+        const targetTok = targetInfo?.processToken || guard.routeScope?.processToken || "";
+        const guardWid = Number(guard.routeScope?.windowId || targetInfo?.windowId || 0);
+        if (targetTok && hitTok && hitTok !== targetTok) continue;
+        const pidMatched = targetPid > 0 && hitPid > 0 && hitPid === targetPid;
+        const widMatched =
+          guardWid > 0 &&
+          ((hitWid > 0 && hitWid === guardWid) ||
+            (hitModalParentWid > 0 && hitModalParentWid === guardWid));
+        if (pidMatched || (!targetPid && widMatched)) {
+          this.#markWatchLeft(guard, "human_mouse_down_target");
+          vetoedScopeIds.push(guard.scopeId);
+        }
+      }
+      return { vetoedScopeIds };
+    }
+
+    return { vetoedScopeIds: [] };
   }
 
   async beginGuard(app, { routeScope = null } = {}) {
@@ -744,8 +974,17 @@ export class FocusPolicyGuard {
 
   cancelForExplicitRaise() {
     this.#epoch += 1;
-    for (const guard of this.#activeGuards.values()) {
-      if (guard.scopeState) guard.scopeState.inObservationPhase = false;
+    for (const guard of Array.from(this.#activeGuards.values())) {
+      this.#markWatchLeft(guard, "explicit_raise");
+    }
+    this.#activeObservationScopes.clear();
+    this.#activeGuards.clear();
+    this.#clearAllSweepTimers();
+  }
+
+  invalidateForSecurityPrompt(reason = "security_prompt") {
+    for (const guard of Array.from(this.#activeGuards.values())) {
+      this.#markWatchLeft(guard, reason);
     }
     this.#activeObservationScopes.clear();
     this.#activeGuards.clear();
@@ -761,16 +1000,10 @@ export class FocusPolicyGuard {
     this.#humanFocusIntentVersion += 1;
     const pidNum = Number(targetPid) > 0 ? Number(targetPid) : null;
     this.#humanFocusTargetPid = pidNum;
-    if (!pidNum) {
-      return this.#humanFocusIntentVersion;
-    }
-    for (const [scopeId, guard] of this.#activeGuards.entries()) {
+    for (const guard of Array.from(this.#activeGuards.values())) {
       const info = this.#resolveTargetInfo(guard.app);
-      if (info?.pid === pidNum) {
-        if (guard.scopeState) guard.scopeState.inObservationPhase = false;
-        this.#activeObservationScopes.delete(scopeId);
-        this.#activeGuards.delete(scopeId);
-        this.#clearSweepTimersForScope(scopeId);
+      if (!pidNum || info?.pid === pidNum) {
+        this.#markWatchLeft(guard, "human_target_takeover");
       }
     }
     return this.#humanFocusIntentVersion;
@@ -787,20 +1020,33 @@ export class FocusPolicyGuard {
   planClick(
     args = {},
     aliases = [],
-    { allowAccessibilityFallback = false, routeScope = null, windowPostAvailable = true } = {}
+    {
+      allowAccessibilityFallback = false,
+      routeScope = null,
+      windowPostAvailable = true,
+      skipSkyClick = false,
+    } = {}
   ) {
     const list = uniqueAliases(aliases.length ? aliases : this.#aliasesFor(args?.app));
     return planBackgroundClickMethods(args, {
       allowAccessibilityFallback,
       blockedMethods: this.#tracker.getBlockedMethodsForAliases(list, "click", { routeScope }),
-      avoidSkyFocus: false,
+      avoidSkyFocus: Boolean(skipSkyClick),
       windowPostAvailable,
       preferAccessibility: isChromiumBrowserApp(list),
     });
   }
 
-  planActClick(args = {}, aliases = [], { routeScope = null, windowPostAvailable = true } = {}) {
+  planActClick(
+    args = {},
+    aliases = [],
+    { routeScope = null, windowPostAvailable = true, skipSkyClick = false } = {}
+  ) {
     const list = uniqueAliases(aliases.length ? aliases : this.#aliasesFor(args?.app));
+    const blockedMethods = this.#tracker.getBlockedMethodsForAliases(list, "click", { routeScope });
+    if (skipSkyClick && !blockedMethods.includes("sky_click")) {
+      blockedMethods.push("sky_click");
+    }
     return planActClickMethods(
       {
         mouseButton: args?.mouse_button ?? args?.mouseButton ?? "left",
@@ -808,7 +1054,7 @@ export class FocusPolicyGuard {
         hasAxPress: Boolean(args?.hasAxPress),
       },
       {
-        blockedMethods: this.#tracker.getBlockedMethodsForAliases(list, "click", { routeScope }),
+        blockedMethods,
         windowPostAvailable,
         preferAccessibility: isChromiumBrowserApp(list),
       }
@@ -849,4 +1095,40 @@ export class FocusPolicyGuard {
     }
     return this.hasPriorStealForScope(aliases, keys, routeScope);
   }
+}
+
+export const PUBLIC_CLICK_METHODS = Object.freeze([
+  "auto",
+  "sky_click",
+  "window_post",
+  "app_post",
+  "accessibility",
+]);
+
+export const PUBLIC_KEY_METHODS = Object.freeze([
+  "auto",
+  "sky_key",
+  "window_key",
+]);
+
+const CLICK_METHOD_SET = new Set(PUBLIC_CLICK_METHODS);
+const KEY_METHOD_SET = new Set(PUBLIC_KEY_METHODS);
+
+export function normalizeIngressDeliveryMode(mode, { kind = "click" } = {}) {
+  if (mode === undefined || mode === null || mode === "") {
+    return { ok: true, value: undefined, normalizedFromGlobal: false };
+  }
+  const raw = String(mode).trim();
+  const normalized = raw === "global" ? "auto" : raw;
+  const allowed = kind === "key" ? KEY_METHOD_SET : CLICK_METHOD_SET;
+  if (!allowed.has(normalized)) {
+    return { ok: false, value: raw, normalizedFromGlobal: false };
+  }
+  return { ok: true, value: normalized, normalizedFromGlobal: raw === "global" };
+}
+
+export function isValidOutboundDeliveryMode(mode, { kind = "click" } = {}) {
+  if (mode === undefined || mode === null || mode === "") return true;
+  const allowed = kind === "key" ? KEY_METHOD_SET : CLICK_METHOD_SET;
+  return typeof mode === "string" && allowed.has(mode);
 }

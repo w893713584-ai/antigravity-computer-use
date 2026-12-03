@@ -442,6 +442,7 @@ test("handleWindowClick fails closed on 0-post and reports sent_unknown on parti
     Ref: () => [null],
     $: Object.assign((s) => ({ __val: s }), {
       AXIsProcessTrusted: () => true,
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
       CGWindowListCopyWindowInfo: () => cgWindows,
       AXUIElementCreateApplication: () => ({}),
       AXUIElementSetMessagingTimeout: () => 0,
@@ -710,6 +711,7 @@ test("JXA handleFocusedWindow strict AX matching, multi-click partial/exception/
     Ref: () => [null],
     $: Object.assign((s) => ({ __val: s }), {
       AXIsProcessTrusted: () => true,
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
       CGWindowListCopyWindowInfo: () => cgWindows,
       AXUIElementCreateApplication: () => ({}),
       AXUIElementSetMessagingTimeout: () => 0,
@@ -1113,7 +1115,11 @@ test("BackgroundActionExecutor Same-Window Proof blocks cross-WID coordinate cli
       };
     },
   });
-  assert.equal(axChangedSamePixelsOut.deliveryStatus, "delivered_verified");
+  // M3 invariant: arbitrary AX structural diff on a no-predicate click stays delivered_unverified
+  // (never promoted to verified merely because sibling/background nodes mutated).
+  assert.equal(axChangedSamePixelsOut.deliveryStatus, "delivered_unverified");
+  assert.equal(axChangedSamePixelsOut.structuredContent?.dispatch, "sent");
+  assert.equal(axChangedSamePixelsOut.structuredContent?.effect, "unconfirmed");
   assert.equal(axChangedSamePixelsOut.deliveryReceipt.executedRoute, "click:window_post");
 });
 
@@ -1563,4 +1569,85 @@ test("repl-schema rejects invalid click/key/act options and CUAScriptRunner retu
     await client.close();
     await broker.close();
   }
+});
+
+test("M1: UndoWatch single in-flight restore, irreversible left on refusal, and restore does not advance explicit raise epoch", async () => {
+  let frontmost = { pid: 1111, bundleId: "com.google.antigravity", displayName: "Antigravity", processToken: "1111:1" };
+  let releaseRestore;
+  const restoreGate = new Promise((r) => {
+    releaseRestore = r;
+  });
+  let restoreCalls = 0;
+  let nextRestoreOk = true;
+  const seenOpts = [];
+
+  const guard = new FocusPolicyGuard({
+    focusController: {
+      async getFrontmostApp() {
+        return frontmost;
+      },
+      async restoreFrontmostApp(pid, opts) {
+        restoreCalls += 1;
+        seenOpts.push({ pid, opts });
+        if (restoreCalls === 1) await restoreGate;
+        if (nextRestoreOk) {
+          frontmost = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity", processToken: "1111:1" };
+        }
+        return nextRestoreOk;
+      },
+      sweepDelaysMs: [15],
+    },
+    resolveTargetInfo: () => ({
+      appQuery: "com.lemon.lvpro",
+      pid: 7788,
+      processToken: "7788:1",
+      bundleId: "com.lemon.lvpro",
+      appDisplayName: "剪映专业版",
+    }),
+  });
+
+  const initialEpoch = guard.epoch;
+  const scope = await guard.beginGuard("com.lemon.lvpro", {
+    routeScope: { pid: 7788, processToken: "7788:1", windowId: 901 },
+  });
+  frontmost = { pid: 7788, bundleId: "com.lemon.lvpro", displayName: "剪映专业版", processToken: "7788:1" };
+
+  // Two concurrent enforces only dispatch 1 restoreFrontmostApp call while in `restoring`
+  const p1 = scope.enforce("click:sky_click");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(scope.watchState, "restoring");
+  const p2 = scope.enforce("click:sky_click");
+  releaseRestore();
+  assert.equal(await p1, true);
+  assert.equal(await p2, false);
+  assert.equal(restoreCalls, 1);
+  assert.equal(scope.watchState, "armed");
+  assert.equal(guard.epoch, initialEpoch, "Focus restore itself must NOT advance explicit raise epoch");
+  assert.equal(seenOpts[0].opts.guarded, true);
+  assert.equal(seenOpts[0].opts.humanGestureLookbackMs, 900);
+  assert.equal(typeof seenOpts[0].opts.beforeWriteCheck, "function");
+
+  // Refused restore moves watch irreversibly to `left` and cancels remaining sweeps without extra route penalty
+  const scope2 = await guard.beginGuard("com.lemon.lvpro", {
+    routeScope: { pid: 7788, processToken: "7788:1", windowId: 902 },
+  });
+  nextRestoreOk = false;
+  frontmost = { pid: 7788, bundleId: "com.lemon.lvpro", displayName: "剪映专业版", processToken: "7788:1" };
+  scope2.finish("click:sky_click", { routeScope: { pid: 7788, processToken: "7788:1", windowId: 902 } });
+  const refusedRes = await scope2.enforce("click:sky_click", {
+    routeScope: { pid: 7788, processToken: "7788:1", windowId: 902 },
+  });
+  assert.equal(refusedRes, false);
+  assert.equal(scope2.watchState, "left");
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(restoreCalls, 2, "Sweep must be cancelled once watch enters left");
+  assert.equal(
+    guard.hasPriorStealForScope(["com.lemon.lvpro"], ["click:sky_click"], {
+      pid: 7788,
+      processToken: "7788:1",
+      windowId: 902,
+    }),
+    false
+  );
+  guard.close();
 });

@@ -12,6 +12,10 @@ import {
   VIDEO_PACKET_TYPE,
 } from "./constants.mjs";
 import { VideoPacketStreamDecoder } from "./video-websocket.mjs";
+import {
+  DEFAULT_PROMPT_PROBE_TIMEOUT_MS,
+  validateSecurityPromptState,
+} from "./security-prompt-guard.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -54,6 +58,8 @@ export class DesktopHelperClient {
   #authenticated = false;
   #available = false;
   #unavailableReason = "not_started";
+  #connGeneration = 0;
+  #securityPromptState = null;
   #capabilities = {
     screenRecordingPreflight: false,
     inputMonitoringPreflight: false,
@@ -63,6 +69,7 @@ export class DesktopHelperClient {
     hotkeyActive: false,
     secureInputActive: false,
     sessionLocked: false,
+    securityPromptVersion: 0,
     fallbackReason: "not_started",
   };
 
@@ -80,6 +87,7 @@ export class DesktopHelperClient {
     restartWindowMs = 60_000,
     onSensorEvent = null,
     onCapabilitiesChanged = null,
+    onSecurityPromptState = null,
     onStatusChanged = null,
     onVideoPacket = null,
     onStreamStatus = null,
@@ -99,6 +107,7 @@ export class DesktopHelperClient {
     this.restartWindowMs = Math.max(1000, Number(restartWindowMs) || 60_000);
     this.onSensorEvent = onSensorEvent;
     this.onCapabilitiesChanged = onCapabilitiesChanged;
+    this.onSecurityPromptState = onSecurityPromptState;
     this.onStatusChanged = onStatusChanged;
     this.onVideoPacket = onVideoPacket;
     this.onStreamStatus = onStreamStatus;
@@ -116,16 +125,26 @@ export class DesktopHelperClient {
     return this.#helperPid;
   }
 
+  get connectionGeneration() {
+    return this.#connGeneration;
+  }
+
+  get securityPromptState() {
+    return this.#securityPromptState ? { ...this.#securityPromptState } : null;
+  }
+
   getDiagnostics() {
     return {
       available: this.available,
       videoAvailable: this.videoAvailable,
       authenticated: this.#authenticated,
+      connectionGeneration: this.#connGeneration,
       pid: this.#helperPid,
       bundleId: this.#helperBundleId,
       appPath: this.appPath,
       reason: this.available ? null : this.#unavailableReason,
       capabilities: { ...this.#capabilities },
+      securityPromptState: this.securityPromptState,
     };
   }
 
@@ -339,11 +358,14 @@ export class DesktopHelperClient {
         return;
       }
       this.#authenticated = true;
+      this.#connGeneration += 1;
+      this.#securityPromptState = null;
       this.#helperPid = Number(msg.pid) > 0 ? Number(msg.pid) : null;
       this.#helperBundleId = typeof msg.bundleId === "string" ? msg.bundleId : null;
       if (msg.capabilities && typeof msg.capabilities === "object") {
         this.#capabilities = { ...this.#capabilities, ...msg.capabilities };
       }
+      this.onSecurityPromptState?.(null, this.#connGeneration);
       helloFinish?.(null);
       return;
     }
@@ -366,6 +388,21 @@ export class DesktopHelperClient {
     if (msg.type === "capabilities" && msg.capabilities && typeof msg.capabilities === "object") {
       this.#capabilities = { ...this.#capabilities, ...msg.capabilities };
       this.onCapabilitiesChanged?.({ ...this.#capabilities });
+      return;
+    }
+
+    if (msg.type === "securityPromptState") {
+      const validated = validateSecurityPromptState(msg.state);
+      if (validated && this.#securityPromptState && validated.seq <= this.#securityPromptState.seq) return;
+      const nextState = validated || {
+        seq: this.#securityPromptState?.seq ?? 0,
+        status: "unknown",
+        reason: "invalidated",
+        frontmostPid: null,
+        entries: [],
+      };
+      this.#securityPromptState = nextState;
+      this.onSecurityPromptState?.({ ...nextState }, this.#connGeneration);
       return;
     }
 
@@ -457,6 +494,15 @@ export class DesktopHelperClient {
     this.#available = false;
     this.#authenticated = false;
     this.#unavailableReason = reason;
+    this.#securityPromptState = null;
+    this.#capabilities = {
+      ...this.#capabilities,
+      mouseTapActive: false,
+      keyTapActive: false,
+      hotkeyActive: false,
+      securityPromptVersion: 0,
+      fallbackReason: reason,
+    };
     if (this.#conn && !this.#conn.destroyed) {
       try {
         this.#conn.destroy();
@@ -468,6 +514,7 @@ export class DesktopHelperClient {
       entry.reject(new Error(reason));
     }
     this.#pending.clear();
+    this.onSecurityPromptState?.(null, this.#connGeneration);
     if (wasAvailable) {
       this.onCapabilitiesChanged?.({
         screenRecordingPreflight: false,
@@ -476,6 +523,7 @@ export class DesktopHelperClient {
         mouseTapActive: false,
         keyTapActive: false,
         hotkeyActive: false,
+        securityPromptVersion: 0,
         fallbackReason: reason,
       });
       this.onStatusChanged?.(this.getDiagnostics());
@@ -669,6 +717,26 @@ export class DesktopHelperClient {
       throw new Error(`DesktopHelper unavailable (${this.#unavailableReason})`);
     }
     return this.request("captureWindowJpeg", { pid, processToken, windowId }, 3500);
+  }
+
+  async probeSecurityPrompts(timeoutMs = DEFAULT_PROMPT_PROBE_TIMEOUT_MS) {
+    if (!this.available) {
+      throw new Error(`DesktopHelper unavailable (${this.#unavailableReason})`);
+    }
+    const gen = this.#connGeneration;
+    const raw = await this.request("securityPromptProbe", {}, timeoutMs);
+    if (!this.available || this.#connGeneration !== gen) {
+      throw new Error("helper_generation_changed");
+    }
+    const validated = validateSecurityPromptState(raw);
+    if (!validated) {
+      throw new Error("invalid_security_prompt_probe");
+    }
+    if (this.#securityPromptState && validated.seq < this.#securityPromptState.seq) {
+      throw new Error("stale_security_prompt_probe");
+    }
+    this.#securityPromptState = validated;
+    return validated;
   }
 
   async #closeServersOnly() {

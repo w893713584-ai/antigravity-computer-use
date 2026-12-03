@@ -310,6 +310,7 @@ test("Codex #4, #12, #21, #22: JXA worker enforces bound target on sky_bypass fo
         return -25205;
       },
       AXIsProcessTrusted: () => true,
+      NSRunningApplication: { runningApplicationWithProcessIdentifier: () => ({ isNil: () => false, launchDate: { isNil: () => false, timeIntervalSince1970: 1 } }) },
       NSFileHandle: {
         fileHandleWithStandardInput: { availableData: { length: 0 } },
         fileHandleWithStandardOutput: { writeData() {} },
@@ -1096,5 +1097,184 @@ test("Codex pass-2 verification: pinned Raise never relaunches quit app, early S
   } finally {
     await client.close();
     await broker.close();
+  }
+});
+
+test("M4 invoke_menu end-to-end broker routing, security/focused refusals, sent_unknown, and actionMetricsV1 telemetry", async () => {
+  const sock = `/tmp/agy-cua-m4-menu-${process.pid}.sock`;
+  let invokeBehavior = "ok";
+  let securityProtected = false;
+  let callCount = 0;
+
+  const peer = {
+    agentInstanceId: "peer-m4-menu",
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps", description: "list", inputSchema: { type: "object", properties: {} } },
+          { name: "get_app_state", description: "state", inputSchema: { type: "object", properties: { app: { type: "string" } } } },
+        ],
+      };
+    },
+    async callTool(name) {
+      if (name === "list_apps") {
+        return { isError: false, content: [{ type: "text", text: "TextEdit — com.apple.TextEdit [running]" }] };
+      }
+      return {
+        isError: false,
+        content: [{ type: "text", text: `App=com.apple.TextEdit (pid ${process.pid})\nWindow: "Untitled", App: TextEdit.\n` }],
+      };
+    },
+    close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "menu-tok",
+    socketPath: sock,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    runningAppIdentityFn: async () => ({
+      pid: process.pid,
+      bundleId: "com.apple.TextEdit",
+      displayName: "TextEdit",
+      processToken: `${process.pid}:menu1`,
+    }),
+    processIdentityFn: async (pid) => ({ pid, processToken: `${pid}:menu1` }),
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async probeSecurityPrompts() {
+        return {
+          status: "complete",
+          seq: 1,
+          frontmostPid: 9999,
+          entries: securityProtected
+            ? [{ pid: process.pid, windowId: 777, kind: "security_agent", boundsPt: { x: 0, y: 0, width: 100, height: 100 } }]
+            : [],
+        };
+      },
+      async invokeMenu(_pid, opts) {
+        callCount += 1;
+        assert.equal(opts.windowId, 777);
+        if (invokeBehavior === "ambiguous") {
+          return { delivered: false, deliveryState: "not_sent", code: "MENU_PATH_AMBIGUOUS", reason: "ambiguous_sibling_match" };
+        }
+        if (invokeBehavior === "sent_unknown") {
+          const err = new Error("PersistentAxBridge partial invoke_menu delivery (ax_cannot_complete)");
+          err.code = "WRITE_OUTCOME_UNKNOWN";
+          err.deliveryState = "sent_unknown";
+          err.dispatched = true;
+          throw err;
+        }
+        return { delivered: true, verified: false, deliveryState: "delivered", route: "invoke_menu:ax_press" };
+      },
+      async close() {},
+    },
+    focusController: {
+      async getFrontmostApp() {
+        return { pid: 100, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+      },
+      async restoreFrontmostApp() {
+        return true;
+      },
+      sweepDelaysMs: [],
+    },
+  });
+
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, enableFallback: false });
+
+  try {
+    const toolsList = await client.request("tools/list", {});
+    assert.equal(toolsList.tools.some((t) => t.name === "invoke_menu"), true);
+
+    // 1. Happy path returns sent + unconfirmed receipt
+    const okRes = await client.request("tools/call", {
+      name: "invoke_menu",
+      arguments: { app: "com.apple.TextEdit", window_id: 777, path: ["File", "Save..."] },
+      source: "ai",
+    });
+    assert.equal(Boolean(okRes.isError), false);
+    assert.equal(okRes.structuredContent.dispatch, "sent");
+    assert.equal(okRes.structuredContent.effect, "unconfirmed");
+    assert.equal(okRes.structuredContent.route, "invoke_menu:ax_press");
+    assert.equal(callCount, 1);
+
+    // 2. Ambiguous refusal forwards exact code & receipt
+    invokeBehavior = "ambiguous";
+    const ambRes = await client.request("tools/call", {
+      name: "invoke_menu",
+      arguments: { app: "com.apple.TextEdit", window_id: 777, path: ["File", "Duplicate"] },
+      source: "ai",
+    });
+    assert.equal(ambRes.isError, true);
+    assert.equal(ambRes.code, "MENU_PATH_AMBIGUOUS");
+    assert.equal(ambRes.structuredContent.dispatch, "not_sent");
+
+    // 3. sent_unknown returns WRITE_OUTCOME_UNKNOWN & safe_to_retry=false
+    securityProtected = false;
+    invokeBehavior = "sent_unknown";
+    const unkRes = await client.request("tools/call", {
+      name: "invoke_menu",
+      arguments: { app: "com.apple.TextEdit", window_id: 777, path: ["File", "Save..."] },
+      source: "ai",
+    });
+    assert.equal(unkRes.isError, true);
+    assert.equal(unkRes.deliveryState, "sent_unknown");
+    assert.equal(unkRes.structuredContent.safeToRetry, false);
+
+    // 4. Security prompt protected blocks before calling axBridge.invokeMenu (keeps unidirectional latch strict)
+    securityProtected = true;
+    invokeBehavior = "ok";
+    const secRes = await client.request("tools/call", {
+      name: "invoke_menu",
+      arguments: { app: "com.apple.TextEdit", window_id: 777, path: ["File", "Save..."] },
+      source: "ai",
+    });
+    assert.equal(secRes.isError, true);
+    assert.equal(secRes.code, "SECURITY_PROMPT_PROTECTED");
+    assert.equal(callCount, 3, "SecurityPromptGuard must block invoke_menu before AXPress");
+
+    // 5. state/get exposes headlessStats.actionMetricsV1 accurately (plus click:window_post hits unidirectional latch)
+    securityProtected = false; // Even if probe clears immediately, unidirectional latch stays active within 125ms
+    let winClickCalled = 0;
+    broker.actionExecutor.windowClickFn = async () => {
+      winClickCalled += 1;
+      return { delivered: true, method: "window_post", wid: 777 };
+    };
+    broker.registry.recordMeta(
+      "com.apple.TextEdit",
+      {
+        bundleId: "com.apple.TextEdit",
+        pid: process.pid,
+        windowId: 777,
+        windowTitle: "Untitled",
+        elementsText: "1 AXButton Save [10,10 80x24]",
+      },
+      { fromActionPeer: true, includeAx: true, includeScreenshot: true, actionDims: { width: 800, height: 600 }, processToken: `${process.pid}:menu1` }
+    );
+    const localBlockedClick = await client.request("tools/call", {
+      name: "click",
+      arguments: { app: "com.apple.TextEdit", element_index: "1", click_method: "window_post" },
+      source: "ai",
+    });
+    assert.equal(localBlockedClick.isError, true);
+    assert.equal(localBlockedClick.code, "SECURITY_PROMPT_PROTECTED");
+    assert.equal(winClickCalled, 0, "SecurityPromptGuard unidirectional latch must block local window_post click");
+
+    const state = await client.request("state/get", {});
+    const metrics = state.headlessStats?.actionMetricsV1;
+    assert.ok(metrics);
+    assert.equal(metrics.mutationAttempts, 5);
+    assert.equal(metrics.promptRefusals, 2);
+    assert.equal(metrics.dispatchUnknown, 1);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
   }
 });

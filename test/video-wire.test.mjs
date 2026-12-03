@@ -1378,3 +1378,97 @@ test("Codex 6.2 regressions: WS permessage-deflate upgrade, strict Close validat
     void lastNeedIdrStream;
   }
 });
+
+test("M4 telemetry privacy & zero stream side effects: actionMetricsV1 records histograms/coverage without video streams, pixels, or sensitive strings", async () => {
+  const { ActionMetricsRegistry, ACTION_METRIC_LATENCY_BUCKETS_MS } = await import("../src/action-metrics.mjs");
+  const { verifyWindowState } = await import("../src/state-verifier.mjs");
+
+  const metrics = new ActionMetricsRegistry();
+  metrics.recordDispatchAttempt();
+  metrics.recordReadbackFirst(35);
+  metrics.recordTransitionRetry(220);
+  metrics.recordHotTarget(true);
+  metrics.recordHotTarget(false);
+  metrics.recordNativeDialogTransition();
+
+  const verifyOut = await verifyWindowState({
+    expectedTarget: { bundleId: "com.example.App", pid: 100, processToken: "100:1", windowId: 500 },
+    predicates: [{ kind: "text", match: "equals", text: "SENSITIVE_SECRET_TEXT", present: true }],
+    timeoutMs: 0,
+    actionMetrics: metrics,
+    readObservation: async () => ({
+      ok: true,
+      sourceTrusted: true,
+      target: { bundleId: "com.example.App", pid: 100, processToken: "100:1", windowId: 500 },
+      pid: 100,
+      windowId: 500,
+      title: "Private Document Title - SecretURL",
+      walk_complete: true,
+      elements_complete: true,
+      observations_truncated: false,
+      complete: true,
+      incompleteReasons: [],
+      observations: [{ kind: "control", role: "AXButton", text: "SENSITIVE_SECRET_TEXT" }],
+    }),
+  });
+  assert.equal(verifyOut.status, "satisfied");
+
+  const snap = metrics.snapshot();
+  assert.deepEqual(snap.readbackFirstMs.buckets, ACTION_METRIC_LATENCY_BUCKETS_MS);
+  assert.equal(snap.readbackFirstMs.count, 1);
+  assert.equal(snap.transitionRetryCount, 1);
+  assert.equal(snap.transitionRetryWaitMs.count, 1);
+  assert.equal(snap.verifySamples, 1);
+  assert.equal(snap.verifyOutcomeCounts.satisfied, 1);
+  assert.equal(snap.hotTargetAtDispatch, 1);
+  assert.equal(snap.hotTargetUnavailable, 1);
+  assert.equal(snap.rendererCoverageCounts.complete, 1);
+  assert.equal(snap.nativeDialogTransitionCount, 1);
+
+  const serialized = JSON.stringify(snap);
+  assert.equal(serialized.includes("SENSITIVE_SECRET_TEXT"), false);
+  assert.equal(serialized.includes("Private Document Title"), false);
+  assert.equal(serialized.includes("SecretURL"), false);
+
+  // Also ensure querying state/get for actionMetricsV1 on a clean broker starts ZERO video streams or frame captures
+  let streamCaptureCalls = 0;
+  const sock = `/tmp/cua-m4-metrics-novid-${process.pid}.sock`;
+  const fakePeer = {
+    async listTools() {
+      return { tools: [] };
+    },
+    async callTool() {
+      return { isError: true, content: [{ type: "text", text: "unexpected_peer_call" }] };
+    },
+    close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "novid-tok",
+    socketPath: sock,
+    actionPeer: fakePeer,
+    streamPeer: fakePeer,
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    desktopHelperClient: {
+      available: false,
+      getDiagnostics: () => ({ status: "unavailable" }),
+      captureWindowJpeg: async () => {
+        streamCaptureCalls += 1;
+        return null;
+      },
+      start: async () => ({}),
+      close: async () => {},
+    },
+  });
+  await broker.start();
+  try {
+    const res = await fetch(`http://127.0.0.1:${broker.webPort}/api/state?token=novid-tok`);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.headlessStats.actionMetricsV1.mutationAttempts, 0);
+    assert.equal(streamCaptureCalls, 0);
+  } finally {
+    await broker.close();
+  }
+});

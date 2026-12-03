@@ -13,8 +13,8 @@
 | 层级 | 核心目录 / 入口 | 主要职责 |
 | :--- | :--- | :--- |
 | **MCP 接入层** | [`src/mcp-server.mjs`](./src/mcp-server.mjs)<br>[`src/mcp-repl-server.mjs`](./src/mcp-repl-server.mjs) | 向 Antigravity 暴露 `computer-use` 工具集与 `computer-use-js`（`js` / `js_reset`）持久脚本工具；首轮非错调用自动注入 `[Computer Use 小窗](sidecar://computer-use-preview/)` 入口。 |
-| **核心调度层 (Broker & 深模块)** | [`src/broker-sidecar.mjs`](./src/broker-sidecar.mjs)<br>[`src/action-executor.mjs`](./src/action-executor.mjs)<br>[`src/act-executor.mjs`](./src/act-executor.mjs)<br>[`src/focus-policy-guard.mjs`](./src/focus-policy-guard.mjs)<br>[`src/app-snapshot-registry.mjs`](./src/app-snapshot-registry.mjs) | 统一维护无障碍快照与 `@sN:index` 账本、窗口作用域防抢焦点守护（Route Scope）、Pre-IPC 接管刹车门禁、同窗坐标契约（Same-Window Proof）、结构化 `Delivery Receipt` 与闭环回读。 |
-| **原生桥接与实时流** | [`src/ax-bridge.mjs`](./src/ax-bridge.mjs)<br>[`native/DesktopHelper/`](./native/DesktopHelper/)<br>[`src/preview-stream.mjs`](./src/preview-stream.mjs)<br>[`src/sidecar-web.mjs`](./src/sidecar-web.mjs) | 常驻 JXA 无障碍热桥（`PersistentAxBridge`）+ Swift `CUADesktopHelper.app`：负责 `ScreenCaptureKit` + `VideoToolbox` H.264 硬件推流、严格 AX→WID 窗体查表、CGEventTap 真人输入接管感知与小窗 UI。 |
+| **核心调度层 (Broker & 深模块)** | [`src/broker-sidecar.mjs`](./src/broker-sidecar.mjs)<br>[`src/action-executor.mjs`](./src/action-executor.mjs)<br>[`src/act-executor.mjs`](./src/act-executor.mjs)<br>[`src/focus-policy-guard.mjs`](./src/focus-policy-guard.mjs)<br>[`src/app-snapshot-registry.mjs`](./src/app-snapshot-registry.mjs)<br>[`src/security-prompt-guard.mjs`](./src/security-prompt-guard.mjs)<br>[`src/state-verifier.mjs`](./src/state-verifier.mjs)<br>[`src/action-receipt.mjs`](./src/action-receipt.mjs)<br>[`src/action-metrics.mjs`](./src/action-metrics.mjs) | 统一维护无障碍快照与 `@sN:index` 账本、窗口作用域防抢焦点守护（Route Scope）、安全弹窗双重拦截、Pre-IPC 接管刹车门禁、同窗坐标契约（Same-Window Proof）、结构化 `ActionReceipt`（v1）、完整观测判定 `StateVerifier` 与只读决策埋点。 |
+| **原生桥接与实时流** | [`src/ax-bridge.mjs`](./src/ax-bridge.mjs)<br>[`native/DesktopHelper/`](./native/DesktopHelper/)<br>[`src/preview-stream.mjs`](./src/preview-stream.mjs)<br>[`src/sidecar-web-adapter.mjs`](./src/sidecar-web-adapter.mjs) | 常驻 JXA 无障碍热桥（`PersistentAxBridge`）+ Swift `CUADesktopHelper.app`：负责 `ScreenCaptureKit` + `VideoToolbox` H.264 硬件推流、严格 AX→WID 窗体查表、系统授权弹窗实时探测（`SecurityPromptMonitor`）、CGEventTap 真人输入接管感知与小窗 UI。 |
 | **独立沙箱与安装工具链** | [`native/ScriptRunner/`](./native/ScriptRunner/)<br>[`scripts/`](./scripts/) | `CUAScriptRunner.app`（macOS Seatbelt 默认拒绝策略 + 禁用 JIT/WASM/`eval` 的 JSC VM + 嵌入 `acorn`）；一键原生编译（`build:native`）、Antigravity 集成部署（`install-agy`）与分享包生成（`pack-share`）。 |
 
 ---
@@ -112,8 +112,8 @@ bash /path/to/Codex风格ComputerUse一键安装包/双击安装.command
   - 在小窗画面内可直接单击/双击/右键、滚轮滚动，或在输入栏发送文本与快捷键。
   - **急停快捷键**：默认按下 `Control + Option + Escape`，可在任何时刻立即冻结并中断 AI 在途操作。
 - **可用 MCP 工具概览**：
-  - `computer-use`（结构化桌面工具）：`list_apps`、`get_app_state`、`query`、`click`、`drag`、`scroll`、`type_text`、`press_key`、`set_value`、`select_text`、`perform_secondary_action`、`act`。
-  - `computer-use-js`（持久沙箱脚本）：`js`（支持 `cua.getApp` / `app.getAXState` / `app.query` / `app.act` / `app.click` / `app.typeText` / `app.pressKey` / `app.scroll` / `app.setValue` 等， 返回 `{ ok, delivery, route, executedRoute, requestedRoute }` 结构化回执）、`js_reset`。
+  - `computer-use`（结构化桌面工具）：`list_apps`、`get_app_state`（支持 `allow_renderer_wake` 只读边界开关）、`query`、`click`、`drag`、`scroll`、`type_text`、`press_key`、`set_value`、`select_text`、`perform_secondary_action`、`act`、`invoke_menu`（针对焦点窗原生 `AXMenuBar` 的窄接口 `AXPress` 调用）。
+  - `computer-use-js`（持久沙箱脚本）：`js`（支持 `cua.getApp` / `app.getAXState` / `app.query` / `app.verifyState` / `app.act` / `app.click` / `app.typeText` / `app.pressKey` / `app.scroll` / `app.setValue` 等，返回结构化 `ActionReceipt` / `structuredContent` 与恢复提示）、`js_reset`。
 
 ```js
 // computer-use-js (`js` 工具) 示例
@@ -142,7 +142,7 @@ npm run uninstall-agy
 
 ## 五、项目结构与架构文档
 
-- [`src/`](./src/)：Broker 服务、MCP 与沙箱 REPL 入口、`FocusPolicyGuard`、`AppSnapshotRegistry`、`BackgroundActionExecutor`、`AtomicActExecutor`、`TakeoverController`、`PersistentAxBridge`、`PreviewStreamManager`、WebSocket 推流与 Sidecar 前端 UI
+- [`src/`](./src/)：Broker 服务、MCP 与沙箱 REPL 入口、`FocusPolicyGuard`、`AppSnapshotRegistry`、`SecurityPromptGuard`、`StateVerifier`、`ActionReceipt`、`ActionMetricsRegistry`、`BackgroundActionExecutor`、`AtomicActExecutor`、`TakeoverController`、`PersistentAxBridge`、`PreviewStreamManager`、WebSocket 推流与 Sidecar 前端 UI
 - [`native/DesktopHelper/`](./native/DesktopHelper/)：Swift 原生 ScreenCaptureKit 采集、VideoToolbox H.264 编码、窗口清单查表与 CGEventTap 输入接管感知助手
 - [`native/ScriptRunner/`](./native/ScriptRunner/)：Swift/C Seatbelt + JavaScriptCore 沙箱脚本执行器（内嵌 `acorn`）
 - [`scripts/`](./scripts/)：原生构建（`build-native.mjs`）、Antigravity 部署/卸载器与一键安装包打包脚本（`pack-share.mjs`）

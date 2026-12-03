@@ -5,9 +5,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
+import vm from "node:vm";
 import { FocusPolicyGuard } from "../src/focus-policy-guard.mjs";
 import { AppSnapshotRegistry } from "../src/app-snapshot-registry.mjs";
 import { BackgroundActionExecutor } from "../src/action-executor.mjs";
+import { BRIDGE_JXA_SOURCE } from "../src/ax-bridge.mjs";
 import { runJsonRpcStdioServer } from "../src/jsonrpc-stdio.mjs";
 import { SidecarWebAdapter } from "../src/sidecar-web-adapter.mjs";
 import { parseSnapshotMetadata } from "../src/background-policy.mjs";
@@ -774,7 +776,7 @@ test("AtomicActExecutor seam handles INVALID_ACT_ARGS, AMBIGUOUS_TARGET, SCROLL_
   const makeExecutor = () =>
     new AtomicActExecutor({
       getActionPeer: () => ({
-        async callTool(name) {
+        async callTool(name, args = {}) {
           if (name === "query") {
             if (mode === "ambiguous") {
               return {
@@ -795,6 +797,7 @@ test("AtomicActExecutor seam handles INVALID_ACT_ARGS, AMBIGUOUS_TARGET, SCROLL_
               };
             }
             if (mode === "single") {
+              const hitTitle = args?.text === "Export Completed" ? "Export Completed" : "Export";
               return {
                 isError: false,
                 content: [
@@ -804,7 +807,7 @@ test("AtomicActExecutor seam handles INVALID_ACT_ARGS, AMBIGUOUS_TARGET, SCROLL_
                       window_id: 77,
                       window_title: "Main",
                       matches: [
-                        { index: 1, title: "Export", bounds: { x: 10, y: 10, w: 60, h: 30 }, window_id: 77 },
+                        { index: 1, title: hitTitle, bounds: { x: 10, y: 10, w: 60, h: 30 }, window_id: 77 },
                       ],
                     }),
                   },
@@ -924,6 +927,355 @@ test("AtomicActExecutor seam handles INVALID_ACT_ARGS, AMBIGUOUS_TARGET, SCROLL_
   assert.equal(okPayload.clicksSent, 1);
   assert.equal(mutations, 1);
   assert.equal(verifiedMutations, 1);
+});
+
+test("M1: terminal CJK type_text/set_value routing, AXSelectedText AXError matrix, and set_value compound invariant", async () => {
+  // 1. JXA handleInsertSelectedText AXError classification & pre-write checks
+  const makeInsertJxaBox = ({
+    bundleId = "com.apple.TextEdit",
+    terminated = false,
+    launchTs = 100.0,
+    focusedWid = 401,
+    hasGetWindow = true,
+    beforeVal = "hello",
+    afterVal = "hello你好",
+    setErr = 0,
+    canSetErr = 0,
+    settable = true,
+    subrole = "",
+  } = {}) => {
+    const box = {
+      ObjC: { import() {}, bindFunction() {}, unwrap: (v) => v, deepUnwrap: (v) => v, castRefToObject: (v) => v },
+      Ref: () => [null],
+    };
+    const appObj = {
+      isNil: () => false,
+      terminated,
+      bundleIdentifier: bundleId ? { isNil: () => false } : null,
+      launchDate: { isNil: () => false, timeIntervalSince1970: launchTs },
+      processIdentifier: 4321,
+    };
+    if (bundleId) {
+      box.ObjC.unwrap = (v) => {
+        if (v === appObj.bundleIdentifier) return bundleId;
+        return v;
+      };
+    }
+    box.$ = Object.assign((s) => s, {
+      AXIsProcessTrusted: () => true,
+      CGPreflightScreenCaptureAccess: () => true,
+      CGWindowListCopyWindowInfo: () => [],
+      NSWorkspace: { sharedWorkspace: { frontmostApplication: null } },
+      AXUIElementCreateSystemWide: () => ({}),
+      AXUIElementSetMessagingTimeout() {},
+      AXUIElementCreateApplication: () => ({ kind: "app" }),
+      AXUIElementIsAttributeSettable: (_el, _attr, out) => {
+        out[0] = settable;
+        return canSetErr;
+      },
+      AXUIElementSetAttributeValue: () => setErr,
+      AXUIElementCopyAttributeValue: (el, attr, out) => {
+        if (el.kind === "app" && String(attr) === "AXFocusedUIElement") {
+          out[0] = { kind: "el" };
+          return 0;
+        }
+        if (el.kind === "el" && String(attr) === "AXRole") {
+          out[0] = "AXTextField";
+          return 0;
+        }
+        if (el.kind === "el" && String(attr) === "AXSubrole") {
+          out[0] = subrole;
+          return 0;
+        }
+        if (el.kind === "el" && String(attr) === "AXValue") {
+          out[0] = writeCount > 0 ? afterVal : beforeVal;
+          return 0;
+        }
+        return -25212;
+      },
+      NSRunningApplication: {
+        runningApplicationWithProcessIdentifier: () => appObj,
+      },
+      NSBundle: { bundleWithPath: () => ({ load: false }) },
+      NSFileHandle: { fileHandleWithStandardInput: {}, fileHandleWithStandardOutput: {} },
+    });
+    let writeCount = 0;
+    const origSet = box.$.AXUIElementSetAttributeValue;
+    box.$.AXUIElementSetAttributeValue = (...args) => {
+      writeCount += 1;
+      return origSet(...args);
+    };
+    if (hasGetWindow) {
+      box.$._AXUIElementGetWindow = (_el, out) => {
+        out[0] = focusedWid;
+        return 0;
+      };
+    }
+    vm.createContext(box);
+    vm.runInContext(BRIDGE_JXA_SOURCE, box);
+    return box;
+  };
+
+  // Terminal rejected by PID bundleId lookup
+  const termBox = makeInsertJxaBox({ bundleId: "com.apple.Terminal" });
+  const termIns = JSON.parse(JSON.stringify(termBox.handleInsertSelectedText({ pid: 4321, text: "你好" })));
+  assert.deepEqual(termIns, {
+    delivered: false,
+    verified: false,
+    deliveryState: "not_sent",
+    reason: "terminal_app",
+    bundleId: "com.apple.Terminal",
+  });
+
+  // Existing text already containing input text with NO change -> delivered: true, verified: false
+  const noChangeBox = makeInsertJxaBox({ beforeVal: "你好", afterVal: "你好", setErr: 0 });
+  const noChangeRes = JSON.parse(JSON.stringify(noChangeBox.handleInsertSelectedText({ pid: 4321, text: "你好", wid: 401 })));
+  assert.deepEqual(noChangeRes, {
+    delivered: true,
+    verified: false,
+    deliveryState: "delivered",
+    reason: "unverified",
+  });
+
+  // Explicit WID mismatch or unproven
+  const widMismatchBox = makeInsertJxaBox({ focusedWid: 999 });
+  assert.equal(widMismatchBox.handleInsertSelectedText({ pid: 4321, text: "你好", wid: 401 }).reason, "focused_window_mismatch");
+  const widUnprovenBox = makeInsertJxaBox({ hasGetWindow: false });
+  assert.equal(widUnprovenBox.handleInsertSelectedText({ pid: 4321, text: "你好", wid: 401 }).reason, "focused_window_unproven");
+
+  // AXError matrix in JXA
+  const runInsertErr = (setErr) =>
+    JSON.parse(JSON.stringify(makeInsertJxaBox({ setErr }).handleInsertSelectedText({ pid: 4321, text: "你好" })));
+  assert.deepEqual(
+    runInsertErr(-25205),
+    { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_attribute_unsupported", code: -25205, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25208),
+    { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_not_implemented", code: -25208, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25201),
+    { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_illegal_argument", code: -25201, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25202),
+    { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_invalid_ui_element", code: -25202, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25211),
+    { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_api_disabled", code: -25211, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25200),
+    { delivered: false, verified: false, deliveryState: "sent_unknown", reason: "ax_failure", code: -25200, role: "AXTextField" }
+  );
+  assert.deepEqual(
+    runInsertErr(-25204),
+    { delivered: false, verified: false, deliveryState: "sent_unknown", reason: "ax_cannot_complete", code: -25204, role: "AXTextField" }
+  );
+
+  // 2. BackgroundActionExecutor: terminal CJK type_text skips AXSelectedText and stays unverified; set_value sky_bypass blocks cmd+a
+  const reg = new AppSnapshotRegistry();
+  reg.recordMeta(
+    "com.mitchellh.ghostty",
+    {
+      bundleId: "com.mitchellh.ghostty",
+      pid: 5511,
+      processToken: "5511:1",
+      windowId: 801,
+      windowTitle: "ghostty",
+      elements: new Map([
+        ["1", { index: "1", role: "AXTextArea", identifier: "term_view", isSecure: false }],
+      ]),
+    },
+    { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "5511:1" }
+  );
+  const guard = new FocusPolicyGuard();
+  let selectedTextCalls = 0;
+  let keyDispatchCalls = [];
+  const takeover = new TakeoverController();
+  let nextInsertOutcome = { delivered: true, verified: true, deliveryState: "delivered", reason: "ok" };
+  let rejectFocusClick = false;
+
+  const exec = new BackgroundActionExecutor({
+    actionPeer: {
+      async callTool(name, args) {
+        keyDispatchCalls.push({ name, args });
+        if (rejectFocusClick && name === "click") {
+          return { isError: true, fatal: true, code: "SECURITY_PROMPT_PROTECTED", deliveryState: "not_sent", content: [{ type: "text", text: "protected" }] };
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+    },
+    axBridge: { enabled: true, async checkPermissions() { return { accessibility: true, screenRecording: true }; } },
+    focusPolicyGuard: guard,
+    registry: reg,
+    takeoverController: takeover,
+    postActionDelayMs: 0,
+    windowTransitionRetryDelayMs: 0,
+    editableFocusFn: async () => ({ editable: true, role: "AXTextField", singleLine: true }),
+    selectedTextInsertFn: async () => {
+      selectedTextCalls += 1;
+      return nextInsertOutcome;
+    },
+    windowClickFn: async () => ({ delivered: true, method: "window_post" }),
+    windowKeyFn: async (_pid, key) => {
+      keyDispatchCalls.push({ name: "window_key", key });
+      return { delivered: true };
+    },
+    windowTextFn: async (_pid, text) => {
+      keyDispatchCalls.push({ name: "window_text", text });
+      return { delivered: true };
+    },
+  });
+
+  const termType = await exec.dispatch({
+    name: "type_text",
+    app: "com.mitchellh.ghostty",
+    cleanArgs: { app: "com.mitchellh.ghostty", text: "你好世界" },
+    parsedRef: { ok: true, hasElementRef: false },
+  });
+  assert.equal(termType.result.isError, false);
+  assert.equal(selectedTextCalls, 0, "Terminal CJK type_text must skip AXSelectedText");
+  assert.equal(keyDispatchCalls.length, 1);
+  assert.equal(keyDispatchCalls[0].name, "type_text");
+
+  // Terminal readback stays delivered_unverified even when AX tree mutates
+  const termRb = await exec.verifyAndFormatReadBack({
+    name: "type_text",
+    cleanArgs: { app: "com.mitchellh.ghostty", text: "你好世界" },
+    parsedRef: { ok: true, hasElementRef: false },
+    ...termType,
+    readBackStateFn: async () => {
+      reg.recordMeta(
+        "com.mitchellh.ghostty",
+        {
+          bundleId: "com.mitchellh.ghostty",
+          pid: 5511,
+          windowId: 801,
+          windowTitle: "ghostty",
+          elements: new Map([
+            ["1", { index: "1", role: "AXTextArea", rawText: "你好世界", identifier: "term_view" }],
+          ]),
+        },
+        { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "5511:1" }
+      );
+      return { isError: false, content: [{ type: "text", text: "你好世界" }] };
+    },
+  });
+  assert.equal(termRb.deliveryStatus, "delivered_unverified");
+
+  // Terminal set_value sky_bypass refuses before cmd+a/BackSpace
+  guard.recordSteal("com.mitchellh.ghostty", "set_value:native");
+  keyDispatchCalls = [];
+  const termSetVal = await exec.dispatch({
+    name: "set_value",
+    app: "com.mitchellh.ghostty",
+    cleanArgs: { app: "com.mitchellh.ghostty", element_index: "1", value: "ls" },
+    parsedRef: { ok: true, hasElementRef: true, rawIndex: "1" },
+  });
+  assert.equal(termSetVal.result.isError, true);
+  assert.equal(termSetVal.result.deliveryState, "not_sent");
+  assert.equal(termSetVal.result.reason, "terminal_app");
+  assert.equal(keyDispatchCalls.length, 0, "Must never send cmd+a/BackSpace to terminal");
+
+  // Non-terminal TextEdit: AXSelectedText matrix on type_text
+  reg.recordMeta(
+    "com.apple.TextEdit",
+    {
+      bundleId: "com.apple.TextEdit",
+      pid: 6611,
+      processToken: "6611:1",
+      windowId: 901,
+      windowTitle: "Untitled",
+      elements: new Map([["1", { index: "1", role: "AXTextField", identifier: "edt", isSecure: false }]]),
+    },
+    { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "6611:1" }
+  );
+
+  // -25200 / sent_unknown -> 0 keystroke fallback calls!
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: false, verified: false, deliveryState: "sent_unknown", reason: "ax_failure" };
+  const unkType = await exec.dispatch({
+    name: "type_text",
+    app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", text: "你好" },
+    parsedRef: { ok: true, hasElementRef: false },
+  });
+  assert.equal(unkType.result.deliveryState, "sent_unknown");
+  assert.equal(keyDispatchCalls.length, 0, "sent_unknown must forbid keystroke fallback");
+
+  // -25201 / terminal not_sent -> 0 keystroke fallback calls!
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_illegal_argument" };
+  const illegalType = await exec.dispatch({
+    name: "type_text",
+    app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", text: "你好" },
+    parsedRef: { ok: true, hasElementRef: false },
+  });
+  assert.equal(illegalType.result.deliveryState, "not_sent");
+  assert.equal(illegalType.result.reason, "ax_illegal_argument");
+  assert.equal(keyDispatchCalls.length, 0, "Terminal AXError not_sent must forbid keystroke fallback");
+
+  // -25205 / AttributeUnsupported -> allows fallback to keystroke path
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: false, verified: false, deliveryState: "not_sent", reason: "ax_attribute_unsupported" };
+  const unsuppType = await exec.dispatch({
+    name: "type_text",
+    app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", text: "你好" },
+    parsedRef: { ok: true, hasElementRef: false },
+  });
+  assert.equal(unsuppType.result.isError, false);
+  assert.equal(keyDispatchCalls.length, 1);
+
+  // kAXErrorSuccess (delivered: true, verified: false) -> 0 keystroke fallback calls!
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: true, verified: false, deliveryState: "delivered", reason: "unverified" };
+  const delivUnver = await exec.dispatch({
+    name: "type_text",
+    app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", text: "你好" },
+    parsedRef: { ok: true, hasElementRef: false },
+  });
+  assert.equal(delivUnver.result.isError, false);
+  assert.equal(keyDispatchCalls.length, 0, "Confirmed AXSelectedText delivery must never repeat keystrokes");
+
+  // Compound set_value sky_bypass invariant: after BackSpace clears field, terminal AXSelectedText refusal -> sent_unknown (never not_sent)
+  guard.recordSteal("com.apple.TextEdit", "set_value:native");
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: false, verified: false, deliveryState: "not_sent", reason: "secure_field" };
+  const postClearRefusal = await exec.dispatch({
+    name: "set_value",
+    app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", element_index: "1", value: "你好" },
+    parsedRef: { ok: true, hasElementRef: true, rawIndex: "1" },
+  });
+  assert.equal(postClearRefusal.result.isError, true);
+  assert.equal(postClearRefusal.result.deliveryState, "sent_unknown");
+  assert.equal(postClearRefusal.result.code, "WRITE_OUTCOME_UNKNOWN");
+
+  keyDispatchCalls = [];
+  nextInsertOutcome = { delivered: false, deliveryState: "not_sent", fatal: true, code: "SECURITY_PROMPT_PROTECTED", reason: "target_pid" };
+  const promptAfterClear = await exec.dispatch({
+    name: "set_value", app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", element_index: "1", value: "你好" },
+    parsedRef: { ok: true, hasElementRef: true, rawIndex: "1" },
+  });
+  assert.equal(promptAfterClear.result.deliveryState, "sent_unknown");
+  assert.equal(keyDispatchCalls.some((call) => call.name === "type_text" || call.name === "window_text"), false);
+
+  keyDispatchCalls = [];
+  rejectFocusClick = true;
+  const promptAtFocus = await exec.dispatch({
+    name: "set_value", app: "com.apple.TextEdit",
+    cleanArgs: { app: "com.apple.TextEdit", element_index: "1", value: "你好" },
+    parsedRef: { ok: true, hasElementRef: true, rawIndex: "1" },
+  });
+  assert.equal(promptAtFocus.result.code, "SECURITY_PROMPT_PROTECTED");
+  assert.equal(keyDispatchCalls.some((call) => call.name === "set_value"), false);
 });
 
 
