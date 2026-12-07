@@ -466,3 +466,57 @@ test("M3 cross-REPL sent_unknown recovery preserves receipt target & verifies cl
     await broker.close();
   }
 });
+
+test("executeInvokeMenu preserves canonical 'window' deliveryScope and target across not_sent and sent paths", async () => {
+  const reg = new AppSnapshotRegistry();
+  const focusGuard = new FocusPolicyGuard({ focusController: null });
+  const takeover = new TakeoverController();
+
+  // 1. Missing PID/processToken fail-closed path still preserves deliveryScope="window"
+  const uninitExec = new BackgroundActionExecutor({
+    actionPeer: { async callTool() { return { isError: false, content: [] }; } },
+    registry: reg,
+    focusPolicyGuard: focusGuard,
+    takeoverController: takeover,
+    axBridge: { enabled: true },
+  });
+  const uninitRes = await uninitExec.executeInvokeMenu({
+    app: "com.example.MenuApp",
+    window_id: 42,
+    path: ["File", "Save"],
+  });
+  assert.equal(uninitRes.isError, true);
+  assert.equal(uninitRes.code, "MENU_CONTEXT_UNPROVEN");
+  assert.equal(uninitRes.structuredContent?.deliveryScope, "window");
+  assert.equal(uninitRes._deliveryReceipt?.deliveryScope, "window");
+
+  // 2. Dispatched sent path preserves deliveryScope="window" and target.windowId
+  const sentExec = new BackgroundActionExecutor({
+    actionPeer: { async callTool() { return { isError: false, content: [] }; } },
+    registry: reg,
+    focusPolicyGuard: focusGuard,
+    takeoverController: takeover,
+    axBridge: {
+      enabled: true,
+      checkPermissions: async () => ({ accessibility: true }),
+      invokeMenu: async () => ({ delivered: true }),
+    },
+  });
+  const sentRes = await sentExec.executeInvokeMenu(
+    {
+      app: "com.example.MenuApp",
+      window_id: 42,
+      path: ["File", "Save"],
+    },
+    {
+      pid: 9001,
+      bundleId: "com.example.MenuApp",
+      processToken: "9001:10.000000",
+    }
+  );
+  assert.equal(sentRes.isError, false);
+  assert.equal(sentRes.structuredContent?.dispatch, "sent");
+  assert.equal(sentRes.structuredContent?.deliveryScope, "window");
+  assert.equal(sentRes._deliveryReceipt?.deliveryScope, "window");
+  assert.equal(sentRes.structuredContent?.target?.windowId, 42);
+});

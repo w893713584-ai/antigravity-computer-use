@@ -496,13 +496,20 @@ test("Codex 6.2 regressions: installer enforces expectedArchs/signingMode and le
     assert.equal(wrongArch.ok, false);
     assert.match(wrongArch.reason, /^missing_expected_arch:/);
 
+    const manifest = JSON.parse(readFileSync(path.join(PROJECT_ROOT, "native-payloads/manifest.json"), "utf8"));
+    const expectedWrongSignReason =
+      manifest.signingMode === "local_cert"
+        ? "expected_developer_id_not_local_cert"
+        : manifest.signingMode === "developer_id"
+          ? "missing_required_team_id"
+          : "expected_signed_not_adhoc";
     const wrongSign = await verifyNativeAppBundle(installedHelper, {
       role: "desktopHelper",
       signingMode: "developer_id",
       skipSelfTest: true,
     });
     assert.equal(wrongSign.ok, false);
-    assert.equal(wrongSign.reason, "expected_signed_not_adhoc");
+    assert.equal(wrongSign.reason, expectedWrongSignReason);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -4105,11 +4105,7 @@ export class BackgroundActionExecutor {
         code,
         route: "invoke_menu:ax_press",
         requestedRoute: "invoke_menu:ax_press",
-        deliveryScope: {
-          level: "window",
-          windowId,
-          proof: "focused_window_match",
-        },
+        deliveryScope: "window",
         target,
       });
 
