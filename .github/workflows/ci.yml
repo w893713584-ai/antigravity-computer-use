@@ -27,5 +27,10 @@ jobs:
       - name: Run unit tests
         run: npm test
 
+      - name: Typecheck Paseo plugin
+        run: |
+          npm ci --prefix paseo-plugin
+          npm run --prefix paseo-plugin typecheck
+
       - name: Verify share package build
         run: npm run pack-share

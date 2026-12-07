@@ -149,9 +149,7 @@ npm run uninstall-agy
 - [`test/`](./test/) — Unit test suite using injected test doubles (runs cleanly in CI with zero TCC dialogs)
 - Architecture docs:
   - [GLOSSARY.md](./GLOSSARY.md)
-  - [docs/deepening-spec.md](./docs/deepening-spec.md)
   - [docs/adr/](./docs/adr/) (ADRs 0001–0007, including [ADR-0007 Window-Scoped Focus Attribution & Structured Receipts](./docs/adr/0007-window-scoped-focus-attribution-and-structured-receipts.md))
-  - [docs/design/option-a-blueprint.md](./docs/design/option-a-blueprint.md)
 
 ---
 

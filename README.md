@@ -149,9 +149,7 @@ npm run uninstall-agy
 - [`test/`](./test/)：单元测试套件（使用注入替身，CI 下无需 macOS TCC 弹窗）
 - 架构与领域文档：
   - [GLOSSARY.md](./GLOSSARY.md) — 领域术语表
-  - [docs/deepening-spec.md](./docs/deepening-spec.md) — 深模块架构重构说明
   - [docs/adr/](./docs/adr/) — 架构决策记录（ADR 0001–0007，含 [ADR-0007 窗口作用域焦点归因与结构化回执](./docs/adr/0007-window-scoped-focus-attribution-and-structured-receipts.md)）
-  - [docs/design/option-a-blueprint.md](./docs/design/option-a-blueprint.md) — 原生刹车、沙箱与视频流设计蓝图
 
 ---
 
