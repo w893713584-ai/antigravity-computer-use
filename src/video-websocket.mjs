@@ -364,7 +364,7 @@ export class VideoWebSocketHub {
     this.#upgradeHandler = null;
   }
 
-  issueTicket({ viewId, targetKey, streamId } = {}) {
+  issueTicket({ viewId, targetKey, streamId, subscriptionId = null } = {}) {
     const now = Date.now();
     for (const [tok, rec] of this.#tickets) {
       if (rec.expiresAt <= now) this.#tickets.delete(tok);
@@ -374,10 +374,25 @@ export class VideoWebSocketHub {
       viewId: String(viewId || ""),
       targetKey: String(targetKey || ""),
       streamId: Number(streamId) || 0,
+      subscriptionId: subscriptionId === undefined || subscriptionId === null ? null : String(subscriptionId),
       brokerBootId: this.brokerBootId,
       expiresAt: now + VIDEO_TICKET_TTL_MS,
     });
     return ticket;
+  }
+
+  revokeTicketsForView(viewId, { subscriptionId = undefined } = {}) {
+    const cleanViewId = String(viewId || "");
+    const cleanSubId =
+      subscriptionId !== undefined && subscriptionId !== null ? String(subscriptionId) : null;
+    let removed = 0;
+    for (const [tok, rec] of this.#tickets) {
+      if (rec.viewId === cleanViewId && (cleanSubId === null || rec.subscriptionId === cleanSubId)) {
+        this.#tickets.delete(tok);
+        removed += 1;
+      }
+    }
+    return removed;
   }
 
   getSubscribersForTarget(targetKey) {
@@ -503,6 +518,7 @@ export class VideoWebSocketHub {
       viewId: ticketRec.viewId,
       targetKey: ticketRec.targetKey,
       streamId: ticketRec.streamId,
+      subscriptionId: ticketRec.subscriptionId ?? null,
       socket,
       decodeReadyGeneration: null,
       awaitIdr: true,
@@ -614,18 +630,30 @@ export class VideoWebSocketHub {
     this.disconnectSubscriber(sub, reason, { flushDelayMs: 40 });
   }
 
-  markDecodeReady(viewId, generation) {
+  markDecodeReady(viewId, generation, subscriptionId = undefined) {
+    const cleanSubId =
+      subscriptionId !== undefined && subscriptionId !== null ? String(subscriptionId) : null;
     for (const sub of this.#subscribers.values()) {
-      if (!sub.closed && sub.viewId === viewId) {
+      if (
+        !sub.closed &&
+        sub.viewId === viewId &&
+        (cleanSubId === null || sub.subscriptionId === cleanSubId)
+      ) {
         sub.decodeReadyGeneration = generation;
         sub.awaitIdr = true;
       }
     }
   }
 
-  markAwaitIdr(viewId) {
+  markAwaitIdr(viewId, subscriptionId = undefined) {
+    const cleanSubId =
+      subscriptionId !== undefined && subscriptionId !== null ? String(subscriptionId) : null;
     for (const sub of this.#subscribers.values()) {
-      if (!sub.closed && sub.viewId === viewId) {
+      if (
+        !sub.closed &&
+        sub.viewId === viewId &&
+        (cleanSubId === null || sub.subscriptionId === cleanSubId)
+      ) {
         sub.awaitIdr = true;
       }
     }
@@ -744,10 +772,16 @@ export class VideoWebSocketHub {
     }
   }
 
-  disconnectSubscriber(subOrViewId, reason = "closed", { flushDelayMs = 0 } = {}) {
+  disconnectSubscriber(subOrViewId, reason = "closed", { flushDelayMs = 0, subscriptionId = undefined } = {}) {
     if (typeof subOrViewId === "string") {
-      for (const sub of this.#subscribers.values()) {
-        if (sub.viewId === subOrViewId) {
+      this.revokeTicketsForView(subOrViewId, { subscriptionId });
+      const cleanSubId =
+        subscriptionId !== undefined && subscriptionId !== null ? String(subscriptionId) : null;
+      for (const sub of Array.from(this.#subscribers.values())) {
+        if (
+          sub.viewId === subOrViewId &&
+          (cleanSubId === null || sub.subscriptionId === cleanSubId)
+        ) {
           this.disconnectSubscriber(sub, reason, { flushDelayMs });
         }
       }

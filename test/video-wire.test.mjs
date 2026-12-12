@@ -1674,7 +1674,10 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
         lastImage = this;
       }
       set src(_v) {
-        queueMicrotask(() => this.onload?.());
+        queueMicrotask(() => {
+          if (htmlBox.__failNextImage) this.onerror?.();
+          else this.onload?.();
+        });
       }
     },
     EventSource: class FakeEventSource {
@@ -1794,11 +1797,58 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
     false
   );
 
+  // Same-app, different-window transition where Window C SSE `frame` arrives BEFORE `state`:
+  // failed Window C render still bumps targetGeneration immediately and emits no `frame` until recovery.
+  const countBeforeWinC = postedMessages.length;
+  htmlBox.__failNextImage = true;
+  htmlBox.__latestEs?.emit("frame", {
+    brokerBootId: "boot-ui",
+    scopeId: "paseo:ui-1",
+    targetKey: "tk-ui-3",
+    windowId: 303,
+    geometryRev: 1,
+    frameSeq: 3,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  htmlBox.__latestEs?.emit("state", {
+    brokerBootId: "boot-ui",
+    scopeId: "paseo:ui-1",
+    activeApp: "com.example.BetaSecretApp",
+    windowTitle: "TOP_SECRET_TITLE_3",
+    targetKey: "tk-ui-3",
+    frameSeq: 3,
+    hasFrame: true,
+    paused: false,
+    streamPaused: false,
+    runningApps: [],
+    availableWindows: [],
+    recentActions: [],
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const winCBeforeRecovery = postedMessages.slice(countBeforeWinC);
+  assert.ok(winCBeforeRecovery.some((m) => m.phase === "state" && m.hasTarget === true && m.targetGeneration === 3));
+  assert.equal(winCBeforeRecovery.some((m) => m.phase === "frame" && m.targetGeneration === 3), false);
+
+  htmlBox.__failNextImage = false;
+  htmlBox.__latestEs?.emit("frame", {
+    brokerBootId: "boot-ui",
+    scopeId: "paseo:ui-1",
+    targetKey: "tk-ui-3",
+    windowId: 303,
+    geometryRev: 1,
+    frameSeq: 4,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "jpeg" && m.targetGeneration === 3)
+  );
+
   const serializedMsgs = JSON.stringify(postedMessages);
   assert.equal(serializedMsgs.includes("SUPER_SECRET_TOK"), false);
   assert.equal(serializedMsgs.includes("TOP_SECRET_TITLE"), false);
   assert.equal(serializedMsgs.includes("tk-ui-1"), false);
   assert.equal(serializedMsgs.includes("tk-ui-2"), false);
+  assert.equal(serializedMsgs.includes("tk-ui-3"), false);
   assert.equal(serializedMsgs.includes("com.apple.TextEdit"), false);
   assert.equal(serializedMsgs.includes("com.example.BetaSecretApp"), false);
   for (const m of postedMessages) {
@@ -2025,6 +2075,23 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
   assert.equal(wrongFrameRef.ok, false);
   assert.equal(wrongFrameRef.reason, "h264_view_scope_mismatch");
 
+  // Omitted scopeId defaults strictly to null (unscoped) and rejects scoped view unless allowAnyScope=true
+  const omittedScopeRef = mgr.validateH264FrameRef({
+    transport: "h264",
+    targetKey: g1.targetKey,
+    streamId: 1,
+    generation: 1,
+    viewId: "view-cov",
+  });
+  assert.equal(omittedScopeRef.ok, false);
+  assert.equal(omittedScopeRef.reason, "h264_view_scope_mismatch");
+  const allowAnyRef = mgr.validateH264FrameRef(
+    { transport: "h264", targetKey: g1.targetKey, streamId: 1, generation: 1, viewId: "view-cov" },
+    { allowAnyScope: true }
+  );
+  assert.equal(allowAnyRef.ok, true);
+  assert.equal(await mgr.unsubscribeView("view-cov"), false);
+
   assert.equal(
     mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
     true
@@ -2093,5 +2160,262 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
   );
   assert.equal(startStreamCalls, 1, "hasLiveStreamForTarget must never start streams");
   assert.equal(jpegCaptureCalls, 0, "hasLiveStreamForTarget must never capture JPEGs");
+
+  // Explicit allowAnyScope=true permits internal cleanup of a scoped view
+  await mgr.subscribe({ viewId: "view-any", targetKey: g1.targetKey, scopeId: "paseo:s-any" });
+  assert.equal(await mgr.unsubscribeView("view-any"), false);
+  assert.equal(await mgr.unsubscribeView("view-any", { allowAnyScope: true }), true);
   await mgr.closeAll();
+});
+
+test("P0 video lifecycle: pending startStream races and old WS tickets/closures cannot affect replacement views", async () => {
+  // 1. Deferred startStream resolution & rejection after unsubscribe + cross-scope viewId reuse
+  const deferredStarts = new Map();
+  let nextStreamId = 10;
+  let warmStops = 0;
+  const raceMgr = new PreviewStreamManager({
+    brokerBootId: "boot-race",
+    warmHoldMs: 40,
+    firstFrameTimeoutMs: 40,
+    desktopHelperClient: {
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: true,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      startStream: ({ targetKey }) =>
+        new Promise((resolve, reject) => {
+          const entry = deferredStarts.get(targetKey);
+          if (entry?.deferred) {
+            entry.resolve = resolve;
+            entry.reject = reject;
+            return;
+          }
+          resolve({ streamId: nextStreamId++ });
+        }),
+      stopStream: async () => {
+        warmStops += 1;
+      },
+      captureWindowJpeg: async () => null,
+    },
+    wsHub: {
+      issueTicket: ({ viewId, targetKey, streamId, subscriptionId }) =>
+        `${viewId}:${targetKey}:${streamId}:${subscriptionId}`,
+      revokeTicketsForView() {},
+      disconnectSubscriber() {},
+      markDecodeReady() {},
+      markAwaitIdr() {},
+      sendPacket() {},
+      getSubscribersForTarget: () => [],
+    },
+  });
+
+  const g1 = raceMgr.syncActiveGeometry({
+    pid: 5100,
+    processToken: "5100:t1",
+    windowId: 901,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  const g2 = raceMgr.syncActiveGeometry({
+    pid: 5200,
+    processToken: "5200:t1",
+    windowId: 902,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  const g3 = raceMgr.syncActiveGeometry({
+    pid: 5300,
+    processToken: "5300:t1",
+    windowId: 903,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  deferredStarts.set(g1.targetKey, { deferred: true });
+  deferredStarts.set(g3.targetKey, { deferred: true });
+
+  const subRaceA = raceMgr.subscribe({ viewId: "v-race", targetKey: g1.targetKey, scopeId: "paseo:A" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await raceMgr.unsubscribeView("v-race", { scopeId: "paseo:A" }), true);
+
+  // Scope B reuses "v-race" on g2 and establishes live H.264 before Scope A's startStream resolves
+  const subRaceB = await raceMgr.subscribe({
+    viewId: "v-race",
+    targetKey: g2.targetKey,
+    scopeId: "paseo:B",
+  });
+  assert.equal(subRaceB.mode, "probe");
+  const feedH264Rendered = async (mgrInst, viewId, scopeId, streamId, geom) => {
+    const cfg = Buffer.from(
+      JSON.stringify({
+        codec: "avc1.42c01f",
+        codedWidth: 800,
+        codedHeight: 600,
+        avcC: buildSampleAvcC().avcC.toString("base64"),
+        targetKey: geom.targetKey,
+        geometryRev: geom.geometryRev,
+      })
+    );
+    mgrInst.handleVideoPacket({
+      type: VIDEO_PACKET_TYPE.CONFIG,
+      flags: 0,
+      streamId,
+      generation: 1,
+      seq: 0,
+      ptsUs: 100n,
+      durationUs: 0,
+      payload: cfg,
+      rawPacket: encodeVideoPacket({
+        type: VIDEO_PACKET_TYPE.CONFIG,
+        streamId,
+        generation: 1,
+        ptsUs: 100n,
+        payload: cfg,
+      }),
+    });
+    await mgrInst.handleControl({
+      viewId,
+      scopeId,
+      action: "rendered",
+      streamId,
+      generation: 1,
+      seq: 1,
+    });
+  };
+  await feedH264Rendered(raceMgr, "v-race", "paseo:B", subRaceB.streamId, g2);
+  assert.equal(
+    raceMgr.hasLiveStreamForTarget({ pid: 5200, processToken: "5200:t1", windowId: 902 }),
+    true
+  );
+
+  // Resolve Scope A's deferred startStream -> aborted cleanly without touching Scope B or firing Scope A's timer
+  deferredStarts.get(g1.targetKey).resolve({ streamId: 999 });
+  const raceResultA = await subRaceA;
+  assert.equal(raceResultA.reason, "subscription_superseded");
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(raceMgr.getViewDiagnostics()["v-race"]?.mode, "h264");
+  assert.equal(raceMgr.getViewDiagnostics()["v-race"]?.targetKey, g2.targetKey);
+  assert.equal(
+    raceMgr.hasLiveStreamForTarget({ pid: 5200, processToken: "5200:t1", windowId: 902 }),
+    true
+  );
+  assert.ok(warmStops >= 1, "Orphaned deferred stream stops cleanly after warmHoldMs");
+
+  // Deferred startStream rejection after unsubscribe + B reuse does not corrupt Scope B's view
+  const subRejectA2 = raceMgr.subscribe({ viewId: "v-race2", targetKey: g3.targetKey, scopeId: "paseo:A" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await raceMgr.unsubscribeView("v-race2", { scopeId: "paseo:A" }), true);
+  const subRaceB2 = await raceMgr.subscribe({
+    viewId: "v-race2",
+    targetKey: g2.targetKey,
+    scopeId: "paseo:B",
+  });
+  await feedH264Rendered(raceMgr, "v-race2", "paseo:B", subRaceB2.streamId, g2);
+  deferredStarts.get(g3.targetKey).reject(new Error("helper_boom"));
+  const rejectResult = await subRejectA2;
+  assert.equal(rejectResult.reason, "helper_boom");
+  assert.equal(raceMgr.getViewDiagnostics()["v-race2"]?.mode, "h264");
+  await raceMgr.closeAll();
+
+  // 2. Real VideoWebSocketHub revokes unused tickets on unsubscribe and ignores stale subscriptionId callbacks
+  let port = 0;
+  let wsMgr;
+  const connectedSubs = [];
+  let keyframeReqCount = 0;
+  const wsHub = new VideoWebSocketHub({
+    brokerBootId: "boot-ticket",
+    getPort: () => port,
+    onSubscriberConnected: (sub) => {
+      connectedSubs.push(sub);
+      wsMgr?.onWsSubscriberConnected(sub);
+    },
+    onSubscriberClosed: (sub, reason) => wsMgr?.onWsSubscriberClosed(sub, reason),
+    onSubscriberNeedIdr: (sub) => wsMgr?.onWsSubscriberNeedIdr(sub),
+  });
+  wsMgr = new PreviewStreamManager({
+    brokerBootId: "boot-ticket",
+    wsHub,
+    warmHoldMs: 500,
+    desktopHelperClient: {
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: true,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      startStream: async () => ({ streamId: 77 }),
+      stopStream: async () => {},
+      requestKeyframe: async () => {
+        keyframeReqCount += 1;
+      },
+      captureWindowJpeg: async () => null,
+    },
+  });
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  wsHub.attach(server);
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  port = server.address().port;
+
+  try {
+    const gWs = wsMgr.syncActiveGeometry({
+      pid: 6100,
+      processToken: "6100:t1",
+      windowId: 910,
+      windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+      jxaTrusted: true,
+    });
+
+    // Unused ticket revoked immediately upon unsubscribeView
+    const subUnused = await wsMgr.subscribe({
+      viewId: "v-ws-revoked",
+      targetKey: gWs.targetKey,
+      scopeId: "paseo:A",
+    });
+    assert.equal(await wsMgr.unsubscribeView("v-ws-revoked", { scopeId: "paseo:A" }), true);
+    const revokedConn = await new WsTestClient(port, subUnused.wsPath).connect();
+    assert.equal(revokedConn.upgraded, false, "Unused ticket must be rejected after unsubscribe");
+
+    // Same-target viewId replacement ignores stale subscriptionId close/connected/needIdr callbacks
+    const subA = await wsMgr.subscribe({
+      viewId: "v-ws-reuse",
+      targetKey: gWs.targetKey,
+      scopeId: "paseo:A",
+    });
+    const wsA = new WsTestClient(port, subA.wsPath);
+    const upA = await wsA.connect();
+    assert.equal(upA.upgraded, true);
+    const capturedSubA = connectedSubs.at(-1);
+    assert.ok(capturedSubA?.subscriptionId);
+
+    assert.equal(await wsMgr.unsubscribeView("v-ws-reuse", { scopeId: "paseo:A" }), true);
+    const subB = await wsMgr.subscribe({
+      viewId: "v-ws-reuse",
+      targetKey: gWs.targetKey,
+      scopeId: "paseo:B",
+    });
+    const wsB = new WsTestClient(port, subB.wsPath);
+    const upB = await wsB.connect();
+    assert.equal(upB.upgraded, true);
+    await feedH264Rendered(wsMgr, "v-ws-reuse", "paseo:B", subB.streamId, gWs);
+    assert.equal(wsMgr.getViewDiagnostics()["v-ws-reuse"]?.mode, "h264");
+
+    // Stale callbacks for capturedSubA must NOT degrade or affect Scope B's replacement view
+    wsMgr.onWsSubscriberClosed(capturedSubA, "delayed_old_socket_close");
+    await wsMgr.onWsSubscriberNeedIdr(capturedSubA);
+    assert.equal(keyframeReqCount, 0);
+    wsMgr.onWsSubscriberConnected(capturedSubA);
+    assert.equal(wsMgr.getViewDiagnostics()["v-ws-reuse"]?.mode, "h264");
+    assert.equal(
+      wsMgr.hasLiveStreamForTarget({ pid: 6100, processToken: "6100:t1", windowId: 910 }),
+      true
+    );
+    wsA.close();
+    wsB.close();
+  } finally {
+    await wsMgr.closeAll();
+    wsHub.closeAll();
+    await new Promise((r) => server.close(r));
+  }
 });

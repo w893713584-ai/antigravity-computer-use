@@ -851,14 +851,17 @@
       }
 
       function syncBootId(bootId) {
+        let changed = false;
         if (bootId && currentState.brokerBootId && bootId !== currentState.brokerBootId) {
           targetGeneration += 1;
           clearDisplayedCanvas();
           bumpViewGeneration();
+          changed = true;
         }
         if (bootId) {
           currentState.brokerBootId = bootId;
         }
+        return changed;
       }
 
       function renderStreamBadge() {
@@ -1231,26 +1234,58 @@
         winMeta.textContent = parts.length > 0 ? parts.join(" · ") : "就绪";
       }
 
-      function applyState(state) {
-        if (!state || typeof state !== "object") return;
-        if (previewScope && state.scopeId !== previewScope) return;
-        syncBootId(state.brokerBootId);
+      function syncTargetTransition({
+        nextAppIdentity = currentAppIdentity(currentState),
+        nextTargetKey = currentState.targetKey || "",
+      } = {}) {
         const prevAppIdentity = currentAppIdentity(currentState);
-        const nextAppIdentity =
-          (state.bundleId !== undefined ? state.bundleId : currentState.bundleId) ||
-          (state.activeApp !== undefined ? state.activeApp : currentState.activeApp) ||
-          "";
         const prevTargetKey = currentState.targetKey || "";
-        const nextTargetKey =
-          state.targetKey !== undefined ? (state.targetKey || "") : prevTargetKey;
+        const cleanNextTargetKey = nextTargetKey || "";
         if (
           prevAppIdentity !== nextAppIdentity ||
-          (prevTargetKey !== nextTargetKey && (prevTargetKey || nextTargetKey))
+          (prevTargetKey !== cleanNextTargetKey && (prevTargetKey || cleanNextTargetKey))
         ) {
           targetGeneration += 1;
           clearDisplayedCanvas();
           bumpViewGeneration();
+          return true;
         }
+        return false;
+      }
+
+      function notifyParentStateIfChanged(hidden) {
+        const isHiddenFlag = Boolean(hidden);
+        const sig = [
+          Boolean(currentState.activeApp),
+          targetGeneration,
+          currentState.targetKey || "",
+          Boolean(currentState.paused),
+          Boolean(currentState.streamPaused),
+          isHiddenFlag,
+        ].join(":");
+        if (sig !== lastStateNotifySig) {
+          lastStateNotifySig = sig;
+          notifyParent("state", {
+            hasTarget: Boolean(currentState.activeApp),
+            targetGeneration,
+            paused: Boolean(currentState.paused),
+            streamPaused: Boolean(currentState.streamPaused),
+            hidden: isHiddenFlag,
+          });
+        }
+      }
+
+      function applyState(state) {
+        if (!state || typeof state !== "object") return;
+        if (previewScope && state.scopeId !== previewScope) return;
+        syncBootId(state.brokerBootId);
+        const nextAppIdentity =
+          (state.bundleId !== undefined ? state.bundleId : currentState.bundleId) ||
+          (state.activeApp !== undefined ? state.activeApp : currentState.activeApp) ||
+          "";
+        const nextTargetKey =
+          state.targetKey !== undefined ? (state.targetKey || "") : (currentState.targetKey || "");
+        syncTargetTransition({ nextAppIdentity, nextTargetKey });
         const prevSR = currentState.permissionComponents?.desktopHelper?.capabilities?.screenRecordingPreflight;
         currentState = { ...currentState, ...state };
         const nextSR = currentState.permissionComponents?.desktopHelper?.capabilities?.screenRecordingPreflight;
@@ -1302,45 +1337,11 @@
 
         if (isPaneHidden()) {
           pauseBackgroundStreams("pane_hidden");
-          const hiddenSig = [
-            Boolean(currentState.activeApp),
-            targetGeneration,
-            currentState.targetKey || "",
-            Boolean(currentState.paused),
-            Boolean(currentState.streamPaused),
-            true,
-          ].join(":");
-          if (hiddenSig !== lastStateNotifySig) {
-            lastStateNotifySig = hiddenSig;
-            notifyParent("state", {
-              hasTarget: Boolean(currentState.activeApp),
-              targetGeneration,
-              paused: Boolean(currentState.paused),
-              streamPaused: Boolean(currentState.streamPaused),
-              hidden: true,
-            });
-          }
+          notifyParentStateIfChanged(true);
           return;
         }
 
-        const stateSig = [
-          Boolean(currentState.activeApp),
-          targetGeneration,
-          currentState.targetKey || "",
-          Boolean(currentState.paused),
-          Boolean(currentState.streamPaused),
-          false,
-        ].join(":");
-        if (stateSig !== lastStateNotifySig) {
-          lastStateNotifySig = stateSig;
-          notifyParent("state", {
-            hasTarget: Boolean(currentState.activeApp),
-            targetGeneration,
-            paused: Boolean(currentState.paused),
-            streamPaused: Boolean(currentState.streamPaused),
-            hidden: false,
-          });
-        }
+        notifyParentStateIfChanged(false);
 
         videoCtrl?.syncTarget({
           targetKey: currentState.targetKey,
@@ -1461,11 +1462,21 @@
           try {
             const d = JSON.parse(e.data);
             if (previewScope && d.scopeId && d.scopeId !== previewScope) return;
-            syncBootId(d.brokerBootId);
+            const bootChanged = syncBootId(d.brokerBootId);
+            const incomingTargetKey = d.targetKey ? String(d.targetKey) : currentState.targetKey || "";
+            const targetChanged = syncTargetTransition({ nextTargetKey: incomingTargetKey });
             if (d.targetKey) currentState.targetKey = d.targetKey;
             if (d.geometryRev) currentState.geometryRev = d.geometryRev;
             if (d.windowId) currentState.windowId = d.windowId;
             currentState.frameSeq = d.frameSeq;
+            if (bootChanged || targetChanged) {
+              notifyParentStateIfChanged(false);
+              videoCtrl?.syncTarget({
+                targetKey: currentState.targetKey,
+                activeApp: currentState.activeApp,
+                streamPaused: currentState.streamPaused,
+              });
+            }
             if (localVideoMode !== "h264") {
               if (d.width) currentState.frameWidth = d.width;
               if (d.height) currentState.frameHeight = d.height;

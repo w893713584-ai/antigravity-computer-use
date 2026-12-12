@@ -63,6 +63,7 @@ export class PreviewStreamManager {
   #windowGenerations = new Map(); // windowId -> { pid, processToken, gen }
   #availableWindows = [];
   #capabilityEpoch = 1;
+  #nextSubscriptionId = 1;
   #closed = false;
 
   constructor({
@@ -423,6 +424,7 @@ export class PreviewStreamManager {
       view = {
         viewId,
         ownerScope: normalizeViewScope(ownerScope),
+        subscriptionId: 0,
         targetKey: null,
         mode: "jpeg",
         fallbackReason: null,
@@ -452,7 +454,7 @@ export class PreviewStreamManager {
     }
   }
 
-  #detachViewFromTarget(view) {
+  #detachViewFromTarget(view, { subscriptionId = view.subscriptionId || undefined } = {}) {
     if (!view.targetKey) return;
     const prevTarget = this.#targets.get(view.targetKey);
     if (prevTarget) {
@@ -465,7 +467,8 @@ export class PreviewStreamManager {
         prevTarget.warmHoldTimer.unref?.();
       }
     }
-    this.wsHub?.disconnectSubscriber(view.viewId, "view_rebound");
+    this.wsHub?.revokeTicketsForView?.(view.viewId, { subscriptionId });
+    this.wsHub?.disconnectSubscriber(view.viewId, "view_rebound", { subscriptionId });
   }
 
   async subscribe({
@@ -501,11 +504,23 @@ export class PreviewStreamManager {
     ).trim();
     const geom = effectiveKey ? this.#geometries.get(effectiveKey) : null;
     const view = this.#ensureView(cleanViewId, ownerScope);
+    const prevSubId = view.subscriptionId || 0;
+    const subId = this.#nextSubscriptionId++;
+    view.subscriptionId = subId;
 
     const makeFallback = (reason, suppress = false) => {
+      if (this.#closed || this.#views.get(cleanViewId) !== view || view.subscriptionId !== subId) {
+        return {
+          mode: "jpeg",
+          viewId: cleanViewId,
+          targetKey: effectiveKey || null,
+          reason,
+          brokerBootId: this.brokerBootId,
+        };
+      }
       this.#clearViewTimers(view);
       if (view.targetKey !== effectiveKey) {
-        this.#detachViewFromTarget(view);
+        this.#detachViewFromTarget(view, { subscriptionId: prevSubId || undefined });
         view.targetKey = effectiveKey || null;
       }
       view.mode = "jpeg";
@@ -514,6 +529,7 @@ export class PreviewStreamManager {
       if (suppress && SUPPRESSIBLE_REASONS.has(reason)) {
         view.fallbackSuppressKey = `${this.#capabilityEpoch}:${reason}`;
       }
+      this.wsHub?.revokeTicketsForView?.(cleanViewId);
       this.wsHub?.disconnectSubscriber(cleanViewId, reason);
       this.onRequestJpegTick?.();
       this.onStateChanged?.();
@@ -551,7 +567,7 @@ export class PreviewStreamManager {
     }
 
     if (view.targetKey && view.targetKey !== effectiveKey) {
-      this.#detachViewFromTarget(view);
+      this.#detachViewFromTarget(view, { subscriptionId: prevSubId || undefined });
     }
 
     let target = this.#targets.get(effectiveKey);
@@ -620,9 +636,47 @@ export class PreviewStreamManager {
       try {
         await target.startingPromise;
       } catch (err) {
-        this.#targets.delete(effectiveKey);
+        if (this.#targets.get(effectiveKey) === target) {
+          this.#targets.delete(effectiveKey);
+        }
         return makeFallback(err?.message || "stream_start_failed", false);
       }
+    }
+
+    if (
+      this.#closed ||
+      this.#views.get(cleanViewId) !== view ||
+      view.subscriptionId !== subId ||
+      this.#targets.get(effectiveKey) !== target ||
+      !(target.streamId > 0)
+    ) {
+      if (
+        !this.#closed &&
+        this.#targets.get(effectiveKey) === target &&
+        target.viewIds.size === 0 &&
+        target.streamId &&
+        !target.warmHoldTimer
+      ) {
+        target.warmHoldTimer = setTimeout(() => {
+          target.warmHoldTimer = null;
+          void this.stopTargetStream(effectiveKey, "warm_hold_expired");
+        }, this.warmHoldMs);
+        target.warmHoldTimer.unref?.();
+      }
+      return {
+        mode: "jpeg",
+        viewId: cleanViewId,
+        targetKey: effectiveKey || null,
+        reason: "subscription_superseded",
+        brokerBootId: this.brokerBootId,
+      };
+    }
+
+    if (prevSubId > 0 && prevSubId !== subId) {
+      this.wsHub?.revokeTicketsForView?.(cleanViewId, { subscriptionId: prevSubId });
+      this.wsHub?.disconnectSubscriber(cleanViewId, "view_resubscribed", {
+        subscriptionId: prevSubId,
+      });
     }
 
     this.#clearViewTimers(view);
@@ -637,11 +691,18 @@ export class PreviewStreamManager {
       viewId: cleanViewId,
       targetKey: effectiveKey,
       streamId: target.streamId,
+      subscriptionId: subId,
     });
 
     view.firstFrameTimer = setTimeout(() => {
       view.firstFrameTimer = null;
-      if (view.targetKey === effectiveKey && view.mode !== "h264") {
+      if (
+        !this.#closed &&
+        this.#views.get(cleanViewId) === view &&
+        view.subscriptionId === subId &&
+        view.targetKey === effectiveKey &&
+        view.mode !== "h264"
+      ) {
         this.#degradeViewToJpeg(view, "first_frame_timeout");
       }
     }, this.firstFrameTimeoutMs);
@@ -661,7 +722,7 @@ export class PreviewStreamManager {
     };
   }
 
-  validateH264FrameRef(frameRef, { scopeId = undefined } = {}) {
+  validateH264FrameRef(frameRef, { scopeId = null, allowAnyScope = false } = {}) {
     if (!frameRef || typeof frameRef !== "object" || frameRef.transport !== "h264") {
       return {
         ok: false,
@@ -689,7 +750,7 @@ export class PreviewStreamManager {
     }
     const viewId = typeof frameRef.viewId === "string" ? frameRef.viewId.trim() : "";
     const view = viewId ? this.#views.get(viewId) : null;
-    if (scopeId !== undefined && view && view.ownerScope !== normalizeViewScope(scopeId)) {
+    if (!allowAnyScope && view && view.ownerScope !== normalizeViewScope(scopeId)) {
       return {
         ok: false,
         statusCode: 409,
@@ -724,28 +785,45 @@ export class PreviewStreamManager {
     return true;
   }
 
-  onWsSubscriberConnected(sub) {
+  #matchesActiveView(sub) {
+    if (!sub?.viewId) return null;
     const view = this.#views.get(sub.viewId);
-    if (!view || view.targetKey !== sub.targetKey) return;
-    const target = this.#targets.get(sub.targetKey);
-    if (!target || target.streamId !== sub.streamId) return;
+    if (!view || view.targetKey !== sub.targetKey) return null;
+    if (
+      sub.subscriptionId !== undefined &&
+      sub.subscriptionId !== null &&
+      String(view.subscriptionId || "") !== String(sub.subscriptionId)
+    ) {
+      return null;
+    }
+    return view;
+  }
+
+  onWsSubscriberConnected(sub) {
+    const view = this.#matchesActiveView(sub);
+    const target = view ? this.#targets.get(sub.targetKey) : null;
+    if (!view || !target || target.streamId !== sub.streamId) {
+      this.wsHub?.disconnectSubscriber(sub, "stale_subscription");
+      return;
+    }
     if (target.latestConfigPacket) {
       this.wsHub?.sendPacket(sub, target.latestConfigPacket);
     }
   }
 
   onWsSubscriberClosed(sub, reason) {
-    const view = this.#views.get(sub.viewId);
-    if (!view || view.targetKey !== sub.targetKey) return;
+    const view = this.#matchesActiveView(sub);
+    if (!view) return;
     if (view.mode !== "jpeg") {
       this.#degradeViewToJpeg(view, reason || "ws_closed");
     }
   }
 
   async onWsSubscriberNeedIdr(sub) {
-    const view = this.#views.get(sub.viewId);
+    const view = this.#matchesActiveView(sub);
     if (!view || !sub.streamId) return;
     const target = this.#targets.get(view.targetKey);
+    if (!target || target.streamId !== sub.streamId) return;
     await this.desktopHelperClient?.requestKeyframe?.(sub.streamId, {
       targetKey: view.targetKey,
       geometryRev: target?.geometryRev,
@@ -786,7 +864,7 @@ export class PreviewStreamManager {
       const gen = Number(generation ?? view.generation ?? 0);
       view.mode = "decode_ready";
       view.generation = gen;
-      this.wsHub?.markDecodeReady(cleanViewId, gen);
+      this.wsHub?.markDecodeReady(cleanViewId, gen, view.subscriptionId);
       if (view.streamId) {
         const target = this.#targets.get(view.targetKey);
         await this.desktopHelperClient?.requestKeyframe?.(view.streamId, {
@@ -813,11 +891,17 @@ export class PreviewStreamManager {
     }
 
     if (action === "need_idr") {
-      this.wsHub?.markAwaitIdr(cleanViewId);
+      this.wsHub?.markAwaitIdr(cleanViewId, view.subscriptionId);
       if (view.recoveryTimer) clearTimeout(view.recoveryTimer);
+      const expectedSubId = view.subscriptionId;
       view.recoveryTimer = setTimeout(() => {
         view.recoveryTimer = null;
-        if (view.streamId) {
+        if (
+          !this.#closed &&
+          this.#views.get(cleanViewId) === view &&
+          view.subscriptionId === expectedSubId &&
+          view.streamId
+        ) {
           this.#degradeViewToJpeg(view, "idr_recovery_timeout");
         }
       }, this.idrRecoveryTimeoutMs);
@@ -848,15 +932,16 @@ export class PreviewStreamManager {
     throw new Error(`Unsupported video control action: ${action}`);
   }
 
-  async unsubscribeView(viewId, { reason = "unsubscribed", scopeId = undefined } = {}) {
+  async unsubscribeView(viewId, { reason = "unsubscribed", scopeId = null, allowAnyScope = false } = {}) {
     const view = this.#views.get(viewId);
     if (!view) return false;
-    if (scopeId !== undefined && view.ownerScope !== normalizeViewScope(scopeId)) {
+    if (!allowAnyScope && view.ownerScope !== normalizeViewScope(scopeId)) {
       return false;
     }
     this.#clearViewTimers(view);
-    this.#detachViewFromTarget(view);
+    this.#detachViewFromTarget(view, { subscriptionId: view.subscriptionId || undefined });
     this.#views.delete(viewId);
+    this.wsHub?.revokeTicketsForView?.(viewId);
     this.wsHub?.disconnectSubscriber(viewId, reason);
     this.onRequestJpegTick?.();
     this.onStateChanged?.();
@@ -864,6 +949,7 @@ export class PreviewStreamManager {
   }
 
   #degradeViewToJpeg(view, reason) {
+    if (this.#views.get(view.viewId) !== view) return;
     this.#clearViewTimers(view);
     view.mode = "jpeg";
     view.fallbackReason = reason || "fallback";
@@ -884,7 +970,12 @@ export class PreviewStreamManager {
       }
     }
     view.streamId = null;
-    this.wsHub?.disconnectSubscriber(view.viewId, view.fallbackReason);
+    this.wsHub?.revokeTicketsForView?.(view.viewId, {
+      subscriptionId: view.subscriptionId || undefined,
+    });
+    this.wsHub?.disconnectSubscriber(view.viewId, view.fallbackReason, {
+      subscriptionId: view.subscriptionId || undefined,
+    });
     this.onRequestJpegTick?.();
     this.onStateChanged?.();
   }
