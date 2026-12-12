@@ -968,3 +968,294 @@ test("M4 read-write boundaries: allow_renderer_wake=false reconnects on broker d
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("P0-1: Scoped fail-closed isolation rejects invalid/conflicting scopes, blocks empty-scope global fallback, and preserves unscoped hosts", async () => {
+  const dir = makeShortTmpDir("cua-p01-");
+  const sockPath = path.join(dir, "broker.sock");
+  const token = "p01-tok";
+  const jpegA = makeMiniJpeg(0x31);
+  const helperWindowsByPid = {
+    10101: [
+      {
+        pid: 10101,
+        windowId: 777,
+        layer: 0,
+        title: "Alpha Main",
+        alpha: 1,
+        onScreen: true,
+        boundsPt: { x: 0, y: 0, width: 1280, height: 800 },
+      },
+    ],
+    20202: [
+      {
+        pid: 20202,
+        windowId: 888,
+        layer: 0,
+        title: "Beta Main",
+        alpha: 1,
+        onScreen: true,
+        boundsPt: { x: 0, y: 0, width: 1280, height: 800 },
+      },
+    ],
+  };
+
+  const peer = {
+    agentInstanceId: "fake-peer-p01",
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps", description: "List apps", inputSchema: { type: "object", properties: {} } },
+          {
+            name: "get_app_state",
+            description: "Get app state",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+          {
+            name: "click",
+            description: "Click",
+            inputSchema: { type: "object", properties: { app: { type: "string" } } },
+          },
+        ],
+      };
+    },
+    async callTool(name, args = {}) {
+      if (name === "list_apps") {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: "AppAlpha — com.example.alpha [running]\nAppBeta — com.example.beta [running]",
+            },
+          ],
+        };
+      }
+      if (name === "get_app_state") {
+        const isA = String(args.app || "").includes("alpha");
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: isA
+                ? "App=com.example.alpha (pid 10101)\nWindow: \"Alpha Main\", App: AppAlpha.\n\t1 AXButton \"A\" Frame: x=10, y=10, w=80, h=24"
+                : "App=com.example.beta (pid 20202)\nWindow: \"Beta Main\", App: AppBeta.\n\t1 AXButton \"B\" Frame: x=10, y=10, w=80, h=24",
+            },
+            { type: "image", mimeType: "image/jpeg", data: jpegA },
+          ],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+
+  let lastWinClickArgs = null;
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: token,
+    socketPath: sockPath,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    axBridge: { enabled: false, setSyntheticEventTag() {}, close: async () => {} },
+    desktopHelperClient: {
+      available: true,
+      videoAvailable: false,
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: false,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      listWindows: async (pid) => helperWindowsByPid[pid] || [],
+      probeSecurityPrompts: async () => ({ status: "clear", promptActive: false }),
+      captureWindowJpeg: async () => null,
+      setTakeoverTargets: async () => {},
+      close: async () => {},
+    },
+    processIdentityFn: async (pid) => ({ pid, processToken: `${pid}:tok`, alive: true }),
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    windowClickFn: async (opts) => {
+      lastWinClickArgs = opts;
+      return { delivered: true, method: "window_post", wid: opts.windowId || 888 };
+    },
+  });
+
+  const { webPort } = await broker.start();
+  const clientA = new BrokerRpcClient({
+    socketPath: sockPath,
+    autoSpawn: false,
+    previewScope: "paseo:session-A",
+  });
+  const clientB = new BrokerRpcClient({
+    socketPath: sockPath,
+    autoSpawn: false,
+    previewScope: "paseo:session-B",
+  });
+
+  try {
+    // 1. Seed Session A & global state with pinned AppAlpha (windowId=777)
+    const selRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/select-app?token=${token}&scope=paseo%3Asession-A`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Scope": "paseo:session-A",
+        },
+        body: JSON.stringify({ app: "com.example.alpha", windowId: 777 }),
+      }
+    );
+    assert.equal(selRes.status, 200, "Matching URL + X-Sidecar-Scope must be accepted");
+
+    await fetch(`http://127.0.0.1:${webPort}/api/select-app?token=${token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app: "com.example.alpha", windowId: 777 }),
+    });
+
+    // 2. Empty/uninitialized Session B MUST NOT fall back to global state across ANY endpoint or RPC
+    const stateBRpcBefore = await clientB.request("state/get", {});
+    assert.equal(stateBRpcBefore.scopeId, "paseo:session-B");
+    assert.equal(stateBRpcBefore.activeApp, null);
+    assert.equal(stateBRpcBefore.pinnedWindowId, null);
+
+    const winBRes = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/windows?token=${token}&scope=paseo%3Asession-B`)
+    ).json();
+    assert.deepEqual(winBRes.windows, []);
+    assert.equal(winBRes.pinnedWindowId, null);
+    assert.equal(winBRes.targetKey, null);
+
+    const subBRes = await (
+      await fetch(
+        `http://127.0.0.1:${webPort}/api/video/subscribe?token=${token}&scope=paseo%3Asession-B`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ viewId: "view-B", supportsWebCodecs: false }),
+        }
+      )
+    ).json();
+    assert.equal(subBRes.mode, "jpeg");
+    assert.equal(subBRes.reason, "no_target_window");
+    assert.equal(subBRes.targetKey, null);
+
+    const interactNoAppRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/interact?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "click", normX: 0.5, normY: 0.5 }),
+      }
+    );
+    assert.equal(interactNoAppRes.status, 400);
+
+    const interactBRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/interact?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", kind: "click", normX: 0.5, normY: 0.5 }),
+      }
+    );
+    assert.equal(interactBRes.status, 409);
+
+    const frontBRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/bring-to-front?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      }
+    );
+    assert.equal(frontBRes.status, 409);
+
+    const claimBRes = await (
+      await fetch(
+        `http://127.0.0.1:${webPort}/api/takeover-claim?token=${token}&scope=paseo%3Asession-B`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ requireActiveMatch: true }),
+        }
+      )
+    ).json();
+    assert.equal(claimBRes.ok, true);
+    assert.equal(claimBRes.pauseDetail?.targetApp || null, null);
+    await fetch(`http://127.0.0.1:${webPort}/api/settings?token=${token}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: false, expectedPauseEpoch: claimBRes.pauseEpoch }),
+    });
+
+    // 3. Session B tool dispatch MUST NOT inherit global this.state.pinnedWindowId (777)
+    await clientB.request("tools/call", {
+      name: "get_app_state",
+      arguments: { app: "com.example.beta" },
+      source: "ai",
+    });
+    const clickB = await clientB.request("tools/call", {
+      name: "click",
+      arguments: { app: "com.example.beta", element_index: "1" },
+      source: "ai",
+    });
+    assert.equal(clickB.isError, false);
+    assert.notEqual(lastWinClickArgs?.windowId, 777);
+
+    // 4. Invalid/duplicate/conflicting scopes return HTTP 400; invalid UDS previewScope returns RPC error
+    const badHttpUrls = [
+      `/api/state?token=${token}&scope=bad%2Fscope`,
+      `/api/state?token=${token}&scope=default`,
+      `/api/state?token=${token}&scope=`,
+      `/api/state?token=${token}&scope=paseo%3Asession-A&scope=paseo%3Asession-B`,
+      `/api/windows?token=${token}&scope=bad%2Fscope`,
+      `/api/events?token=${token}&scope=bad%2Fscope`,
+    ];
+    for (const pathUrl of badHttpUrls) {
+      const r = await fetch(`http://127.0.0.1:${webPort}${pathUrl}`);
+      assert.equal(r.status, 400, `Expected HTTP 400 for ${pathUrl}, got ${r.status}`);
+    }
+
+    const conflictHdrRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Asession-A`,
+      { headers: { "X-Sidecar-Scope": "paseo:session-B" } }
+    );
+    assert.equal(conflictHdrRes.status, 400);
+
+    const conflictBodyRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/video/subscribe?token=${token}&scope=paseo%3Asession-A`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ viewId: "v", scope: "paseo:session-B" }),
+      }
+    );
+    assert.equal(conflictBodyRes.status, 400);
+
+    await assert.rejects(
+      () => clientA.request("sidecar/info", { previewScope: "bad/scope" }),
+      /Invalid previewScope/
+    );
+
+    // 5. Session A stays pinned to alpha, while traditional unscoped host behavior works independently
+    const sessionAState = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Asession-A`)
+    ).json();
+    assert.equal(sessionAState.scopeId, "paseo:session-A");
+    assert.equal(sessionAState.activeApp, "com.example.alpha");
+    assert.equal(sessionAState.pinnedWindowId, 777);
+
+    const globalState = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}`)
+    ).json();
+    assert.equal(globalState.scopeId, null);
+    assert.equal(globalState.activeApp, "com.example.beta");
+  } finally {
+    await clientA.close();
+    await clientB.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

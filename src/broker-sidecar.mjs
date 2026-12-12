@@ -1908,7 +1908,9 @@ export class ComputerUseBrokerServer {
         this.#isMiniDialogSnapshot(result, text));
     if (needsTinyOrMiniDialogRecovery) {
       const fallbackPid =
-        parseSnapshotMetadata(text).pid || this.registry.getMeta(app)?.pid || this.state.pid;
+        parseSnapshotMetadata(text).pid ||
+        this.registry.getMeta(app)?.pid ||
+        (this.#isSameActiveApp(app) ? this.state.pid : null);
       if (
         allowRendererWake &&
         peer === this.actionPeer &&
@@ -2452,13 +2454,15 @@ export class ComputerUseBrokerServer {
   async #handleTakeoverClaim(data = {}) {
     const scopeId = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = scopeId ? this.#getPreviewScope(scopeId) : null;
-    const viewState = scopeRec || this.state;
-    const targetApp = String(data.app || viewState.activeApp || "").trim() || null;
+    const viewState = scopeId ? scopeRec : this.state;
+    const targetApp = String(data.app || viewState?.activeApp || "").trim() || null;
+    const isSame = (t) =>
+      scopeId ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
     if (
       data.requireActiveMatch &&
       targetApp &&
-      viewState.activeApp &&
-      !(scopeRec ? this.#isSameAppInScope(targetApp, scopeRec) : this.#isSameActiveApp(targetApp))
+      viewState?.activeApp &&
+      !isSame(targetApp)
     ) {
       const err = new Error("Active app changed before interaction; ignored stale target");
       err.statusCode = 409;
@@ -2474,10 +2478,7 @@ export class ComputerUseBrokerServer {
       targetApp: targetMeta?.bundleId || targetApp,
       targetPid:
         targetMeta?.pid ||
-        (targetApp &&
-        (scopeRec ? this.#isSameAppInScope(targetApp, scopeRec) : this.#isSameActiveApp(targetApp))
-          ? viewState.pid
-          : null),
+        (targetApp && isSame(targetApp) ? viewState?.pid : null),
       transfersFocusToTarget: false,
     });
     return { ok: true, ...out };
@@ -3295,12 +3296,13 @@ export class ComputerUseBrokerServer {
         });
       }
 
-      const scopePinnedWid =
-        Number(scopeRec?.pinnedWindowId || 0) > 0
+      const scopePinnedWid = scopeRec
+        ? Number(scopeRec.pinnedWindowId || 0) > 0
           ? Number(scopeRec.pinnedWindowId)
-          : Number(this.state.pinnedWindowId || 0) > 0
-            ? Number(this.state.pinnedWindowId)
-            : 0;
+          : 0
+        : Number(this.state.pinnedWindowId || 0) > 0
+          ? Number(this.state.pinnedWindowId)
+          : 0;
       const effectiveWindowDelivery = windowDelivery
         ? scopePinnedWid > 0 && !windowDelivery.requiredWindowId
           ? { ...windowDelivery, pinned: true, requiredWindowId: scopePinnedWid }
@@ -3319,11 +3321,17 @@ export class ComputerUseBrokerServer {
         validatedSnapshot,
         shouldFollow,
         eventSource: isAiSource ? "ai" : "ui",
-        fallbackDims: {
-          width: this.state.frameWidth,
-          height: this.state.frameHeight,
-          sameApp: this.#isSameActiveApp(app),
-        },
+        fallbackDims: scopeRec
+          ? {
+              width: scopeRec.frameWidth,
+              height: scopeRec.frameHeight,
+              sameApp: this.#isSameAppInScope(app, scopeRec),
+            }
+          : {
+              width: this.state.frameWidth,
+              height: this.state.frameHeight,
+              sameApp: this.#isSameActiveApp(app),
+            },
         operation,
         windowDelivery: effectiveWindowDelivery,
         routeScope,
@@ -3953,18 +3961,26 @@ export class ComputerUseBrokerServer {
   async #handleGetWindows({ scopeId = null } = {}) {
     const cleanScope = sanitizePreviewScope(scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    if (cleanScope && !scopeRec) {
+      return {
+        ok: true,
+        windows: [],
+        pinnedWindowId: null,
+        targetKey: null,
+      };
+    }
     const viewState = scopeRec || this.state;
     if (viewState.activeApp && this.desktopHelperClient?.available) {
       await this.#refreshActivePreviewGeometry({
         app: viewState.activeApp,
         allowHelperQuery: true,
-        selectAsActive: !scopeRec,
+        selectAsActive: !cleanScope,
         scopeRec,
       }).catch(() => {});
     }
     return {
       ok: true,
-      windows: scopeRec ? scopeRec.availableWindows : this.previewStreamManager.availableWindows,
+      windows: cleanScope ? scopeRec.availableWindows : this.previewStreamManager.availableWindows,
       pinnedWindowId: viewState.pinnedWindowId,
       targetKey: viewState.targetKey,
     };
@@ -3973,23 +3989,47 @@ export class ComputerUseBrokerServer {
   async #handleVideoSubscribe(data = {}) {
     const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    if (cleanScope && !scopeRec) {
+      return this.previewStreamManager.subscribe({
+        viewId: data.viewId,
+        targetKey: null,
+        allowActiveFallback: false,
+        supportsWebCodecs: data.supportsWebCodecs !== false,
+        webCodecsReason: data.webCodecsReason || null,
+      });
+    }
     const viewState = scopeRec || this.state;
     const existingGeom = viewState.targetKey
       ? this.previewStreamManager.getGeometry(viewState.targetKey)
-      : !scopeRec
+      : !cleanScope
         ? this.previewStreamManager.getActiveGeometry()
         : null;
     if (viewState.activeApp && !existingGeom) {
       await this.#refreshActivePreviewGeometry({
         app: viewState.activeApp,
         allowHelperQuery: true,
-        selectAsActive: !scopeRec,
+        selectAsActive: !cleanScope,
         scopeRec,
       }).catch(() => {});
     }
+    if (
+      cleanScope &&
+      data.targetKey &&
+      viewState.targetKey &&
+      data.targetKey !== viewState.targetKey
+    ) {
+      return {
+        mode: "jpeg",
+        viewId: String(data.viewId || "").trim() || null,
+        targetKey: viewState.targetKey,
+        reason: "scope_target_mismatch",
+        brokerBootId: this.brokerBootId,
+      };
+    }
     return this.previewStreamManager.subscribe({
       viewId: data.viewId,
-      targetKey: data.targetKey || viewState.targetKey,
+      targetKey: cleanScope ? viewState.targetKey || null : data.targetKey || viewState.targetKey,
+      allowActiveFallback: !cleanScope,
       supportsWebCodecs: data.supportsWebCodecs !== false,
       webCodecsReason: data.webCodecsReason || null,
     });
@@ -4112,16 +4152,17 @@ export class ComputerUseBrokerServer {
   async #handleBringToFront(target, { scopeId = null } = {}) {
     const cleanScope = sanitizePreviewScope(scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
-    const viewState = scopeRec || this.state;
-    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    const viewState = cleanScope ? scopeRec : this.state;
+    const isSame = (t) =>
+      cleanScope ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
     const targetMeta = target ? this.registry.getMeta(target) : null;
     const targetPid =
-      target && isSame(target) ? viewState.pid || targetMeta?.pid : targetMeta?.pid;
+      target && isSame(target) ? viewState?.pid || targetMeta?.pid : targetMeta?.pid;
     this.takeoverController.requestPause({
       reason: "ui_bring_to_front",
       source: "ui",
       rule: "ui_bring_to_front",
-      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || viewState.appDisplayName || target || "目标窗口"}`,
+      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || target || "目标窗口"}`,
       targetApp: targetMeta?.bundleId || target || null,
       targetPid: targetPid || null,
       transfersFocusToTarget: true,
@@ -4135,7 +4176,7 @@ export class ComputerUseBrokerServer {
       cleanScope,
       {
         type: "activate",
-        label: `已置顶原窗口 · ${targetMeta?.appDisplayName || viewState.appDisplayName || target}`,
+        label: `已置顶原窗口 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || target}`,
         source: "ui",
         targetApp: targetMeta?.bundleId || target,
       },
@@ -4146,8 +4187,17 @@ export class ComputerUseBrokerServer {
   #preQueueValidateInteract(app, data = {}) {
     const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    if (cleanScope && !scopeRec) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_VIEW",
+        error: "当前会话尚未绑定后台窗口，请先选择应用或等待 AI 观察目标后再操作",
+      };
+    }
     const viewState = scopeRec || this.state;
-    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    const isSame = (t) =>
+      cleanScope ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
     if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
       return {
         ok: false,
@@ -4172,8 +4222,10 @@ export class ComputerUseBrokerServer {
         error: "当前窗口画面已暂停，请等待画面恢复后再操作",
       };
     }
-    const curGeom = scopeRec
-      ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+    const curGeom = cleanScope
+      ? scopeRec?.targetKey
+        ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+        : null
       : this.previewStreamManager.getActiveGeometry();
     if (data.frameRef) {
       return this.#validateInteractiveFrameRef(data.frameRef, curGeom, null, { scopeRec });
@@ -4239,11 +4291,23 @@ export class ComputerUseBrokerServer {
   async #handleInteract(app, data = {}) {
     const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    if (cleanScope && !scopeRec) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_VIEW",
+        error: "当前会话尚未绑定后台窗口，请先选择应用或等待 AI 观察目标后再操作",
+        state: this.webAdapter.publicState(cleanScope),
+      };
+    }
     const viewState = scopeRec || this.state;
-    const isSame = (t) => (scopeRec ? this.#isSameAppInScope(t, scopeRec) : this.#isSameActiveApp(t));
+    const isSame = (t) =>
+      cleanScope ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
     const getCurGeom = () =>
-      scopeRec
-        ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+      cleanScope
+        ? scopeRec?.targetKey
+          ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
+          : null
         : this.previewStreamManager.getActiveGeometry();
     if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
       const err = new Error("Active app changed before interaction; ignored stale target");
@@ -5215,27 +5279,53 @@ export class ComputerUseBrokerServer {
         reply({ result });
         return;
       }
+      const resolveRpcScope = (rpcParams) => {
+        if (
+          rpcParams &&
+          Object.prototype.hasOwnProperty.call(rpcParams, "previewScope") &&
+          rpcParams.previewScope !== undefined
+        ) {
+          const cleanExplicit =
+            typeof rpcParams.previewScope === "string"
+              ? sanitizePreviewScope(rpcParams.previewScope)
+              : "";
+          if (!cleanExplicit) {
+            return { invalid: true, scope: null };
+          }
+          return { invalid: false, scope: cleanExplicit };
+        }
+        return {
+          invalid: false,
+          scope: sanitizePreviewScope(rpcParams?.clientSessionId || "") || null,
+        };
+      };
       if (method === "sidecar/info") {
-        const reqScope =
-          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
+        const scoped = resolveRpcScope(params);
+        if (scoped.invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
         reply({
           result: {
             webPort: this.webAdapter?.webPort || this.webPort || 0,
             uiToken: this.uiToken || "",
             brokerBootId: this.brokerBootId,
-            ...(reqScope ? { previewScope: reqScope } : {}),
+            ...(scoped.scope ? { previewScope: scoped.scope } : {}),
           },
         });
         return;
       }
       if (method === "tools/call") {
+        const scoped = resolveRpcScope(params);
+        if (scoped.invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
         const rpcSource = params?.source === "ai-repl" ? "ai-repl" : "ai";
-        const previewScope =
-          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
         const result = await this.executeToolCall(params?.name, params?.arguments || {}, {
           source: rpcSource,
           signal: reqAbort.signal,
-          previewScope,
+          previewScope: scoped.scope,
         });
         if (!reqAbort.signal.aborted) {
           reply({ result });
@@ -5243,13 +5333,15 @@ export class ComputerUseBrokerServer {
         return;
       }
       if (method === "state/get") {
-        const reqScope =
-          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
-        const useScoped = Boolean(
-          reqScope && (!params?.previewScopeImplicit || this.#previewScopes.has(reqScope))
-        );
+        const scoped = resolveRpcScope(params);
+        if (scoped.invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
         reply({
-          result: useScoped ? this.#publicStateForScope(reqScope) : this.webAdapter.publicState(null),
+          result: scoped.scope
+            ? this.#publicStateForScope(scoped.scope)
+            : this.webAdapter.publicState(null),
         });
         return;
       }
@@ -5258,6 +5350,11 @@ export class ComputerUseBrokerServer {
         return;
       }
       if (method === "repl/run") {
+        const scoped = resolveRpcScope(params);
+        if (scoped.invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
         const replSid =
           typeof params?.clientSessionId === "string" && params.clientSessionId.trim()
             ? params.clientSessionId.trim()
@@ -5265,11 +5362,9 @@ export class ComputerUseBrokerServer {
         if (replSid !== connCtx.sessionId) {
           connCtx.boundClientSessionIds.add(replSid);
         }
-        const previewScope =
-          sanitizePreviewScope(params?.previewScope || params?.clientSessionId || "") || null;
         const result = await this.replManager.run(replSid, params || {}, {
           signal: reqAbort.signal,
-          previewScope,
+          previewScope: scoped.scope,
         });
         if (!reqAbort.signal.aborted) {
           reply({ result });

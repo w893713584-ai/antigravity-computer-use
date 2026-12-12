@@ -119,6 +119,7 @@
     this.ctx = this.canvas.getContext("2d");
     this.apiPost = opts.apiPost;
     this.getToken = opts.getToken || function () { return ""; };
+    this.getScope = opts.getScope || function () { return ""; };
     this.getBrokerBootId = opts.getBrokerBootId || function () { return ""; };
     this.onH264Frame = opts.onH264Frame || function () {};
     this.onTransportChange = opts.onTransportChange || function () {};
@@ -214,11 +215,17 @@
     if (useKeepalive && typeof root.fetch === "function") {
       try {
         var tok = this.getToken ? this.getToken() : "";
-        var url = "/api/video/control" + (tok ? "?token=" + encodeURIComponent(tok) : "");
+        var scope = this.getScope ? this.getScope() : "";
+        var qs = [];
+        if (tok) qs.push("token=" + encodeURIComponent(tok));
+        if (scope) qs.push("scope=" + encodeURIComponent(scope));
+        var url = "/api/video/control" + (qs.length ? "?" + qs.join("&") : "");
+        var headers = { "Content-Type": "application/json" };
+        if (scope) headers["X-Sidecar-Scope"] = scope;
         root
           .fetch(url, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: headers,
             body: JSON.stringify(payload),
             keepalive: true,
           })

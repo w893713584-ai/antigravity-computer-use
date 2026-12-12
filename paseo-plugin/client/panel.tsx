@@ -1,18 +1,20 @@
-import {
-  type PluginAgentPanelProps,
-  openExternalUrl,
-  useRpc,
-} from "@getpaseo/plugin/client";
-import { DocumentFrame, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { type PluginAgentPanelProps, useRpc } from "@getpaseo/plugin/client";
+import { Icon, Loading, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo } from "react";
-import { Pressable, Text, View } from "react-native";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   cuaOpenPermissionSettingsRpc,
   cuaStartBrokerRpc,
   cuaStatusRpc,
   cuaTogglePauseRpc,
 } from "../shared/contracts";
+import { buildPreviewScope } from "../shared/link-parser";
+import {
+  type LivePreviewDiagnostic,
+  type LivePreviewHandle,
+  mountLivePreviewIframe,
+} from "./web";
 
 function PermissionPill({
   label,
@@ -62,27 +64,94 @@ function PermissionPill({
   );
 }
 
+function WebLiveFrame({
+  url,
+  expectedScope,
+  retryNonce,
+  background,
+  onError,
+  onDiagnostic,
+}: {
+  url: string;
+  expectedScope: string;
+  retryNonce: number;
+  background: string;
+  onError: (message: string) => void;
+  onDiagnostic: (diagnostic: LivePreviewDiagnostic | null) => void;
+}) {
+  const containerRef = useRef<View>(null);
+  const handleRef = useRef<LivePreviewHandle | null>(null);
+  const bgRef = useRef(background);
+  bgRef.current = background;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onDiagRef = useRef(onDiagnostic);
+  onDiagRef.current = onDiagnostic;
+
+  useLayoutEffect(() => {
+    const handle = mountLivePreviewIframe(
+      containerRef.current,
+      url,
+      bgRef.current,
+      expectedScope,
+      {
+        onError: (msg) => onErrorRef.current(msg),
+        onDiagnostic: (diag) => onDiagRef.current(diag),
+      },
+    );
+    handleRef.current = handle;
+    return () => {
+      handle?.destroy();
+      handleRef.current = null;
+    };
+  }, [url, expectedScope, retryNonce]);
+
+  useEffect(() => {
+    handleRef.current?.setBackground(background);
+  }, [background]);
+
+  return (
+    <View
+      ref={containerRef}
+      style={{ flex: 1, minHeight: 0, backgroundColor: background }}
+      testID="cua-live-frame"
+    />
+  );
+}
+
 export function ComputerUsePanel({
   theme,
   layout,
   host,
-  workspaceId,
   params,
-  navigation,
 }: PluginAgentPanelProps) {
   const agentId = params.agentId;
+  const expectedScope = buildPreviewScope(agentId);
   const toast = useToast();
   const queryClient = useQueryClient();
   const getStatus = useRpc(cuaStatusRpc);
   const startBroker = useRpc(cuaStartBrokerRpc);
   const togglePause = useRpc(cuaTogglePauseRpc);
   const openPerm = useRpc(cuaOpenPermissionSettingsRpc);
+  const [frameError, setFrameError] = useState<string | null>(null);
+  const [frameDiagnostic, setFrameDiagnostic] = useState<LivePreviewDiagnostic | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
 
   const statusQuery = useQuery({
     queryKey: ["cua-status", host.id, agentId],
     queryFn: () => getStatus({ agentId }),
     refetchInterval: 4000,
   });
+
+  const data = statusQuery.data;
+
+  const previewResetKey = `${agentId ?? ""}:${data?.liveViewUrl ?? ""}`;
+  const prevPreviewResetKeyRef = useRef(previewResetKey);
+  if (prevPreviewResetKeyRef.current !== previewResetKey) {
+    prevPreviewResetKeyRef.current = previewResetKey;
+    if (frameError !== null) setFrameError(null);
+    if (frameDiagnostic !== null) setFrameDiagnostic(null);
+  }
 
   const startMutation = useMutation({
     mutationFn: () => startBroker({ agentId }),
@@ -122,14 +191,17 @@ export function ComputerUsePanel({
     () => ({
       root: {
         flex: 1,
+        minHeight: 0,
         backgroundColor: theme.colors.surface0,
       },
-      header: {
-        padding: layout.compact ? 12 : 16,
-        borderBottomWidth: 1,
-        borderBottomColor: theme.colors.border,
+      card: {
+        margin: layout.compact ? 12 : 16,
+        padding: layout.compact ? 14 : 16,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
-        gap: 10,
+        gap: 12,
       },
       row: {
         flexDirection: "row" as const,
@@ -173,39 +245,101 @@ export function ComputerUsePanel({
         color: theme.colors.foregroundMuted,
         fontSize: 12,
       },
-      frameWrap: {
-        flex: 1,
-        minHeight: 360,
-        backgroundColor: theme.colors.surface0,
-      },
-      card: {
-        margin: layout.compact ? 12 : 16,
-        padding: 16,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        gap: 10,
+      body: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 13,
+        lineHeight: 20,
       },
     }),
     [theme, layout.compact],
   );
 
-  const data = statusQuery.data;
+  if (!data && statusQuery.isLoading) {
+    return (
+      <View style={styles.root}>
+        <Loading />
+      </View>
+    );
+  }
 
-  const handleOpenLiveUrl = async () => {
-    const url = data?.liveViewUrl;
-    if (!url) return;
-    if (navigation?.openBrowser) {
-      navigation.openBrowser({ url, workspaceId, serverId: host.id });
-      return;
-    }
-    try {
-      await openExternalUrl(url);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    }
-  };
+  // Keep the sandboxed iframe mounted during soft diagnostics so late ready/state/frame signals recover automatically.
+  if (
+    Platform.OS === "web" &&
+    expectedScope &&
+    data?.brokerRunning &&
+    data.liveViewUrl &&
+    !data.error &&
+    !frameError
+  ) {
+    const missingPermKind =
+      data.permissions.accessibility === false || data.permissions.helperAccessibility === false
+        ? "accessibility"
+        : "screenRecording";
+    return (
+      <View style={styles.root}>
+        {frameDiagnostic ? (
+          <View
+            testID="cua-live-diagnostic"
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 12,
+              paddingVertical: 8,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 12, flexShrink: 1 }}>
+              {frameDiagnostic.message}
+            </Text>
+            <View style={styles.buttonGroup}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setFrameDiagnostic(null);
+                  setRetryNonce((n) => n + 1);
+                  void statusQuery.refetch();
+                }}
+                style={styles.primaryBtn}
+              >
+                <Icon name="RotateCw" size={13} color={theme.colors.accentForeground} />
+                <Text
+                  style={{
+                    color: theme.colors.accentForeground,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  重试
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={permMutation.isPending}
+                onPress={() => permMutation.mutate(missingPermKind)}
+                style={styles.btn}
+              >
+                <Icon name="Shield" size={13} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>检查权限</Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+        <WebLiveFrame
+          url={data.liveViewUrl}
+          expectedScope={expectedScope}
+          retryNonce={retryNonce}
+          background={theme.colors.surface0}
+          onError={setFrameError}
+          onDiagnostic={setFrameDiagnostic}
+        />
+      </View>
+    );
+  }
 
   const statusColor = !data?.supported
     ? theme.colors.foregroundMuted
@@ -215,21 +349,33 @@ export function ComputerUsePanel({
         ? theme.colors.statusDanger
         : theme.colors.statusSuccess;
 
-  const statusLabel = !data
+  const heading = !data
     ? "Checking broker..."
-    : !data.supported
-      ? `Unsupported host (${data.platform})`
-      : !data.brokerRunning
-        ? "Broker stopped"
-        : data.paused
-          ? "Paused by user"
-          : `Live · ${data.takeoverMode}`;
+    : data.supported === false
+      ? "macOS Host Required"
+      : data.runtimeFound === false
+        ? "Runtime Not Found"
+        : frameError || data.error || !expectedScope
+          ? "Live Mini-Window Unavailable"
+          : data.brokerRunning
+            ? "Desktop Preview Available on Web"
+            : "Live Mini-Window Standby";
+
+  const detail =
+    frameError ||
+    data?.error ||
+    (!expectedScope
+      ? "Missing or invalid Paseo agent session scope; isolated live preview is unavailable."
+      : null) ||
+    (data?.brokerRunning
+      ? "The interactive live mini-window renders on Paseo Desktop and Web. You can still pause or resume background automation here."
+      : "Start the local broker or run a Computer Use tool call in this agent session. This panel renders an isolated preview scoped to this agent so concurrent chats never cross frames.");
 
   return (
-    <View style={styles.root}>
-      <View style={styles.header}>
+    <ScrollView style={styles.root}>
+      <View style={styles.card}>
         <View style={styles.row}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 1 }}>
             <View
               style={{
                 width: 9,
@@ -238,70 +384,77 @@ export function ComputerUsePanel({
                 backgroundColor: statusColor,
               }}
             />
-            <View>
-              <Text style={styles.title}>Background Computer Use</Text>
-              <Text style={styles.subtitle}>
-                {statusLabel}
-                {data?.activeApp
-                  ? ` · ${data.windowTitle ? `${data.windowTitle} (${data.activeApp})` : data.activeApp}`
-                  : ""}
-              </Text>
+            <View style={{ flexShrink: 1 }}>
+              <Text style={styles.title}>{heading}</Text>
+              {data?.activeApp ? (
+                <Text style={styles.subtitle}>
+                  {data.windowTitle ? `${data.windowTitle} (${data.activeApp})` : data.activeApp}
+                </Text>
+              ) : null}
             </View>
           </View>
+        </View>
 
-          <View style={styles.buttonGroup}>
-            {data?.supported && !data.brokerRunning ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={startMutation.isPending}
-                onPress={() => startMutation.mutate()}
-                style={styles.primaryBtn}
-              >
-                <Icon name="Play" size={14} color={theme.colors.accentForeground} />
-                <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
-                  {startMutation.isPending ? "Starting..." : "Start Broker"}
-                </Text>
-              </Pressable>
-            ) : null}
+        <Text style={styles.body}>{detail}</Text>
 
-            {data?.brokerRunning ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={pauseMutation.isPending}
-                onPress={() => pauseMutation.mutate(!data.paused)}
-                style={styles.btn}
-              >
-                <Icon
-                  name={data.paused ? "Play" : "Pause"}
-                  size={14}
-                  color={theme.colors.foreground}
-                />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                  {data.paused ? "Resume AI" : "Pause AI"}
-                </Text>
-              </Pressable>
-            ) : null}
-
-            {data?.liveViewUrl ? (
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => void handleOpenLiveUrl()}
-                style={styles.btn}
-              >
-                <Icon name="ExternalLink" size={14} color={theme.colors.foreground} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Open Window</Text>
-              </Pressable>
-            ) : null}
-
+        <View style={styles.buttonGroup}>
+          {data?.supported && !data.brokerRunning ? (
             <Pressable
               accessibilityRole="button"
-              onPress={() => void statusQuery.refetch()}
+              disabled={startMutation.isPending}
+              onPress={() => startMutation.mutate()}
+              style={styles.primaryBtn}
+            >
+              <Icon name="Play" size={14} color={theme.colors.accentForeground} />
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                {startMutation.isPending ? "Starting..." : "Start Broker"}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {frameError ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setFrameError(null);
+                setRetryNonce((n) => n + 1);
+                void statusQuery.refetch();
+              }}
+              style={styles.primaryBtn}
+            >
+              <Icon name="RotateCw" size={14} color={theme.colors.accentForeground} />
+              <Text style={{ color: theme.colors.accentForeground, fontSize: 12, fontWeight: "600" }}>
+                Retry
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {data?.brokerRunning ? (
+            <Pressable
+              accessibilityRole="button"
+              disabled={pauseMutation.isPending}
+              onPress={() => pauseMutation.mutate(!data.paused)}
               style={styles.btn}
             >
-              <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
-              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Refresh</Text>
+              <Icon
+                name={data.paused ? "Play" : "Pause"}
+                size={14}
+                color={theme.colors.foreground}
+              />
+              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                {data.paused ? "Resume AI" : "Pause AI"}
+              </Text>
             </Pressable>
-          </View>
+          ) : null}
+
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void statusQuery.refetch()}
+            style={styles.btn}
+          >
+            <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
+            <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Refresh</Text>
+          </Pressable>
         </View>
 
         {data?.brokerRunning ? (
@@ -332,32 +485,11 @@ export function ComputerUsePanel({
             />
           </View>
         ) : null}
-      </View>
 
-      {data?.brokerRunning && data.liveViewUrl ? (
-        <View style={styles.frameWrap}>
-          <DocumentFrame url={data.liveViewUrl} testID="cua-live-frame" />
-        </View>
-      ) : (
-        <ScrollView style={{ flex: 1 }}>
-          <View style={styles.card}>
-            <Text style={styles.title}>
-              {data?.supported === false
-                ? "macOS Host Required"
-                : data?.runtimeFound === false
-                  ? "Runtime Not Found"
-                  : "Live Mini-Window Standby"}
-            </Text>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 20 }}>
-              {data?.error ||
-                "Start the local broker or run a Computer Use tool call in this agent session. This panel renders an isolated preview scoped to this agent so concurrent chats never cross frames."}
-            </Text>
-            {data?.previewScope ? (
-              <Text style={styles.subtitle}>Session scope: {data.previewScope}</Text>
-            ) : null}
-          </View>
-        </ScrollView>
-      )}
-    </View>
+        {data?.previewScope ? (
+          <Text style={styles.subtitle}>Session scope: {data.previewScope}</Text>
+        ) : null}
+      </View>
+    </ScrollView>
   );
 }

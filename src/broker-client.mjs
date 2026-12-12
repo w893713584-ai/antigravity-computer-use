@@ -492,16 +492,17 @@ export class BrokerRpcClient {
       method === "state/get";
     let effectiveParams = params;
     if (isSessionScopedMethod && params && typeof params === "object" && !Array.isArray(params)) {
-      const hasExplicitScope =
-        typeof params.previewScope === "string" && Boolean(sanitizePreviewScope(params.previewScope));
+      const hasRawScopeProp =
+        Object.prototype.hasOwnProperty.call(params, "previewScope") &&
+        params.previewScope !== undefined;
       const needsSessionId = !params.clientSessionId;
-      const needsPreviewScope = !hasExplicitScope && method !== "state/get";
-      if (needsSessionId || needsPreviewScope || hasExplicitScope) {
+      const needsPreviewScope = !hasRawScopeProp && method !== "state/get";
+      if (needsSessionId || needsPreviewScope || (method === "state/get" && !hasRawScopeProp)) {
         effectiveParams = {
           ...params,
           ...(needsSessionId ? { clientSessionId: this.clientSessionId } : {}),
           ...(needsPreviewScope ? { previewScope: this.previewScope } : {}),
-          ...(method === "state/get" && !hasExplicitScope
+          ...(method === "state/get" && !hasRawScopeProp
             ? { previewScope: this.previewScope, previewScopeImplicit: true }
             : {}),
         };

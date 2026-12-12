@@ -4,6 +4,9 @@ import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
+import { buildPreviewScope, VALID_SCOPE_RE } from "../shared/link-parser";
+
+export { buildPreviewScope };
 
 const HOME = process.env.HOME || homedir();
 const DEFAULT_SOCKET_PATH =
@@ -74,24 +77,28 @@ export function resolveRuntimeDir(configuredDir = ""): string | null {
   return null;
 }
 
-export function buildPreviewScope(agentId?: string): string | null {
-  const clean = String(agentId || "").trim();
-  if (!clean) return null;
-  const scoped = `paseo:${clean}`;
-  return /^[A-Za-z0-9._:-]{1,128}$/u.test(scoped) ? scoped : null;
-}
-
 export function buildLiveViewUrl(
   webPort: number,
   uiToken: string,
   previewScope: string | null,
 ): string | null {
-  if (!(webPort > 0)) return null;
+  const token = String(uiToken || "").trim();
+  const scope = typeof previewScope === "string" ? previewScope : "";
+  if (
+    !Number.isInteger(webPort) ||
+    webPort < 1 ||
+    webPort > 65535 ||
+    !token ||
+    !scope ||
+    scope === "default" ||
+    !VALID_SCOPE_RE.test(scope)
+  ) {
+    return null;
+  }
   const params = new URLSearchParams();
-  if (uiToken) params.set("token", uiToken);
-  if (previewScope) params.set("scope", previewScope);
-  const qs = params.toString();
-  return `http://127.0.0.1:${webPort}/${qs ? `?${qs}` : ""}`;
+  params.set("token", token);
+  params.set("scope", scope);
+  return `http://127.0.0.1:${webPort}/?${params.toString()}`;
 }
 
 export async function queryBrokerRpc<T = Record<string, unknown>>(
@@ -233,20 +240,42 @@ export async function getBrokerStatusSnapshot(options: {
     }>("sidecar/info", previewScope ? { previewScope } : {}, 2000);
     const webPort = Number(info?.webPort || 0);
     const uiToken = String(info?.uiToken || "");
-    const effectiveScope = info?.previewScope || previewScope;
-    const liveViewUrl = buildLiveViewUrl(webPort, uiToken, effectiveScope);
+    const returnedScope = typeof info?.previewScope === "string" ? info.previewScope : "";
 
-    const stateQuery = effectiveScope
-      ? `/api/state?scope=${encodeURIComponent(effectiveScope)}`
-      : "/api/state";
+    let scopeError: string | null = null;
+    if (!previewScope) {
+      scopeError = "Missing or invalid Paseo agent session scope; isolated live preview is disabled.";
+    } else if (returnedScope !== previewScope) {
+      scopeError = returnedScope
+        ? "Broker returned a mismatched preview scope for this agent session."
+        : "Running broker did not confirm scoped preview (restart the broker to upgrade).";
+    }
+
     const [stateJson, permJson] = await Promise.all([
-      webPort > 0
-        ? fetchBrokerJson<Record<string, unknown>>(webPort, uiToken, stateQuery)
+      webPort > 0 && previewScope && !scopeError
+        ? fetchBrokerJson<Record<string, unknown>>(
+            webPort,
+            uiToken,
+            `/api/state?scope=${encodeURIComponent(previewScope)}`,
+          )
         : Promise.resolve(null),
       webPort > 0
         ? fetchBrokerJson<Record<string, unknown>>(webPort, uiToken, "/api/permissions")
         : Promise.resolve(null),
     ]);
+
+    if (!scopeError && previewScope) {
+      if (!(webPort > 0) || !uiToken.trim()) {
+        scopeError = "Broker web endpoint or UI token is unavailable.";
+      } else if (!stateJson || stateJson.scopeId !== previewScope) {
+        scopeError = "Broker scoped state verification failed (scopeId mismatch).";
+      }
+    }
+
+    const liveViewUrl = !scopeError && previewScope
+      ? buildLiveViewUrl(webPort, uiToken, previewScope)
+      : null;
+    const effectiveScope = !scopeError ? previewScope : null;
 
     const comps = (permJson?.components || stateJson?.permissionComponents || {}) as Record<
       string,
@@ -265,10 +294,12 @@ export async function getBrokerStatusSnapshot(options: {
       webPort: webPort > 0 ? webPort : null,
       liveViewUrl,
       previewScope: effectiveScope,
-      activeApp: typeof stateJson?.activeApp === "string" ? stateJson.activeApp : null,
-      windowTitle: typeof stateJson?.windowTitle === "string" ? stateJson.windowTitle : null,
-      paused: Boolean(stateJson?.paused),
-      pauseEpoch: Number(stateJson?.pauseEpoch || 0),
+      activeApp:
+        !scopeError && typeof stateJson?.activeApp === "string" ? stateJson.activeApp : null,
+      windowTitle:
+        !scopeError && typeof stateJson?.windowTitle === "string" ? stateJson.windowTitle : null,
+      paused: !scopeError ? Boolean(stateJson?.paused) : false,
+      pauseEpoch: !scopeError ? Number(stateJson?.pauseEpoch || 0) : 0,
       takeoverMode: String(permJson?.takeoverMode || stateJson?.takeoverMode || "baseline"),
       permissions: {
         accessibility:
@@ -289,7 +320,7 @@ export async function getBrokerStatusSnapshot(options: {
             : null,
         hostAppName: typeof jxa.hostAppName === "string" ? jxa.hostAppName : null,
       },
-      error: null,
+      error: scopeError,
     };
   } catch {
     return {
@@ -307,9 +338,11 @@ export async function getBrokerStatusSnapshot(options: {
       pauseEpoch: 0,
       takeoverMode: "stopped",
       permissions: emptyPermissions,
-      error: runtimeDir
-        ? null
-        : "Could not locate codex-style-computer-use runtime directory. Set Runtime Directory in plugin settings.",
+      error: !runtimeDir
+        ? "Could not locate codex-style-computer-use runtime directory. Set Runtime Directory in plugin settings."
+        : !previewScope
+          ? "Missing or invalid Paseo agent session scope; isolated live preview is unavailable."
+          : null,
     };
   }
 }
@@ -326,12 +359,29 @@ export async function startBrokerIfNeeded(options: {
     };
   }
 
-  const existing = await getBrokerStatusSnapshot(options);
-  if (existing.brokerRunning && existing.liveViewUrl) {
+  const previewScope = buildPreviewScope(options.agentId);
+  if (!previewScope) {
     return {
-      ok: true,
-      liveViewUrl: existing.liveViewUrl,
-      message: "Broker is already running.",
+      ok: false,
+      liveViewUrl: null,
+      message: "Missing or invalid Paseo agent session scope; cannot start isolated preview.",
+    };
+  }
+
+  const existing = await getBrokerStatusSnapshot(options);
+  if (existing.brokerRunning) {
+    if (existing.liveViewUrl) {
+      return {
+        ok: true,
+        liveViewUrl: existing.liveViewUrl,
+        message: "Broker is already running.",
+      };
+    }
+    return {
+      ok: false,
+      liveViewUrl: null,
+      message:
+        existing.error || "Broker is already running, but scoped live preview verification failed.",
     };
   }
 
@@ -358,12 +408,21 @@ export async function startBrokerIfNeeded(options: {
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 200));
     const snap = await getBrokerStatusSnapshot(options);
-    if (snap.brokerRunning && snap.liveViewUrl) {
-      return {
-        ok: true,
-        liveViewUrl: snap.liveViewUrl,
-        message: "Started local Computer Use broker.",
-      };
+    if (snap.brokerRunning) {
+      if (snap.liveViewUrl) {
+        return {
+          ok: true,
+          liveViewUrl: snap.liveViewUrl,
+          message: "Started local Computer Use broker.",
+        };
+      }
+      if (snap.error) {
+        return {
+          ok: false,
+          liveViewUrl: null,
+          message: snap.error,
+        };
+      }
     }
   }
 

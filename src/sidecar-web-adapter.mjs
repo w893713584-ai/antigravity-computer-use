@@ -102,12 +102,55 @@ export class SidecarWebAdapter {
   }
 
   #resolveRequestScope(req, url, body = null) {
-    const raw =
-      url?.searchParams?.get("scope") ||
-      req?.headers?.["x-sidecar-scope"] ||
-      (body && typeof body.scope === "string" ? body.scope : "") ||
-      "";
-    return sanitizePreviewScope(String(raw)) || null;
+    const badScope = (msg) => {
+      const err = new Error(msg);
+      err.statusCode = 400;
+      return err;
+    };
+    const candidates = [];
+
+    if (url?.searchParams?.has("scope")) {
+      const urlScopes = url.searchParams.getAll("scope");
+      if (urlScopes.length > 1) {
+        throw badScope("Duplicate scope query parameter");
+      }
+      const clean = sanitizePreviewScope(urlScopes[0]);
+      if (!clean) {
+        throw badScope("Invalid scope query parameter");
+      }
+      candidates.push(clean);
+    }
+
+    const rawHdr = req?.headers?.["x-sidecar-scope"];
+    if (rawHdr !== undefined) {
+      if (Array.isArray(rawHdr)) {
+        throw badScope("Duplicate X-Sidecar-Scope header");
+      }
+      const clean = typeof rawHdr === "string" ? sanitizePreviewScope(rawHdr) : "";
+      if (!clean) {
+        throw badScope("Invalid X-Sidecar-Scope header");
+      }
+      candidates.push(clean);
+    }
+
+    if (body && typeof body === "object") {
+      for (const field of ["scope", "scopeId"]) {
+        if (Object.prototype.hasOwnProperty.call(body, field) && body[field] !== undefined) {
+          const clean = typeof body[field] === "string" ? sanitizePreviewScope(body[field]) : "";
+          if (!clean) {
+            throw badScope(`Invalid ${field} in request body`);
+          }
+          candidates.push(clean);
+        }
+      }
+    }
+
+    if (candidates.length === 0) return null;
+    const unique = new Set(candidates);
+    if (unique.size > 1) {
+      throw badScope("Conflicting preview scope values across request");
+    }
+    return candidates[0];
   }
 
   getActiveSseScopes() {
@@ -844,6 +887,18 @@ export class SidecarWebAdapter {
         if (url.pathname === "/api/bring-to-front") {
           const scopeState = this.publicState(scopeId);
           const target = String(data.app || scopeState?.activeApp || "").trim();
+          if (scopeId && !target) {
+            res.writeHead(409, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                code: "STALE_VIEW",
+                error: "当前会话尚未绑定后台窗口",
+                state: scopeState,
+              })
+            );
+            return;
+          }
           await this.onBringToFront(target, { scopeId });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));

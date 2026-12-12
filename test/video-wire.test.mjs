@@ -1472,3 +1472,290 @@ test("M4 telemetry privacy & zero stream side effects: actionMetricsV1 records h
     await broker.close();
   }
 });
+
+test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view H.264 leak, pagehide sends scope, and index.html emits sanitized 3-phase handshake", async () => {
+  // 1. PreviewStreamManager: empty targetKey never leaks another target's H.264 mode, and allowActiveFallback=false never picks activeTargetKey
+  const server = http.createServer();
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const wsHub = new VideoWebSocketHub({ server, getBrokerBootId: () => "boot-iso" });
+  const manager = new PreviewStreamManager({
+    brokerBootId: "boot-iso",
+    desktopHelperClient: {
+      available: true,
+      videoAvailable: true,
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: true,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      startStream: async () => ({ streamId: 88, codedWidth: 800, codedHeight: 600 }),
+      stopStream: async () => true,
+    },
+    wsHub,
+  });
+  try {
+    const g = manager.syncActiveGeometry({
+      pid: 9001,
+      windowId: 101,
+      windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+      jxaTrusted: true,
+      selectAsActive: true,
+    });
+    const sub = await manager.subscribe({ viewId: "view-A", targetKey: g.targetKey });
+    assert.equal(sub.mode, "probe");
+    const cfg = Buffer.from(
+      JSON.stringify({
+        codec: "avc1.42c01f",
+        codedWidth: 800,
+        codedHeight: 600,
+        avcC: buildSampleAvcC().avcC.toString("base64"),
+        targetKey: g.targetKey,
+        geometryRev: 1,
+      })
+    );
+    manager.handleVideoPacket({
+      type: VIDEO_PACKET_TYPE.CONFIG,
+      flags: 0,
+      streamId: 88,
+      generation: 1,
+      seq: 0,
+      ptsUs: 100n,
+      durationUs: 0,
+      payload: cfg,
+      rawPacket: encodeVideoPacket({
+        type: VIDEO_PACKET_TYPE.CONFIG,
+        streamId: 88,
+        generation: 1,
+        ptsUs: 100n,
+        payload: cfg,
+      }),
+    });
+    await manager.handleControl({
+      viewId: "view-A",
+      brokerBootId: "boot-iso",
+      action: "rendered",
+      streamId: 88,
+      generation: 1,
+      seq: 1,
+    });
+    assert.equal(manager.getViewTransportSummary(g.targetKey).transport, "h264");
+    assert.equal(manager.getViewTransportSummary(null).transport, "jpeg");
+    assert.equal(manager.getViewTransportSummary("").transport, "jpeg");
+
+    const scopedNoTarget = await manager.subscribe({
+      viewId: "view-B",
+      targetKey: null,
+      allowActiveFallback: false,
+    });
+    assert.equal(scopedNoTarget.mode, "jpeg");
+    assert.equal(scopedNoTarget.reason, "no_target_window");
+    assert.equal(scopedNoTarget.targetKey, null);
+  } finally {
+    await manager.closeAll();
+    wsHub.closeAll();
+    await new Promise((r) => server.close(r));
+  }
+
+  // 2. preview-video.js keepalive unsubscribe on pagehide includes scope & X-Sidecar-Scope
+  const videoJs = readFileSync(PREVIEW_VIDEO_JS_PATH, "utf8");
+  const keepaliveReqs = [];
+  const winBox = {
+    location: { protocol: "http:", host: "127.0.0.1:4321" },
+    isSecureContext: true,
+    fetch: async (url, init) => {
+      keepaliveReqs.push({ url, init });
+      return { ok: true };
+    },
+  };
+  winBox.window = winBox;
+  vm.createContext(winBox);
+  vm.runInContext(videoJs, winBox);
+  const ctrl = new winBox.CUAPreviewVideo.PreviewVideoController({
+    canvas: { width: 100, height: 100, getContext: () => ({ drawImage() {} }) },
+    apiPost: async () => ({ ok: true }),
+    getToken: () => "tok-kh",
+    getScope: () => "paseo:kh-1",
+    getBrokerBootId: () => "boot-kh",
+  });
+  ctrl.hadServerView = true;
+  ctrl.stop("pagehide");
+  assert.equal(keepaliveReqs.length, 1);
+  assert.match(keepaliveReqs[0].url, /scope=paseo%3Akh-1/);
+  assert.equal(keepaliveReqs[0].init.headers["X-Sidecar-Scope"], "paseo:kh-1");
+
+  // 3. index.html emits ONLY sanitized {type:"cua:preview-status", phase:"ready"|"state"|"frame"} on real draw,
+  // drops mismatched scopeId, and never leaks token/title/AX/pixels in postMessage payloads
+  const uiHtml = readFileSync(UI_HTML_PATH, "utf8");
+  assert.equal(/\.innerHTML\s*=/u.test(uiHtml), false);
+  const scriptMatch = /<script>\s*([\s\S]*?)\s*<\/script>\s*<\/body>/u.exec(uiHtml);
+  assert.ok(scriptMatch, "Expected inline script in src/ui/index.html");
+
+  const postedMessages = [];
+  const makeEl = (id) => {
+    const listeners = new Map();
+    const el = {
+      id,
+      value: "",
+      textContent: "",
+      options: [],
+      style: {},
+      classList: {
+        _set: new Set(),
+        toggle(c, force) {
+          if (force === undefined) {
+            if (this._set.has(c)) this._set.delete(c);
+            else this._set.add(c);
+          } else if (force) this._set.add(c);
+          else this._set.delete(c);
+        },
+        add(c) {
+          this._set.add(c);
+        },
+        remove(c) {
+          this._set.delete(c);
+        },
+        contains(c) {
+          return this._set.has(c);
+        },
+      },
+      attributes: new Map(),
+      getAttribute(k) {
+        return this.attributes.get(k) ?? null;
+      },
+      setAttribute(k, v) {
+        this.attributes.set(k, String(v));
+      },
+      addEventListener(ev, fn) {
+        listeners.set(ev, fn);
+      },
+      replaceChildren() {},
+      appendChild() {},
+      getContext() {
+        return { drawImage() {} };
+      },
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 320, height: 240 }),
+    };
+    return el;
+  };
+  const els = new Map();
+  let lastImage = null;
+  let videoCtrlOpts = null;
+  const htmlBox = {
+    URLSearchParams,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    JSON,
+    Set,
+    Map,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    document: {
+      hidden: false,
+      getElementById(id) {
+        if (!els.has(id)) els.set(id, makeEl(id));
+        return els.get(id);
+      },
+      createElement: () => makeEl("dyn"),
+      createDocumentFragment: () => ({ appendChild() {} }),
+      createTextNode: (t) => ({ textContent: t }),
+      addEventListener() {},
+      querySelectorAll: () => [],
+      documentElement: {},
+    },
+    Image: class FakeImage {
+      constructor() {
+        this.naturalWidth = 400;
+        this.naturalHeight = 300;
+        lastImage = this;
+      }
+      set src(_v) {
+        queueMicrotask(() => this.onload?.());
+      }
+    },
+    EventSource: class FakeEventSource {
+      addEventListener() {}
+      close() {}
+    },
+    fetch: async (url) => {
+      if (String(url).includes("/api/state")) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              brokerBootId: "boot-ui",
+              scopeId: "paseo:ui-1",
+              activeApp: "com.apple.TextEdit",
+              windowTitle: "TOP_SECRET_TITLE",
+              targetKey: "tk-ui-1",
+              frameSeq: 1,
+              hasFrame: true,
+              paused: false,
+              streamPaused: false,
+              runningApps: [],
+              availableWindows: [],
+              recentActions: [],
+            };
+          },
+        };
+      }
+      return { ok: true, async json() { return {}; } };
+    },
+  };
+  htmlBox.window = {
+    location: { search: "?token=SUPER_SECRET_TOK&scope=paseo%3Aui-1" },
+    innerWidth: 400,
+    innerHeight: 600,
+    parent: {
+      postMessage(msg) {
+        postedMessages.push(msg);
+      },
+    },
+    addEventListener() {},
+    CUAPreviewVideo: {
+      PreviewVideoController: class FakeVideoCtrl {
+        constructor(opts) {
+          videoCtrlOpts = opts;
+        }
+        syncTarget() {}
+        stop() {}
+        resetCapabilitySuppression() {}
+      },
+    },
+  };
+  htmlBox.window.document = htmlBox.document;
+  vm.createContext(htmlBox);
+  vm.runInContext(scriptMatch[1], htmlBox);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(lastImage);
+  assert.equal(postedMessages.some((m) => m.phase === "ready"), true);
+  assert.equal(postedMessages.some((m) => m.phase === "state" && m.hasTarget === true), true);
+  assert.equal(
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "jpeg"),
+    true
+  );
+
+  // Trigger H.264 frame callback -> also emits frame
+  videoCtrlOpts.onH264Frame({
+    frameRef: { targetKey: "tk-ui-1", generation: 2, seq: 1 },
+    codedWidth: 400,
+    codedHeight: 300,
+  });
+  assert.equal(
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "h264"),
+    true
+  );
+
+  const serializedMsgs = JSON.stringify(postedMessages);
+  assert.equal(serializedMsgs.includes("SUPER_SECRET_TOK"), false);
+  assert.equal(serializedMsgs.includes("TOP_SECRET_TITLE"), false);
+  for (const m of postedMessages) {
+    assert.equal(m.type, "cua:preview-status");
+    assert.ok(["ready", "state", "frame"].includes(m.phase));
+  }
+});

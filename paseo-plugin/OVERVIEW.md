@@ -6,7 +6,7 @@ Provides non-intrusive macOS desktop automation and a per-agent live preview pan
 
 The plugin connects over a local Unix domain socket (`~/.config/ocu/agy-cua.sock`) and localhost HTTP (`127.0.0.1`) to the local `codex-style-computer-use` broker. Each Paseo agent receives an isolated preview scope (`paseo:<agentId>`), preventing concurrent sessions from overwriting each other's live mini-window target or frames.
 
-From the per-agent **Computer Use** panel, you can view the live preview stream for that agent, pause or resume automation immediately, start the local broker on demand, and open macOS Privacy & Security panes to inspect or grant required TCC permissions.
+From the per-agent **Computer Use** panel (in the workspace tabs or the right-hand Explorer sidebar), you can view the live preview stream for that agent inside Paseo Desktop/Web, pause or resume automation on mobile/standby views, start the local broker on demand, and open macOS Privacy & Security panes to inspect or grant required TCC permissions. Clicking a local Computer Use mini-window link in a completed assistant message opens the agent's Explorer panel inside Paseo instead of launching an external browser.
 
 When opt-in MCP injection is enabled in plugin settings, the `agent.open.before` hook attaches the local stdio `mcp-server.mjs` (and optionally the sandboxed `mcp-repl-server.mjs` JavaScript REPL) to matching interactive agents on macOS, passing `AGY_CUA_HOST=paseo` and `AGY_CUA_PREVIEW_SCOPE=paseo:<agentId>`.
 
@@ -19,6 +19,6 @@ When opt-in MCP injection is enabled in plugin settings, the `agent.open.before`
 
 ## Capabilities, data access, and limitations
 
-- **Agent panel and Command Center**: adds a **Computer Use** tab to each agent showing broker status, active target window, takeover mode (`enhanced` or `baseline`), pause/resume brake, live mini-window preview, and permission shortcuts.
+- **Agent panel, timeline links, and Command Center**: adds a **Computer Use** panel (available in workspace tabs and the Explorer sidebar) showing the sandboxed local mini-window on Paseo Desktop/Web or standby/pause controls on mobile, and intercepts completed assistant Computer Use links to open the Explorer panel inside Paseo.
 - **Data access**: communicates only with the local broker socket (`~/.config/ocu/agy-cua.sock`) and localhost preview server (`127.0.0.1`) using the broker's per-session token. The plugin itself makes no external network requests. Screenshots and accessibility trees returned as MCP tool results during desktop automation are sent to whichever AI provider runs the active agent session.
 - **Platform limitation**: background desktop automation runs only on macOS hosts. On non-macOS hosts, the plugin loads safely and displays an unsupported-platform notice without modifying agent launches.

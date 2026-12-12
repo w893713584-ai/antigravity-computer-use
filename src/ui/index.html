@@ -669,6 +669,22 @@
       let toastTimer = null;
       let localVideoMode = "jpeg";
       let localVideoReason = null;
+      let lastStateNotifySig = "";
+      let lastFrameNotifySig = "";
+
+      function notifyParent(phase, extra = {}) {
+        if (!window.parent || window.parent === window) return;
+        try {
+          window.parent.postMessage(
+            {
+              type: "cua:preview-status",
+              phase,
+              ...extra,
+            },
+            "*"
+          );
+        } catch {}
+      }
 
       function showToast(text) {
         if (!text) return;
@@ -777,6 +793,7 @@
             canvas,
             apiPost,
             getToken: () => token,
+            getScope: () => previewScope,
             getBrokerBootId: () => currentState.brokerBootId || "",
             onH264Frame: ({ frameRef, codedWidth, codedHeight }) => {
               displayedFrameRef = frameRef;
@@ -789,6 +806,11 @@
               canvasBox.style.display = "flex";
               renderStreamBadge();
               renderWinMeta();
+              const frameSig = `h264:${frameRef.targetKey || ""}:${frameRef.generation || 0}`;
+              if (lastFrameNotifySig !== frameSig) {
+                lastFrameNotifySig = frameSig;
+                notifyParent("frame", { transport: "h264" });
+              }
             },
             onTransportChange: ({ mode, reason }) => {
               localVideoMode = mode || "jpeg";
@@ -808,6 +830,7 @@
         displayedFrameBoot = "";
         displayedFrameRef = null;
         loadingFrameSeq = 0;
+        lastFrameNotifySig = "";
         canvasBox.style.display = "none";
         emptyState.style.display = "";
         cuaCursor.classList.remove("visible");
@@ -895,6 +918,13 @@
           emptyState.style.display = "none";
           canvasBox.style.display = "flex";
           renderStreamBadge();
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            const frameSig = `jpeg:${expectedTargetKey}:${seq}`;
+            if (lastFrameNotifySig !== frameSig) {
+              lastFrameNotifySig = frameSig;
+              notifyParent("frame", { transport: "jpeg" });
+            }
+          }
 
           if (currentState.frameSeq > displayedFrameSeq && localVideoMode !== "h264") {
             loadFrame(currentState.frameSeq);
@@ -1194,6 +1224,7 @@
 
       function applyState(state) {
         if (!state || typeof state !== "object") return;
+        if (previewScope && state.scopeId !== previewScope) return;
         syncBootId(state.brokerBootId);
         const prevAppIdentity = currentAppIdentity(currentState);
         const nextAppIdentity =
@@ -1261,7 +1292,40 @@
 
         if (isPaneHidden()) {
           pauseBackgroundStreams("pane_hidden");
+          const hiddenSig = [
+            Boolean(currentState.activeApp),
+            currentState.targetKey || "",
+            Boolean(currentState.paused),
+            Boolean(currentState.streamPaused),
+            true,
+          ].join(":");
+          if (hiddenSig !== lastStateNotifySig) {
+            lastStateNotifySig = hiddenSig;
+            notifyParent("state", {
+              hasTarget: Boolean(currentState.activeApp),
+              paused: Boolean(currentState.paused),
+              streamPaused: Boolean(currentState.streamPaused),
+              hidden: true,
+            });
+          }
           return;
+        }
+
+        const stateSig = [
+          Boolean(currentState.activeApp),
+          currentState.targetKey || "",
+          Boolean(currentState.paused),
+          Boolean(currentState.streamPaused),
+          false,
+        ].join(":");
+        if (stateSig !== lastStateNotifySig) {
+          lastStateNotifySig = stateSig;
+          notifyParent("state", {
+            hasTarget: Boolean(currentState.activeApp),
+            paused: Boolean(currentState.paused),
+            streamPaused: Boolean(currentState.streamPaused),
+            hidden: false,
+          });
         }
 
         videoCtrl?.syncTarget({
@@ -1382,6 +1446,7 @@
           if (es !== activeEventSource || isPaneHidden()) return;
           try {
             const d = JSON.parse(e.data);
+            if (previewScope && d.scopeId && d.scopeId !== previewScope) return;
             syncBootId(d.brokerBootId);
             if (d.targetKey) currentState.targetKey = d.targetKey;
             if (d.geometryRev) currentState.geometryRev = d.geometryRev;
@@ -1427,11 +1492,13 @@
         if (isPaneHidden()) {
           wasPaneHidden = true;
           pauseBackgroundStreams("pane_hidden");
+          notifyParent("ready", { hidden: true });
           return;
         }
         if (wasPaneHidden) {
           wasPaneHidden = false;
           sseSuperseded = false;
+          notifyParent("ready", { hidden: false });
           refreshStateOnce();
           connectEvents();
         }
@@ -1454,6 +1521,7 @@
       window.addEventListener("focus", wakeIfSuperseded);
       document.addEventListener("pointerdown", wakeIfSuperseded, { passive: true });
 
+      notifyParent("ready", { hidden: isPaneHidden() });
       if (!isPaneHidden()) {
         refreshStateOnce();
         connectEvents();

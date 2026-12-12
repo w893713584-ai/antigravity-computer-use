@@ -307,7 +307,10 @@ export class PreviewStreamManager {
     if (this.videoMode === "jpeg" || this.videoMode === "off") {
       return { transport: "jpeg", reason: "video_rollback_jpeg", streamPaused: false };
     }
-    const target = targetKey ? this.#targets.get(targetKey) : null;
+    if (!targetKey) {
+      return { transport: "jpeg", reason: null, streamPaused: false };
+    }
+    const target = this.#targets.get(targetKey);
     if (target?.streamPaused) {
       return {
         transport: "paused",
@@ -409,6 +412,7 @@ export class PreviewStreamManager {
   async subscribe({
     viewId,
     targetKey = null,
+    allowActiveFallback = true,
     supportsWebCodecs = true,
     webCodecsReason = null,
   } = {}) {
@@ -419,7 +423,9 @@ export class PreviewStreamManager {
     if (!cleanViewId) {
       throw new Error("viewId is required");
     }
-    const effectiveKey = String(targetKey || this.#activeTargetKey || "").trim();
+    const effectiveKey = String(
+      targetKey || (allowActiveFallback ? this.#activeTargetKey : "") || ""
+    ).trim();
     const geom = effectiveKey ? this.#geometries.get(effectiveKey) : null;
     const view = this.#ensureView(cleanViewId);
 
