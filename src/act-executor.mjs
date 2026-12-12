@@ -11,6 +11,7 @@ import {
   evaluateScreenshotMetaProof,
   normalizeElementBounds,
 } from "./app-snapshot-registry.mjs";
+import { recordDispatchAttemptWithCoverage } from "./action-metrics.mjs";
 import {
   buildActionReceipt,
   extractReusableQueryTerm,
@@ -19,6 +20,7 @@ import { attachDeliveryReceipt, dedupeSpatiallyOverlappingMatches } from "./acti
 import { normalizeRectPt } from "./preview-geometry.mjs";
 import {
   evaluateObservationPredicates,
+  extractVerificationDecisionSummary,
   legacyExpectToPredicates,
 } from "./state-verifier.mjs";
 import { isTakeoverAbortedError } from "./takeover-controller.mjs";
@@ -114,6 +116,7 @@ export class AtomicActExecutor {
     actionExecutor,
     takeoverController,
     actionMetrics = null,
+    hasLiveStreamForTarget = null,
     getRunningAppIdentityFn = () => null,
     isBrokerPaused = () => false,
     checkAppRunning,
@@ -132,6 +135,7 @@ export class AtomicActExecutor {
     this.actionExecutor = actionExecutor;
     this.takeoverController = takeoverController;
     this.actionMetrics = actionMetrics;
+    this.hasLiveStreamForTarget = hasLiveStreamForTarget;
     this.getRunningAppIdentityFn = getRunningAppIdentityFn;
     this.isBrokerPaused = isBrokerPaused;
     this.checkAppRunning = checkAppRunning;
@@ -149,6 +153,9 @@ export class AtomicActExecutor {
     const built = buildActToolResult(opts);
     if (opts?.deliveryState === "sent_unknown") {
       this.actionMetrics?.recordDispatchUnknown();
+    }
+    if (opts?.isError && !opts?._sameWindowRejectRecorded) {
+      this.actionMetrics?.recordSameWindowReject(opts);
     }
     if (
       (opts?.code === "SECURITY_PROMPT_PROTECTED" || opts?.code === "SECURITY_PROMPT_UNVERIFIED") &&
@@ -616,7 +623,14 @@ export class AtomicActExecutor {
       ? { ok: true, predicates }
       : legacyExpectToPredicates(expectSpec);
     if (!mapped.ok) {
-      return { matched: false, windowTitle: null, image: null };
+      return {
+        matched: false,
+        status: "unknown",
+        checks: [],
+        incompleteReasons: [],
+        windowTitle: null,
+        image: null,
+      };
     }
     const activePredicates = mapped.predicates;
 
@@ -656,13 +670,24 @@ export class AtomicActExecutor {
             return {
               matched: evalOut.status === "satisfied",
               status: evalOut.status,
+              checks: evalOut.checks,
+              incompleteReasons: evalOut.observation?.incompleteReasons || [],
               windowTitle: evalOut.observation?.title || null,
               image: null,
             };
           }
           this.actionMetrics?.recordRendererCoverage("unavailable");
         }
-        return { matched: false, status: "unknown", windowTitle: null, image: null };
+        const abortedReason = signal?.aborted ? "aborted" : "observation_unavailable";
+        return {
+          matched: false,
+          status: "unknown",
+          checks: [{ index: 0, status: "unknown", reason: abortedReason }],
+          incompleteReasons: [],
+          aborted: Boolean(signal?.aborted),
+          windowTitle: null,
+          image: null,
+        };
       }
 
       if (!isPinnedNonDefaultWin && Date.now() < deadlineAt && !signal?.aborted) {
@@ -845,6 +870,8 @@ export class AtomicActExecutor {
       return {
         matched: evalOut.status === "satisfied",
         status: evalOut.status,
+        checks: evalOut.checks,
+        incompleteReasons: evalOut.observation?.incompleteReasons || [],
         windowTitle: winTitle || null,
         image,
       };
@@ -1304,7 +1331,22 @@ export class AtomicActExecutor {
     }
 
     markOsTouched("act:click");
-    this.actionMetrics?.recordDispatchAttempt();
+    recordDispatchAttemptWithCoverage(this.actionMetrics, {
+      target: {
+        pid: pid || curMeta?.pid || null,
+        processToken: curMeta?.processToken || selectedMerged?.snapshot?.processToken || null,
+        windowId:
+          Number(
+            selectedWindowId ||
+              callerExplicitWindowId ||
+              resolvedTarget?.wid ||
+              curMeta?.tinyWindowOverride?.wid ||
+              curMeta?.windowId ||
+              0
+          ) || null,
+      },
+      hasLiveStreamForTarget: this.hasLiveStreamForTarget,
+    });
     if (pid > 0 && typeof this.getAxBridge?.()?.resolveActionTarget === "function") {
       this.actionMetrics?.recordHotTarget(Boolean(resolvedTarget?.pressTargetId));
     }
@@ -1403,6 +1445,7 @@ export class AtomicActExecutor {
             ? clickRes.code
             : "ACT_CLICK_FAILED",
         ...(clickRes.deliveryState ? { deliveryState: clickRes.deliveryState } : {}),
+        failureReason: clickRes.failureReason || null,
         fatal: sentUnknown || isSecPrompt || Boolean(clickRes.fatal),
         securityPrompt: clickRes.securityPrompt || null,
         _promptRefusalRecorded: Boolean(clickRes._promptRefusalRecorded),
@@ -1451,26 +1494,46 @@ export class AtomicActExecutor {
     let latestEval = null;
     const expectStartedAt = Date.now();
     let expectSamples = 0;
-    const finishVerifyAct = (status, resPayload) => {
+    const finishVerifyAct = (status, resPayload, { aborted = false, evalOut = latestEval } = {}) => {
+      const summary =
+        status === "unknown"
+          ? extractVerificationDecisionSummary({
+              status: "unknown",
+              checks: aborted
+                ? [{ index: 0, status: "unknown", reason: "aborted" }]
+                : evalOut?.matched
+                  ? [{ index: 0, status: "unknown", reason: "insufficient_stable_samples" }]
+                  : evalOut?.checks || [],
+              incompleteReasons:
+                aborted || evalOut?.matched ? [] : evalOut?.incompleteReasons || [],
+              aborted: Boolean(aborted || evalOut?.aborted),
+            })
+          : null;
       this.actionMetrics?.recordVerify({
         durationMs: Math.max(0, Date.now() - expectStartedAt),
         samples: expectSamples,
         status,
+        source: "act",
+        unknownReason: summary?.unknownReason || null,
       });
       return this.#buildToolResult(resPayload);
     };
     for (;;) {
       const preStopCode = resolveExpectStopCode();
       if (preStopCode) {
-        return finishVerifyAct("unknown", {
-          ...postSendStopResult(
-            preStopCode,
-            "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-            { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
-          ),
-          dispatchTarget: frozenDispatchTarget,
-          queryTerm: actQueryTerm,
-        });
+        return finishVerifyAct(
+          "unknown",
+          {
+            ...postSendStopResult(
+              preStopCode,
+              "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
+              { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
+            ),
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+          },
+          { aborted: true }
+        );
       }
 
       expectSamples += 1;
@@ -1486,29 +1549,42 @@ export class AtomicActExecutor {
         deadlineAt,
       }).catch((err) => {
         if (this.#isPeerTimeoutError(err) || isTakeoverAbortedError(err)) {
-          return { matched: false, windowTitle: null, image: null };
+          const abortedErr = isTakeoverAbortedError(err);
+          return {
+            matched: false,
+            status: "unknown",
+            aborted: abortedErr,
+            checks: [{ index: 0, status: "unknown", reason: abortedErr ? "aborted" : "time_limit" }],
+            incompleteReasons: abortedErr ? [] : ["time_limit"],
+            windowTitle: null,
+            image: null,
+          };
         }
         throw err;
       });
 
       const postStopCode = resolveExpectStopCode();
       if (postStopCode) {
-        return finishVerifyAct("unknown", {
-          isError: true,
-          status: "cancelled",
-          code: postStopCode,
-          message: "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-          sent: true,
-          verified: false,
-          clicksSent,
-          steps: scrollStepsDone,
-          matchCount: 1,
-          route: clickRoute,
-          dispatchTarget: frozenDispatchTarget,
-          queryTerm: actQueryTerm,
-          windowTitle: latestEval?.windowTitle || selectedWindowTitle,
-          latestImage: latestEval?.image || null,
-        });
+        return finishVerifyAct(
+          "unknown",
+          {
+            isError: true,
+            status: "cancelled",
+            code: postStopCode,
+            message: "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
+            sent: true,
+            verified: false,
+            clicksSent,
+            steps: scrollStepsDone,
+            matchCount: 1,
+            route: clickRoute,
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
+            latestImage: latestEval?.image || null,
+          },
+          { aborted: true }
+        );
       }
       if (latestEval.matched) {
         consecutiveMatched += 1;

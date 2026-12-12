@@ -9,6 +9,7 @@ import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import vm from "node:vm";
 
+import { ActionMetricsRegistry } from "../src/action-metrics.mjs";
 import { BackgroundActionExecutor } from "../src/action-executor.mjs";
 import { AppSnapshotRegistry, buildElementDescriptor } from "../src/app-snapshot-registry.mjs";
 import { BRIDGE_JXA_SOURCE, PersistentAxBridge } from "../src/ax-bridge.mjs";
@@ -1704,6 +1705,562 @@ test("Post-review fixes (#1-#4, #6, #8): bypass unknown, act fallback permit ref
         assert.equal(body.fatal, true);
         assert.equal(body.deliveryState, "not_sent");
       }
+    } finally {
+      await broker.close();
+      rmSync(sock, { force: true });
+    }
+  }
+});
+
+test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback, act single E2E, structured same-window rejects, and live-stream invariant", async () => {
+  // 1. Readback separation: distinct 55ms vs 220ms buckets, 0ms no-fake-sleep, throw still timed
+  {
+    const metrics = new ActionMetricsRegistry();
+    const registry = new AppSnapshotRegistry();
+    registry.recordMeta(
+      "com.example.App",
+      { bundleId: "com.example.App", pid: 701, windowId: 10, elementsText: "" },
+      { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "701:a" }
+    );
+    const executor = new BackgroundActionExecutor({
+      actionPeer: null,
+      axBridge: null,
+      registry,
+      actionMetrics: metrics,
+      postActionDelayMs: 18,
+      windowTransitionRetryDelayMs: 28,
+    });
+
+    // Retry path succeeding on new dialog window
+    let readCall = 0;
+    const okOut = await executor.verifyAndFormatReadBack({
+      name: "click",
+      cleanArgs: { app: "com.example.App" },
+      parsedRef: null,
+      result: { isError: false, content: [{ type: "text", text: "ok" }] },
+      actionRouteKey: "click:ax_press",
+      preAppKey: "com.example.App",
+      preSnapshot: { id: "s1", windowId: 10 },
+      preElement: null,
+      preFrameDigest: null,
+      checkAppRunningFn: async () => ({ running: true }),
+      readBackStateFn: async () => {
+        readCall += 1;
+        if (readCall === 1) return { isError: true, content: [{ type: "text", text: "dialog" }] };
+        registry.recordMeta(
+          "com.example.App",
+          { bundleId: "com.example.App", pid: 701, windowId: 11, elementsText: "" },
+          { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "701:a" }
+        );
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+    });
+    assert.equal(okOut.result.isError, false);
+    assert.equal(okOut.structuredContent.dispatch, "sent");
+    let snap = metrics.snapshot();
+    assert.equal(snap.postActionWaitMs.count, 1);
+    assert.equal(snap.readbackFirstMs.count, 1);
+    assert.equal(snap.transitionRetrySleepMs.count, 1);
+    assert.equal(snap.readbackRetryReadMs.count, 1);
+    assert.equal(snap.transitionRetryCount, 1);
+    assert.equal(snap.transitionRetryWaitMs.count, 1);
+    assert.equal(snap.nativeDialogTransitionCount, 1);
+    assert.ok(snap.transitionRetryWaitMs.maxMs >= snap.transitionRetrySleepMs.maxMs);
+
+    // Zero-delay executor must NOT fabricate sleep samples, AND must still time throwing reads
+    const zeroMetrics = new ActionMetricsRegistry();
+    const zeroExecutor = new BackgroundActionExecutor({
+      actionPeer: null,
+      axBridge: null,
+      registry,
+      actionMetrics: zeroMetrics,
+      postActionDelayMs: 0,
+      windowTransitionRetryDelayMs: 0,
+    });
+    await assert.rejects(
+      zeroExecutor.verifyAndFormatReadBack({
+        name: "click",
+        cleanArgs: { app: "com.example.App" },
+        parsedRef: null,
+        result: { isError: false, content: [{ type: "text", text: "ok" }] },
+        actionRouteKey: "click:ax_press",
+        preAppKey: "com.example.App",
+        preSnapshot: { id: "s1", windowId: 10 },
+        preElement: null,
+        preFrameDigest: null,
+        readBackStateFn: async () => {
+          throw new Error("boom_first_read");
+        },
+      }),
+      /boom_first_read/
+    );
+    let zeroRetryCall = 0;
+    await assert.rejects(
+      zeroExecutor.verifyAndFormatReadBack({
+        name: "click",
+        cleanArgs: { app: "com.example.App" },
+        parsedRef: null,
+        result: { isError: false, content: [{ type: "text", text: "ok" }] },
+        actionRouteKey: "click:ax_press",
+        preAppKey: "com.example.App",
+        preSnapshot: { id: "s1", windowId: 10 },
+        preElement: null,
+        preFrameDigest: null,
+        checkAppRunningFn: async () => ({ running: true }),
+        readBackStateFn: async () => {
+          zeroRetryCall += 1;
+          if (zeroRetryCall === 1) return { isError: true, content: [{ type: "text", text: "retry" }] };
+          throw new Error("boom_retry_read");
+        },
+      }),
+      /boom_retry_read/
+    );
+    snap = zeroMetrics.snapshot();
+    assert.equal(snap.postActionWaitMs.count, 0, "0ms postActionDelay must not emit fake sample");
+    assert.equal(snap.transitionRetrySleepMs.count, 0, "0ms retry delay must not emit fake sample");
+    assert.equal(snap.readbackFirstMs.count, 2);
+    assert.equal(snap.readbackRetryReadMs.count, 1);
+    assert.equal(snap.transitionRetryCount, 1);
+  }
+
+  // 2. End-to-end Broker P0-2 counters: E2E (act=1, read/UI=0), structured-only sameWindowReject, liveStream invariant
+  {
+    const sock = path.join(tmpdir(), `cua-p02-broker-${process.pid}-${Date.now()}.sock`);
+    let plainTextErrorWithMention = false;
+    const peer = {
+      agentInstanceId: "peer-p02",
+      async listTools() {
+        return { tools: [] };
+      },
+      async callTool(toolName, args, _timeout, opts) {
+        if (toolName === "list_apps") {
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `com.apple.TextEdit (TextEdit) pid:${process.pid} [running]\ncom.example.NoWid (NoWid) pid:${process.pid} [running]`,
+              },
+            ],
+          };
+        }
+        if (toolName === "query") {
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  app: "com.apple.TextEdit",
+                  window_id: 710,
+                  window_title: "SecretDoc",
+                  matches: [
+                    {
+                      index: "1",
+                      role: "AXButton",
+                      text: "Submit",
+                      window_id: 710,
+                      bounds: { x: 20, y: 20, w: 80, h: 30 },
+                    },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        if (toolName === "get_app_state") {
+          const reqApp = args?.app || "com.apple.TextEdit";
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: `App=${reqApp} (pid ${process.pid})\nWindow: "SecretDoc", App: ${reqApp}.\n1 AXButton Title: "Submit" Frame: x=20, y=20, w=80, h=30`,
+              },
+            ],
+          };
+        }
+        await opts?.prepareDispatch?.();
+        opts?.beforeWriteCheck?.();
+        if (plainTextErrorWithMention) {
+          return {
+            isError: true,
+            deliveryState: "not_sent",
+            fatal: true,
+            reason: "generic_peer_failure",
+            content: [{ type: "text", text: "error text mentions unproven_same_window only in prose" }],
+          };
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+      close() {},
+    };
+    const broker = new ComputerUseBrokerServer({
+      webPort: 0,
+      uiToken: "p02-tok",
+      socketPath: sock,
+      actionPeer: peer,
+      streamPeer: peer,
+      launchHelperOnStart: false,
+      securityPromptGuard: null,
+      permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+      runningAppIdentityFn: async () => ({
+        pid: process.pid,
+        bundleId: "com.apple.TextEdit",
+        displayName: "TextEdit",
+        processToken: `${process.pid}:p02`,
+      }),
+      processIdentityFn: async (pid) => ({ pid, processToken: `${pid}:p02` }),
+      axBridge: {
+        enabled: true,
+        async checkPermissions() {
+          return { accessibility: true };
+        },
+        async resolveActionTarget(_pid, opts) {
+          return {
+            resolved: true,
+            pressTargetId: "hot-1",
+            hasAxPress: true,
+            role: "AXButton",
+            wid: opts?.wid || 710,
+            windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+            localBounds: { x: 20, y: 20, w: 80, h: 30 },
+            centerLocalPoint: { x: 60, y: 35 },
+          };
+        },
+        async pressActionTarget() {
+          return { delivered: true, wid: 710 };
+        },
+        async postWindowClick(_pid, opts) {
+          return { delivered: true, method: "window_post", wid: opts?.wid || 710 };
+        },
+        async observeWindow() {
+          return {
+            target: {
+              bundleId: "com.apple.TextEdit",
+              pid: process.pid,
+              processToken: `${process.pid}:p02`,
+              windowId: 710,
+            },
+            title: "SecretDoc",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: true,
+            observations_truncated: false,
+            observations: [{ kind: "control", role: "AXButton", text: "Done" }],
+            elements: [{ role: "AXButton", title: "Done" }],
+            incompleteReasons: [],
+          };
+        },
+        async close() {},
+      },
+      focusController: {
+        async getFrontmostApp() {
+          return { pid: 99, bundleId: "com.google.antigravity" };
+        },
+        async restoreFrontmostApp() {
+          return true;
+        },
+        sweepDelaysMs: [],
+      },
+    });
+    await broker.start();
+    try {
+      // Seed snapshot meta & verify read-only list_apps / get_app_state do NOT record E2E
+      const readRes = await broker.executeToolCall(
+        "get_app_state",
+        { app: "com.apple.TextEdit" },
+        { source: "ai" }
+      );
+      assert.equal(readRes.isError, false);
+      assert.equal(broker.actionMetrics.snapshot().actionE2eMs.count, 0);
+      assert.equal(broker.actionMetrics.snapshot().mutationAttempts, 0);
+
+      // Register proven meta & simulate active live stream on WID=710 without calling capture
+      broker.registry.recordMeta(
+        "com.apple.TextEdit",
+        {
+          bundleId: "com.apple.TextEdit",
+          pid: process.pid,
+          windowId: 710,
+          windowTitle: "SecretDoc",
+          elementsText: "1 AXButton Submit [20,20 80x30]",
+        },
+        {
+          fromActionPeer: true,
+          includeAx: true,
+          includeScreenshot: true,
+          actionDims: { width: 800, height: 600 },
+          processToken: `${process.pid}:p02`,
+        }
+      );
+
+      // UI call must NOT increment actionE2eMs
+      const uiRes = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", element_index: "1" },
+        { source: "ui" }
+      );
+      assert.equal(uiRes.isError, false);
+      assert.equal(broker.actionMetrics.snapshot().actionE2eMs.count, 0);
+      assert.equal(broker.actionMetrics.snapshot().mutationAttempts, 1);
+      assert.equal(broker.actionMetrics.snapshot().noLiveStreamAtDispatch, 1);
+
+      // Prose-only error must NOT increment sameWindowRejectCount; AI dispatch increments actionE2eMs once
+      plainTextErrorWithMention = true;
+      const proseErr = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", element_index: "1" },
+        { source: "ai" }
+      );
+      assert.equal(proseErr.isError, true);
+      assert.equal(broker.actionMetrics.snapshot().sameWindowRejectCount, 0);
+      assert.equal(broker.actionMetrics.snapshot().actionE2eMs.count, 1);
+      plainTextErrorWithMention = false;
+
+      // Unproven coordinate click (screenshot captured by a different peer instance) fails with structured unproven_same_window -> increments sameWindowRejectCount
+      broker.registry.recordMeta(
+        "com.apple.TextEdit",
+        {
+          bundleId: "com.apple.TextEdit",
+          pid: process.pid,
+          windowId: 710,
+          windowTitle: "SecretDoc",
+          peerInstanceId: "stale-other-peer",
+          elementsText: "1 AXButton Submit [20,20 80x30]",
+        },
+        {
+          fromActionPeer: true,
+          includeAx: true,
+          includeScreenshot: true,
+          actionDims: { width: 800, height: 600 },
+          processToken: `${process.pid}:p02`,
+        }
+      );
+      const unpCoord = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", x: 30, y: 30 },
+        { source: "ai" }
+      );
+      assert.equal(unpCoord.isError, true);
+      assert.equal(unpCoord.reason, "unproven_same_window");
+      assert.equal(broker.actionMetrics.snapshot().sameWindowRejectCount, 1);
+      assert.equal(broker.actionMetrics.snapshot().actionE2eMs.count, 2);
+
+      // Pinned wrong snapshot -> increments staleRefsBlocked & projects into staleRefCount
+      const staleClick = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", element_index: "@s99999:1" },
+        { source: "ai" }
+      );
+      assert.equal(staleClick.isError, true);
+      assert.match(staleClick.content?.[0]?.text || "", /STALE_REF/);
+      assert.equal(broker.actionMetrics.snapshot().staleRefCount, 1);
+      assert.equal(broker.actionMetrics.snapshot().actionE2eMs.count, 3);
+      const stateViaRpc = await (
+        await fetch(`http://127.0.0.1:${broker.webAdapter.webPort}/api/state?token=p02-tok`)
+      ).json();
+      assert.equal(
+        stateViaRpc.headlessStats.actionMetricsV1.staleRefCount,
+        stateViaRpc.headlessStats.staleRefsBlocked
+      );
+      assert.equal(stateViaRpc.headlessStats.actionMetricsV1.brokerBootId, broker.brokerBootId);
+
+      // Restore matching peerInstanceId & act with single expect sample counts 1 E2E total
+      broker.registry.recordMeta(
+        "com.apple.TextEdit",
+        {
+          bundleId: "com.apple.TextEdit",
+          pid: process.pid,
+          windowId: 710,
+          windowTitle: "SecretDoc",
+          peerInstanceId: "peer-p02",
+          elementsText: '1 AXButton Title: "Submit" Frame: x=20, y=20, w=80, h=30',
+        },
+        {
+          fromActionPeer: true,
+          includeAx: true,
+          includeScreenshot: true,
+          actionDims: { width: 800, height: 600 },
+          processToken: `${process.pid}:p02`,
+        }
+      );
+      const actRes = await broker.executeToolCall(
+        "act",
+        {
+          app: "com.apple.TextEdit",
+          target: { text: "Submit", role: "AXButton" },
+          expect: { all_text: "Done", timeout_ms: 400 },
+        },
+        { source: "ai" }
+      );
+      assert.equal(actRes.isError, false, actRes.content?.[0]?.text);
+
+      // Simulate active H.264 stream on WID=710 (pure read-only matching -> liveStreamAtDispatch=1)
+      broker.previewStreamManager.desktopHelperClient = {
+        getDiagnostics: () => ({
+          available: true,
+          videoAvailable: true,
+          capabilities: { screenRecordingPreflight: true },
+        }),
+        startStream: async () => ({ streamId: 88 }),
+        stopStream: async () => {},
+        captureWindowJpeg: async () => {
+          throw new Error("live-stream dispatch check must not capture JPEG");
+        },
+      };
+      const liveGeom = broker.previewStreamManager.syncActiveGeometry({
+        pid: process.pid,
+        processToken: `${process.pid}:p02`,
+        windowId: 710,
+        windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+        previewContentRectPt: { x: 0, y: 0, width: 800, height: 600 },
+        previewPixelSize: { width: 800, height: 600 },
+        jxaTrusted: true,
+      });
+      await broker.previewStreamManager.subscribe({ viewId: "v-p02", targetKey: liveGeom.targetKey });
+
+      const liveClick = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", element_index: "1" },
+        { source: "ai" }
+      );
+      assert.equal(liveClick.isError, false);
+
+      // Same PID, DIFFERENT WID (711 vs streaming 710) must NOT count as liveStreamAtDispatch
+      broker.registry.recordMeta(
+        "com.apple.TextEdit",
+        {
+          bundleId: "com.apple.TextEdit",
+          pid: process.pid,
+          windowId: 711,
+          windowTitle: "OtherWin",
+          elementsText: "1 AXButton Submit [20,20 80x30]",
+        },
+        {
+          fromActionPeer: true,
+          includeAx: true,
+          includeScreenshot: true,
+          actionDims: { width: 800, height: 600 },
+          processToken: `${process.pid}:p02`,
+        }
+      );
+      const diffWidClick = await broker.executeToolCall(
+        "click",
+        { app: "com.apple.TextEdit", element_index: "1" },
+        { source: "ai" }
+      );
+      assert.equal(diffWidClick.isError, false);
+      await broker.previewStreamManager.unsubscribeView("v-p02");
+
+      // invoke_menu once counts 1 E2E and tracks coverage cleanly
+      broker.axBridge.invokeMenu = async () => ({ delivered: true, wid: 711 });
+      const menuRes = await broker.executeToolCall(
+        "invoke_menu",
+        { app: "com.apple.TextEdit", window_id: 711, path: ["File", "Save"] },
+        { source: "ai" }
+      );
+      assert.equal(menuRes.isError, false);
+
+      const finalSnap = broker.actionMetrics.snapshot();
+      assert.equal(finalSnap.actionE2eMs.count, 7);
+      assert.equal(finalSnap.liveStreamAtDispatch, 1);
+      assert.equal(finalSnap.firstSampleHit, 1);
+      assert.deepEqual(finalSnap.verifyBySource.act, { calls: 1, firstSampleHit: 1, unknown: 0 });
+      assert.equal(
+        finalSnap.liveStreamAtDispatch + finalSnap.noLiveStreamAtDispatch,
+        finalSnap.mutationAttempts
+      );
+      assert.equal(finalSnap.brokerBootId, broker.brokerBootId);
+
+      // HTTP /api/interact pre-queue 409 UNPROVEN_SAME_WINDOW on readOnly preview must increment sameWindowRejectCount
+      broker.previewStreamManager.syncActiveGeometry({
+        pid: process.pid,
+        processToken: `${process.pid}:p02`,
+        windowId: 711,
+        windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+        previewContentRectPt: { x: 0, y: 0, width: 800, height: 600 },
+        previewPixelSize: { width: 800, height: 600 },
+        readOnlyOverride: true,
+        readOnlyReasonOverride: "unproven_same_window",
+      });
+      const roInteractRes = await fetch(`http://127.0.0.1:${broker.webAdapter.webPort}/api/interact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Sidecar-Token": "p02-tok" },
+        body: JSON.stringify({
+          app: "com.apple.TextEdit",
+          brokerBootId: broker.brokerBootId,
+          kind: "click",
+          normX: 0.5,
+          normY: 0.5,
+        }),
+      });
+      assert.equal(roInteractRes.status, 409);
+      const roInteractBody = await roInteractRes.json();
+      assert.equal(roInteractBody.code, "UNPROVEN_SAME_WINDOW");
+      assert.equal(broker.actionMetrics.snapshot().sameWindowRejectCount, 2);
+
+      // act incomplete expect & mid-expect abort record verifyBySource.act.unknown and unknownReasons
+      broker.axBridge.observeWindow = async (opts) => ({
+        target: {
+          bundleId: "com.apple.TextEdit",
+          pid: process.pid,
+          processToken: `${process.pid}:p02`,
+          windowId: opts?.wid || 710,
+        },
+        title: "SecretDoc",
+        source: "native_ax",
+        sourceTrusted: true,
+        walk_complete: true,
+        elements_complete: false,
+        observations_truncated: false,
+        observations: [],
+        elements: [],
+        incompleteReasons: ["unrealized_content"],
+      });
+      const actIncomplete = await broker.executeToolCall(
+        "act",
+        {
+          app: "com.apple.TextEdit",
+          target: { text: "Submit", role: "AXButton" },
+          expect: { text_disappears: "Spinner" },
+          timeout_ms: 80,
+        },
+        { source: "ai" }
+      );
+      assert.equal(actIncomplete.isError, true);
+
+      const actAbortCtrl = new AbortController();
+      broker.axBridge.observeWindow = async () => {
+        actAbortCtrl.abort();
+        return null;
+      };
+      const actAborted = await broker.executeToolCall(
+        "act",
+        {
+          app: "com.apple.TextEdit",
+          target: { text: "Submit", role: "AXButton" },
+          expect: { all_text: "Done" },
+          timeout_ms: 200,
+        },
+        { source: "ai", signal: actAbortCtrl.signal }
+      );
+      assert.equal(actAborted.isError, true);
+
+      const actUnknownSnap = broker.actionMetrics.snapshot();
+      assert.deepEqual(actUnknownSnap.verifyBySource.act, { calls: 3, firstSampleHit: 1, unknown: 2 });
+      assert.equal(actUnknownSnap.unknownReasons.unrealized_content, 1);
+      assert.equal(actUnknownSnap.unknownReasons.aborted, 1);
+
+      // Missing target identity (no windowId) increments dispatchTargetUnknown cleanly without background launch
+      await broker.executeToolCall("click", { app: "com.example.NoWid", element_index: "1" }, { source: "ai" });
+      const unknownSnap = broker.actionMetrics.snapshot();
+      assert.equal(unknownSnap.dispatchTargetUnknown, 1);
+      assert.equal(
+        unknownSnap.liveStreamAtDispatch + unknownSnap.noLiveStreamAtDispatch,
+        unknownSnap.mutationAttempts
+      );
     } finally {
       await broker.close();
       rmSync(sock, { force: true });

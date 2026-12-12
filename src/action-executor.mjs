@@ -5,6 +5,7 @@ import {
   extractResultText,
   unhideAppWithoutActivating,
 } from "./background-policy.mjs";
+import { recordDispatchAttemptWithCoverage } from "./action-metrics.mjs";
 import {
   buildActionReceipt,
   extractReusableQueryTerm,
@@ -49,6 +50,10 @@ import {
   verifyEditableTextFocus,
   verifySetValueObservation,
 } from "./headless-engine.mjs";
+
+function nowMonotonicMs() {
+  return typeof performance?.now === "function" ? performance.now() : Date.now();
+}
 
 export function attachDeliveryReceipt(result, receipt) {
   if (!result || typeof result !== "object" || !receipt || typeof receipt !== "object") {
@@ -552,6 +557,7 @@ export class BackgroundActionExecutor {
     securityPromptGuard = null,
     explicitSecurityPromptGuard = undefined,
     actionMetrics = null,
+    hasLiveStreamForTarget = null,
     postActionDelayMs = 55,
     windowTransitionRetryDelayMs = 220,
   } = {}) {
@@ -579,6 +585,7 @@ export class BackgroundActionExecutor {
         ? explicitSecurityPromptGuard
         : Boolean(securityPromptGuard);
     this.actionMetrics = actionMetrics;
+    this.hasLiveStreamForTarget = hasLiveStreamForTarget;
     this.postActionDelayMs = postActionDelayMs;
     this.windowTransitionRetryDelayMs = windowTransitionRetryDelayMs;
   }
@@ -1883,7 +1890,6 @@ export class BackgroundActionExecutor {
     }
     const normalizedExplicitMethod =
       typeof modeCheck.value === "string" ? modeCheck.value.trim().toLowerCase() : "";
-    this.actionMetrics?.recordDispatchAttempt();
     const requestedRoute =
       normalizedExplicitMethod && normalizedExplicitMethod !== "auto"
         ? formatDeliveryRoute(name, normalizedExplicitMethod)
@@ -1898,6 +1904,35 @@ export class BackgroundActionExecutor {
               Number(preSnapshot?.windowId || preMeta?.windowId || 0) > 0
             ? Number(preSnapshot?.windowId || preMeta.windowId)
             : 0;
+    recordDispatchAttemptWithCoverage(this.actionMetrics, {
+      target: {
+        pid:
+          Number(
+            preMeta?.pid ||
+              windowDelivery?.pid ||
+              effectiveRouteScope?.pid ||
+              preSnapshot?.pid ||
+              0
+          ) || null,
+        processToken:
+          preMeta?.processToken ||
+          windowDelivery?.processToken ||
+          effectiveRouteScope?.processToken ||
+          preSnapshot?.processToken ||
+          null,
+        windowId:
+          Number(
+            requiredWindowId ||
+              windowDelivery?.windowId ||
+              effectiveRouteScope?.windowId ||
+              liveWindowObs?.wid ||
+              preSnapshot?.windowId ||
+              preMeta?.windowId ||
+              0
+          ) || null,
+      },
+      hasLiveStreamForTarget: this.hasLiveStreamForTarget,
+    });
     let jxaTrustedPromise = null;
     const getJxaTrusted = () => {
       if (!jxaTrustedPromise) {
@@ -2971,6 +3006,9 @@ export class BackgroundActionExecutor {
     }
 
     if (result?.isError) {
+      if (!result._sameWindowRejectRecorded && this.actionMetrics?.recordSameWindowReject(result)) {
+        result._sameWindowRejectRecorded = true;
+      }
       const isUnknown = isWriteOutcomeUnknown(result);
       if (isUnknown) {
         this.actionMetrics?.recordDispatchUnknown();
@@ -3035,7 +3073,9 @@ export class BackgroundActionExecutor {
       .trim();
 
     if (this.postActionDelayMs > 0) {
+      const tPostWait0 = nowMonotonicMs();
       await new Promise((r) => setTimeout(r, this.postActionDelayMs));
+      this.actionMetrics?.recordPostActionWait(nowMonotonicMs() - tPostWait0);
     }
 
     let readBack = null;
@@ -3045,24 +3085,40 @@ export class BackgroundActionExecutor {
         await onBeforeReadBackFn();
       }
 
-      const tRead0 = Date.now();
-      readBack = await readBackStateFn();
-      this.actionMetrics?.recordReadbackFirst(Date.now() - tRead0);
+      const tRead0 = nowMonotonicMs();
+      try {
+        readBack = await readBackStateFn();
+      } finally {
+        this.actionMetrics?.recordReadbackFirst(nowMonotonicMs() - tRead0);
+      }
       if (readBack?.isError && typeof checkAppRunningFn === "function") {
         const stillRunning = await checkAppRunningFn();
         if (stillRunning?.running) {
-          const tRetry0 = Date.now();
+          const tRetry0 = nowMonotonicMs();
           if (this.windowTransitionRetryDelayMs > 0) {
+            const tRetrySleep0 = nowMonotonicMs();
             await new Promise((r) => setTimeout(r, this.windowTransitionRetryDelayMs));
+            this.actionMetrics?.recordTransitionRetrySleep(nowMonotonicMs() - tRetrySleep0);
           }
-          readBack = await readBackStateFn();
-          this.actionMetrics?.recordTransitionRetry(Date.now() - tRetry0);
+          const tRetryRead0 = nowMonotonicMs();
+          try {
+            readBack = await readBackStateFn();
+          } finally {
+            const nowDone = nowMonotonicMs();
+            this.actionMetrics?.recordReadbackRetryRead(nowDone - tRetryRead0);
+            this.actionMetrics?.recordTransitionRetry(nowDone - tRetry0);
+          }
           if (!readBack?.isError) {
-            const retriedWid = parseSnapshotMetadata(extractResultText(readBack)).windowId || null;
+            const postRetryMeta = preAppKey ? this.registry?.getMeta(preAppKey) : null;
+            const postRetrySnap = preAppKey ? this.registry?.getLatestSnapshot(preAppKey) : null;
+            const retriedWid =
+              Number(
+                readBack?.windowId || postRetrySnap?.windowId || postRetryMeta?.windowId || 0
+              ) || null;
             if (
               retriedWid &&
               preSnapshot?.windowId &&
-              retriedWid !== preSnapshot.windowId
+              retriedWid !== Number(preSnapshot.windowId)
             ) {
               this.actionMetrics?.recordNativeDialogTransition();
             }
@@ -4096,7 +4152,10 @@ export class BackgroundActionExecutor {
       windowId,
     };
 
-    this.actionMetrics?.recordDispatchAttempt();
+    recordDispatchAttemptWithCoverage(this.actionMetrics, {
+      target,
+      hasLiveStreamForTarget: this.hasLiveStreamForTarget,
+    });
 
     const makeMenuReceipt = (dispatch, effect, code) =>
       buildActionReceipt({

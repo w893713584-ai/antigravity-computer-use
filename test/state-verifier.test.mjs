@@ -10,11 +10,16 @@ import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { SCRIPT_RUNNER_BIN_PATH } from "../src/constants.mjs";
 import {
+  ActionMetricsRegistry,
+  ACTION_METRIC_UNKNOWN_REASONS,
+} from "../src/action-metrics.mjs";
+import { TakeoverAbortedError, TakeoverController } from "../src/takeover-controller.mjs";
+import {
   evaluateObservationPredicates,
+  extractVerificationDecisionSummary,
   legacyExpectToPredicates,
   verifyWindowState,
 } from "../src/state-verifier.mjs";
-import { TakeoverController } from "../src/takeover-controller.mjs";
 
 function makeObserveWindowJxaHarness({
   trusted = true,
@@ -611,8 +616,222 @@ test("M3 CUAScriptRunner REPL app.verifyState runs in-sandbox and releases Broke
     assert.equal(parsed.status, "satisfied");
     assert.equal(parsed.target.windowId, 303);
     assert.ok(parsed.samples >= 3, `Expected at least 3 samples across transition + 2 stable, got ${parsed.samples}`);
+    const snap = broker.actionMetrics.snapshot();
+    assert.equal(snap.verifyBySource.repl.calls, 1);
+    assert.equal(snap.verifyBySource.repl.firstSampleHit, 0);
+    assert.equal(snap.verifyBySource.repl.unknown, 0);
   } finally {
     await client.close();
     await broker.close();
   }
+});
+
+test("P0-2 decision metrics: firstSampleHit, verifyBySource, unknownReasons fixed priority, unavailable obs, and no secret leak", async () => {
+  const secretNeedle = "SUPER_SECRET_PREDICATE_VALUE_991";
+  const secretTitle = "Confidential Title XYZ";
+
+  // 1. Fixed priority order in extractVerificationDecisionSummary
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      checks: [{ index: 0, status: "unknown", reason: "ax_read_error" }],
+      incompleteReasons: ["byte_limit", "node_limit", "unrealized_content"],
+    }).unknownReason,
+    "unrealized_content"
+  );
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      incompleteReasons: ["byte_limit", "node_limit"],
+    }).unknownReason,
+    "node_limit"
+  );
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      incompleteReasons: ["process_changed", "ax_read_error"],
+    }).unknownReason,
+    "ax_read_error"
+  );
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      checks: [{ index: 0, status: "unknown", reason: "window_mismatch" }],
+    }).unknownReason,
+    "target_mismatch"
+  );
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      checks: [{ index: 0, status: "unknown", reason: "process_changed" }],
+    }).unknownReason,
+    "target_mismatch"
+  );
+  assert.equal(
+    extractVerificationDecisionSummary({
+      status: "unknown",
+      checks: [{ index: 0, status: "unknown", reason: "unsupported_predicate" }],
+    }).unknownReason,
+    "other"
+  );
+
+  // 2. ActionMetricsRegistry wiring inside verifyWindowState
+  const metrics = new ActionMetricsRegistry();
+  const baseTarget = {
+    bundleId: "com.example.App",
+    pid: 310,
+    processToken: "310:1",
+    windowId: 77,
+  };
+  const completeObs = {
+    sourceTrusted: true,
+    target: baseTarget,
+    title: secretTitle,
+    walk_complete: true,
+    elements_complete: true,
+    observations_truncated: false,
+    observations: [{ kind: "text", role: "AXStaticText", text: secretNeedle }],
+    elements: [],
+    incompleteReasons: [],
+  };
+
+  // (a) Single-sample satisfied via verify_state increments firstSampleHit + verifyBySource.verify_state
+  const resFast = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+    timeoutMs: 0,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => completeObs,
+  });
+  assert.equal(resFast.status, "satisfied");
+  assert.equal(resFast.samples, 1);
+
+  // (b) 2-sample satisfied via repl does NOT increment firstSampleHit
+  let sIdx = 0;
+  let clock = 100;
+  const resTwoSamples = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: false }],
+    timeoutMs: 500,
+    pollGapsMs: [50],
+    nowFn: () => clock,
+    sleepFn: async (ms) => {
+      clock += ms;
+    },
+    source: "repl",
+    actionMetrics: metrics,
+    readObservation: async () => {
+      sIdx += 1;
+      return { ...completeObs, observations: [] };
+    },
+  });
+  assert.equal(resTwoSamples.status, "satisfied");
+  assert.equal(resTwoSamples.samples, 2);
+  assert.equal(sIdx, 2);
+
+  // (c) Unavailable null observation records coverage=unavailable & unknownReason=observation_unavailable
+  const resNull = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+    timeoutMs: 0,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => null,
+  });
+  assert.equal(resNull.status, "unknown");
+  assert.equal(resNull.checks[0].reason, "observation_unavailable");
+
+  // (d) Insufficient stable samples records unknownReason=insufficient_stable_samples
+  let clock2 = 200;
+  const resUnstable = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: false }],
+    timeoutMs: 50,
+    pollGapsMs: [80],
+    nowFn: () => clock2,
+    sleepFn: async (ms) => {
+      clock2 += ms;
+    },
+    source: "repl",
+    actionMetrics: metrics,
+    readObservation: async () => ({ ...completeObs, observations: [] }),
+  });
+  assert.equal(resUnstable.status, "unknown");
+
+  // (e) Pre-aborted verify records unknownReason=aborted
+  const ac = new AbortController();
+  ac.abort();
+  const resAborted = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+    timeoutMs: 100,
+    signal: ac.signal,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => completeObs,
+  });
+  assert.equal(resAborted.status, "unknown");
+  assert.equal(resAborted.checks[0].reason, "aborted");
+
+  // (f) Mid-read abort returning null must classify as aborted, NOT observation_unavailable / unavailable
+  const acMid = new AbortController();
+  const resMidAbort = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+    timeoutMs: 200,
+    signal: acMid.signal,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => {
+      acMid.abort();
+      return null;
+    },
+  });
+  assert.equal(resMidAbort.status, "unknown");
+  assert.equal(resMidAbort.checks[0].reason, "aborted");
+
+  // (g) Throwing TakeoverAbortedError & generic Error inside readObservation both record telemetry
+  await assert.rejects(
+    verifyWindowState({
+      expectedTarget: baseTarget,
+      predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+      timeoutMs: 100,
+      source: "repl",
+      actionMetrics: metrics,
+      readObservation: async () => {
+        throw new TakeoverAbortedError("paused mid-read", { code: "PAUSED" });
+      },
+    }),
+    /paused mid-read/
+  );
+  await assert.rejects(
+    verifyWindowState({
+      expectedTarget: baseTarget,
+      predicates: [{ kind: "text", match: "equals", text: secretNeedle, present: true }],
+      timeoutMs: 100,
+      source: "verify_state",
+      actionMetrics: metrics,
+      readObservation: async () => {
+        throw new Error("ax_ipc_boom");
+      },
+    }),
+    /ax_ipc_boom/
+  );
+
+  const snap = metrics.snapshot();
+  assert.equal(snap.firstSampleHit, 1);
+  assert.deepEqual(snap.verifyBySource.verify_state, { calls: 5, firstSampleHit: 1, unknown: 3 });
+  assert.deepEqual(snap.verifyBySource.repl, { calls: 3, firstSampleHit: 0, unknown: 2 });
+  assert.deepEqual(snap.verifyBySource.act, { calls: 0, firstSampleHit: 0, unknown: 0 });
+  assert.equal(snap.verifyOutcomeCounts.error, 1);
+  assert.equal(snap.rendererCoverageCounts.unavailable, 1);
+  assert.equal(snap.unknownReasons.observation_unavailable, 1);
+  assert.equal(snap.unknownReasons.insufficient_stable_samples, 1);
+  assert.equal(snap.unknownReasons.aborted, 3);
+  assert.equal(Object.keys(snap.unknownReasons).length, ACTION_METRIC_UNKNOWN_REASONS.length);
+
+  const json = JSON.stringify(snap);
+  assert.equal(json.includes(secretNeedle), false);
+  assert.equal(json.includes(secretTitle), false);
 });

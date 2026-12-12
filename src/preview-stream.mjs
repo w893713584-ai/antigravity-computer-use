@@ -303,6 +303,57 @@ export class PreviewStreamManager {
     return out;
   }
 
+  /**
+   * Pure read-only check whether a live, non-paused, current-generation preview stream
+   * is actively serving `(pid, processToken, windowId)` without subscribing or capturing.
+   */
+  hasLiveStreamForTarget({ pid = null, processToken = null, windowId = null } = {}) {
+    if (this.#closed) return false;
+    if (this.videoMode === "jpeg" || this.videoMode === "off") return false;
+    const pidNum = Number(pid || 0);
+    const widNum = Number(windowId || 0);
+    const token =
+      typeof processToken === "string" && processToken.trim() ? processToken.trim() : null;
+    if (!(pidNum > 0) || !(widNum > 0) || !token) return false;
+
+    const winGenEntry = this.#windowGenerations.get(widNum) || null;
+    if (winGenEntry) {
+      if (winGenEntry.pid !== pidNum) return false;
+      if (winGenEntry.processToken && winGenEntry.processToken !== token) return false;
+    }
+
+    for (const target of this.#targets.values()) {
+      if (
+        Number(target.pid || 0) !== pidNum ||
+        Number(target.windowId || 0) !== widNum ||
+        target.processToken !== token
+      ) {
+        continue;
+      }
+      if (!(Number(target.streamId || 0) > 0)) continue;
+      if (target.streamPaused) continue;
+      const latestState = target.latestStatus?.state;
+      if (latestState === "stopped" || latestState === "window_closed") continue;
+      const targetWinGen = Number(target.geometry?.windowGeneration || 0);
+      if (winGenEntry && targetWinGen > 0 && targetWinGen !== winGenEntry.gen) {
+        continue;
+      }
+      if (!target.viewIds || target.viewIds.size === 0) continue;
+      for (const vid of target.viewIds) {
+        const view = this.#views.get(vid);
+        if (
+          view &&
+          view.targetKey === target.targetKey &&
+          view.streamId === target.streamId &&
+          (view.mode === "h264" || view.mode === "probe" || view.mode === "decode_ready")
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   getViewTransportSummary(targetKey = this.#activeTargetKey) {
     if (this.videoMode === "jpeg" || this.videoMode === "off") {
       return { transport: "jpeg", reason: "video_rollback_jpeg", streamPaused: false };

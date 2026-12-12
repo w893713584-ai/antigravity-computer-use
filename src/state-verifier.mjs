@@ -1,4 +1,9 @@
-import { evaluateWindowObservationCompleteness } from "./app-snapshot-registry.mjs";
+import { ACTION_METRIC_UNKNOWN_REASONS } from "./action-metrics.mjs";
+import {
+  OBSERVATION_INCOMPLETE_REASONS,
+  evaluateWindowObservationCompleteness,
+} from "./app-snapshot-registry.mjs";
+import { isTakeoverAbortedError } from "./takeover-controller.mjs";
 
 export const MAX_VERIFIER_PREDICATES = 8;
 export const MAX_ANY_TEXT_TERMS = 8;
@@ -445,6 +450,120 @@ function toPublicResult(status, target, samples, checks) {
   };
 }
 
+const OBSERVATION_REASON_SET = new Set(OBSERVATION_INCOMPLETE_REASONS);
+
+const UNKNOWN_REASON_ALIAS = Object.freeze({
+  unrealized_content: "unrealized_content",
+  node_limit: "node_limit",
+  time_limit: "time_limit",
+  row_limit: "row_limit",
+  byte_limit: "byte_limit",
+  ax_read_error: "ax_read_error",
+  untrusted_source: "untrusted_source",
+  ax_untrusted: "untrusted_source",
+  target_mismatch: "target_mismatch",
+  window_mismatch: "target_mismatch",
+  process_changed: "target_mismatch",
+  insufficient_stable_samples: "insufficient_stable_samples",
+  observation_unavailable: "observation_unavailable",
+  no_samples: "observation_unavailable",
+  observations_missing: "observation_unavailable",
+  aborted: "aborted",
+  cancelled: "aborted",
+  paused: "aborted",
+});
+
+/**
+ * Extract low-cardinality decision metadata (`unknownReason`, `verifyReason`, whitelist
+ * `incompleteReasons`, and bounded sanitized `checks`) for telemetry and P1 fail payloads.
+ */
+export function extractVerificationDecisionSummary({
+  status = "unknown",
+  checks = [],
+  incompleteReasons = [],
+  aborted = false,
+} = {}) {
+  const sanitizedChecks = Array.isArray(checks)
+    ? checks
+        .filter((c) => c && typeof c === "object")
+        .slice(0, MAX_VERIFIER_PREDICATES)
+        .map((c, idx) => ({
+          index: Number.isInteger(Number(c.index)) ? Number(c.index) : idx,
+          status:
+            c.status === "satisfied" || c.status === "unsatisfied" || c.status === "unknown"
+              ? c.status
+              : "unknown",
+          ...(typeof c.reason === "string" && c.reason.trim()
+            ? { reason: c.reason.trim().slice(0, 64) }
+            : {}),
+        }))
+    : [];
+
+  const cleanIncomplete = [];
+  const seenIncomplete = new Set();
+  const addIncomplete = (raw) => {
+    const key = typeof raw === "string" ? raw.trim() : "";
+    if (OBSERVATION_REASON_SET.has(key) && !seenIncomplete.has(key)) {
+      seenIncomplete.add(key);
+      cleanIncomplete.push(key);
+    }
+  };
+  for (const r of Array.isArray(incompleteReasons) ? incompleteReasons : []) {
+    addIncomplete(r);
+  }
+  for (const c of sanitizedChecks) {
+    if (c.reason) addIncomplete(c.reason);
+  }
+
+  let unknownReason = null;
+  if (status === "unknown") {
+    const mappedReasons = new Set();
+    const mapReason = (raw) => {
+      const key = typeof raw === "string" ? raw.trim() : "";
+      if (!key) return;
+      mappedReasons.add(UNKNOWN_REASON_ALIAS[key] || "other");
+    };
+    for (const c of sanitizedChecks) {
+      if (c.status === "unknown" && c.reason) {
+        mapReason(c.reason);
+      }
+    }
+    for (const r of cleanIncomplete) {
+      mapReason(r);
+    }
+    if (aborted) {
+      mappedReasons.add("aborted");
+    }
+    unknownReason =
+      mappedReasons.size === 0
+        ? "other"
+        : ACTION_METRIC_UNKNOWN_REASONS.find((candidate) => mappedReasons.has(candidate)) || "other";
+  }
+
+  let verifyReason = null;
+  if (status === "unsatisfied") {
+    verifyReason = "predicate_unsatisfied";
+  } else if (status === "unknown") {
+    if (unknownReason === "target_mismatch") {
+      verifyReason = "target_mismatch";
+    } else if (unknownReason === "insufficient_stable_samples") {
+      verifyReason = "insufficient_stable_samples";
+    } else if (unknownReason === "observation_unavailable") {
+      verifyReason = "observation_unavailable";
+    } else {
+      verifyReason = "incomplete_observation";
+    }
+  }
+
+  return {
+    status,
+    unknownReason,
+    verifyReason,
+    incompleteReasons: cleanIncomplete,
+    checks: sanitizedChecks,
+  };
+}
+
 /**
  * Shared budgeted verification loop:
  * - Each iteration calls `readObservation({ remainingBudgetMs, signal })` once and evaluates all
@@ -465,10 +584,11 @@ export async function verifyWindowState({
   sleepFn = defaultSleep,
   pollGapsMs = [60, 120, 220, 350],
   actionMetrics = null,
+  source = null,
 } = {}) {
   const startAt = nowFn();
   if (typeof readObservation !== "function") {
-    actionMetrics?.recordVerify({ durationMs: 0, samples: 0, status: "invalid_args" });
+    actionMetrics?.recordVerify({ durationMs: 0, samples: 0, status: "invalid_args", source });
     throw createInvalidArgsError("readObservation callback is required.");
   }
   let validated;
@@ -485,6 +605,7 @@ export async function verifyWindowState({
       durationMs: Math.max(0, nowFn() - startAt),
       samples: 0,
       status: err?.code === "INVALID_ARGS" ? "invalid_args" : "error",
+      source,
     });
     throw err;
   }
@@ -494,11 +615,22 @@ export async function verifyWindowState({
   let consecutiveSatisfied = 0;
   let lastEval = null;
   let pollIdx = 0;
-  const finishVerify = (status, target, checks) => {
+  const finishVerify = (status, target, checks, summaryMeta = {}) => {
+    const summary =
+      status === "unknown"
+        ? extractVerificationDecisionSummary({
+            status: "unknown",
+            checks,
+            incompleteReasons: summaryMeta.incompleteReasons || [],
+            aborted: Boolean(summaryMeta.aborted),
+          })
+        : null;
     actionMetrics?.recordVerify({
       durationMs: Math.max(0, nowFn() - startAt),
       samples,
       status,
+      source,
+      unknownReason: summary?.unknownReason || null,
     });
     return toPublicResult(status, target, samples, checks);
   };
@@ -507,25 +639,66 @@ export async function verifyWindowState({
     if (signal?.aborted) break;
 
     const remainingBefore = validated.timeoutMs === 0 ? 450 : Math.max(40, deadlineAt - nowFn());
-    const rawObs = await readObservation({
-      remainingBudgetMs: remainingBefore,
-      signal,
-    });
+    let rawObs;
+    try {
+      rawObs = await readObservation({
+        remainingBudgetMs: remainingBefore,
+        signal,
+      });
+    } catch (err) {
+      const abortedErr = Boolean(signal?.aborted || isTakeoverAbortedError(err));
+      actionMetrics?.recordVerify({
+        durationMs: Math.max(0, nowFn() - startAt),
+        samples,
+        status: abortedErr ? "unknown" : "error",
+        source,
+        unknownReason: abortedErr ? "aborted" : null,
+      });
+      throw err;
+    }
     samples += 1;
 
-    const evalOut = evaluateObservationPredicates(rawObs, validated.predicates, {
-      expectedTarget: validated.expectedTarget,
-    });
-    actionMetrics?.recordRendererCoverage(evalOut.observation);
-    lastEval = evalOut;
-
-    if (evalOut.status === "satisfied") {
-      consecutiveSatisfied += 1;
-      if (consecutiveSatisfied >= validated.stableSamples) {
-        return finishVerify("satisfied", evalOut.target, evalOut.checks);
+    const isUnavailableObs =
+      !rawObs ||
+      typeof rawObs !== "object" ||
+      (rawObs.ok === false &&
+        rawObs.sourceTrusted !== false &&
+        !(Array.isArray(rawObs.incompleteReasons) && rawObs.incompleteReasons.length > 0) &&
+        !Array.isArray(rawObs.observations));
+    if (isUnavailableObs) {
+      const wasAborted = Boolean(signal?.aborted);
+      if (!wasAborted) {
+        actionMetrics?.recordRendererCoverage("unavailable");
+      }
+      consecutiveSatisfied = 0;
+      lastEval = {
+        status: "unknown",
+        target: validated.expectedTarget || null,
+        observation: { incompleteReasons: [] },
+        checks: validated.predicates.map((_p, index) => ({
+          index,
+          status: "unknown",
+          reason: wasAborted ? "aborted" : "observation_unavailable",
+        })),
+      };
+      if (wasAborted) {
+        break;
       }
     } else {
-      consecutiveSatisfied = 0;
+      const evalOut = evaluateObservationPredicates(rawObs, validated.predicates, {
+        expectedTarget: validated.expectedTarget,
+      });
+      actionMetrics?.recordRendererCoverage(evalOut.observation);
+      lastEval = evalOut;
+
+      if (evalOut.status === "satisfied") {
+        consecutiveSatisfied += 1;
+        if (consecutiveSatisfied >= validated.stableSamples) {
+          return finishVerify("satisfied", evalOut.target, evalOut.checks);
+        }
+      } else {
+        consecutiveSatisfied = 0;
+      }
     }
 
     if (validated.timeoutMs === 0 || signal?.aborted) {
@@ -546,12 +719,13 @@ export async function verifyWindowState({
   }
 
   if (!lastEval) {
+    const aborted = Boolean(signal?.aborted);
     const emptyChecks = validated.predicates.map((_p, index) => ({
       index,
       status: "unknown",
-      reason: signal?.aborted ? "aborted" : "no_samples",
+      reason: aborted ? "aborted" : "no_samples",
     }));
-    return finishVerify("unknown", validated.expectedTarget || null, emptyChecks);
+    return finishVerify("unknown", validated.expectedTarget || null, emptyChecks, { aborted });
   }
 
   if (lastEval.status === "unsatisfied") {
@@ -567,5 +741,8 @@ export async function verifyWindowState({
     return finishVerify("unknown", lastEval.target, unstableChecks);
   }
 
-  return finishVerify("unknown", lastEval.target, lastEval.checks);
+  return finishVerify("unknown", lastEval.target, lastEval.checks, {
+    incompleteReasons: lastEval.observation?.incompleteReasons || [],
+    aborted: Boolean(signal?.aborted),
+  });
 }

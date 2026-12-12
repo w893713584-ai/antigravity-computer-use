@@ -1759,3 +1759,173 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
     assert.ok(["ready", "state", "frame"].includes(m.phase));
   }
 });
+
+test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only PreviewStreamManager live-stream matching", async () => {
+  const { ActionMetricsRegistry, ACTION_METRIC_UNKNOWN_REASONS } = await import(
+    "../src/action-metrics.mjs"
+  );
+
+  // 1. Snapshot deep immutability & backward compatibility
+  let fakeStaleCount = 2;
+  const metrics = new ActionMetricsRegistry({
+    brokerBootId: "boot-p02-1",
+    getStaleRefCount: () => fakeStaleCount,
+  });
+  metrics.recordDispatchAttempt({ targetKnown: true, hasLiveStream: true });
+  metrics.recordDispatchAttempt({ targetKnown: false, hasLiveStream: false });
+  metrics.recordPostActionWait(12);
+  metrics.recordTransitionRetrySleep(40);
+  metrics.recordReadbackRetryRead(15);
+  metrics.recordActionE2e(85);
+  metrics.recordSameWindowReject({ code: "UNPROVEN_SAME_WINDOW" });
+  metrics.recordVerify({
+    durationMs: 18,
+    samples: 1,
+    status: "satisfied",
+    source: "repl",
+  });
+  metrics.recordVerify({
+    durationMs: 30,
+    samples: 2,
+    status: "unknown",
+    source: "act",
+    unknownReason: "unrealized_content",
+  });
+
+  const snap1 = metrics.snapshot();
+  assert.equal(snap1.brokerBootId, "boot-p02-1");
+  assert.equal(snap1.mutationAttempts, 2);
+  assert.equal(snap1.liveStreamAtDispatch, 1);
+  assert.equal(snap1.noLiveStreamAtDispatch, 1);
+  assert.equal(snap1.dispatchTargetUnknown, 1);
+  assert.equal(snap1.liveStreamAtDispatch + snap1.noLiveStreamAtDispatch, snap1.mutationAttempts);
+  assert.equal(snap1.postActionWaitMs.count, 1);
+  assert.equal(snap1.transitionRetrySleepMs.count, 1);
+  assert.equal(snap1.readbackRetryReadMs.count, 1);
+  assert.equal(snap1.actionE2eMs.count, 1);
+  assert.equal(snap1.firstSampleHit, 1);
+  assert.deepEqual(snap1.verifyBySource.repl, { calls: 1, firstSampleHit: 1, unknown: 0 });
+  assert.deepEqual(snap1.verifyBySource.act, { calls: 1, firstSampleHit: 0, unknown: 1 });
+  assert.deepEqual(snap1.verifyBySource.verify_state, { calls: 0, firstSampleHit: 0, unknown: 0 });
+  assert.equal(snap1.unknownReasons.unrealized_content, 1);
+  assert.equal(Object.keys(snap1.unknownReasons).length, ACTION_METRIC_UNKNOWN_REASONS.length);
+  assert.equal(snap1.sameWindowRejectCount, 1);
+  assert.equal(snap1.staleRefCount, 2);
+
+  // Mutate every returned container and verify next snapshot is unaffected
+  snap1.postActionWaitMs.counts[0] = 999;
+  snap1.verifyBySource.repl.calls = 999;
+  snap1.unknownReasons.unrealized_content = 999;
+  snap1.verifyOutcomeCounts.satisfied = 999;
+  fakeStaleCount = 5;
+  const snap2 = metrics.snapshot();
+  assert.equal(snap2.postActionWaitMs.counts[0], 0);
+  assert.equal(snap2.verifyBySource.repl.calls, 1);
+  assert.equal(snap2.unknownReasons.unrealized_content, 1);
+  assert.equal(snap2.verifyOutcomeCounts.satisfied, 1);
+  assert.equal(snap2.staleRefCount, 5);
+
+  // 2. PreviewStreamManager.hasLiveStreamForTarget pure read-only coverage rules
+  let startStreamCalls = 0;
+  let jpegCaptureCalls = 0;
+  const mgr = new PreviewStreamManager({
+    brokerBootId: "boot-live-cov",
+    desktopHelperClient: {
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: true,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      startStream: async () => {
+        startStreamCalls += 1;
+        return { streamId: startStreamCalls };
+      },
+      stopStream: async () => {},
+      captureWindowJpeg: async () => {
+        jpegCaptureCalls += 1;
+        return null;
+      },
+    },
+    wsHub: {
+      issueTicket: ({ viewId, targetKey, streamId }) => `${viewId}:${targetKey}:${streamId}`,
+      disconnectSubscriber() {},
+      markDecodeReady() {},
+      markAwaitIdr() {},
+      sendPacket() {},
+      getSubscribersForTarget: () => [],
+    },
+  });
+
+  const g1 = mgr.syncActiveGeometry({
+    pid: 4100,
+    processToken: "4100:t1",
+    windowId: 801,
+    windowBoundsPt: { x: 10, y: 10, width: 600, height: 400 },
+    previewContentRectPt: { x: 0, y: 0, width: 600, height: 400 },
+    previewPixelSize: { width: 600, height: 400 },
+    jxaTrusted: true,
+  });
+  // Before subscribing, no live stream exists
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+  assert.equal(startStreamCalls, 0);
+  assert.equal(jpegCaptureCalls, 0);
+
+  const sub = await mgr.subscribe({ viewId: "view-cov", targetKey: g1.targetKey });
+  assert.equal(sub.mode, "probe");
+  assert.equal(startStreamCalls, 1);
+
+  // Pure read-only match for exact (pid, processToken, windowId)
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    true
+  );
+  // Same PID, different WID -> false
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 802 }),
+    false
+  );
+  // Different processToken -> false
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t2", windowId: 801 }),
+    false
+  );
+  // Paused stream -> false; unpaused -> true
+  mgr.setTargetStreamPaused(g1.targetKey, true, "minimized");
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+  mgr.setTargetStreamPaused(g1.targetKey, false);
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    true
+  );
+
+  // Generation change (new pid reuses windowId 801) invalidates prior target generation
+  mgr.syncActiveGeometry({
+    pid: 4200,
+    processToken: "4200:t1",
+    windowId: 801,
+    windowBoundsPt: { x: 20, y: 20, width: 600, height: 400 },
+    previewContentRectPt: { x: 0, y: 0, width: 600, height: 400 },
+    previewPixelSize: { width: 600, height: 400 },
+    jxaTrusted: true,
+  });
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+
+  // Unsubscribe moves target to JPEG/warm-hold without active viewer -> false
+  await mgr.unsubscribeView("view-cov");
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+  assert.equal(startStreamCalls, 1, "hasLiveStreamForTarget must never start streams");
+  assert.equal(jpegCaptureCalls, 0, "hasLiveStreamForTarget must never capture JPEGs");
+  await mgr.closeAll();
+});

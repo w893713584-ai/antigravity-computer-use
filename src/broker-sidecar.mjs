@@ -220,7 +220,16 @@ export class ComputerUseBrokerServer {
     this.openPermissionSettingsFn = openPermissionSettingsFn;
     this.replManager = replManager;
     this.reclaimStaleOwner = Boolean(reclaimStaleOwner);
-    this.actionMetrics = actionMetrics || new ActionMetricsRegistry();
+    this.actionMetrics =
+      actionMetrics ||
+      new ActionMetricsRegistry({
+        brokerBootId: this.brokerBootId,
+        getStaleRefCount: () => this.state?.headlessStats?.staleRefsBlocked || 0,
+      });
+    this.actionMetrics.bindRuntime?.({
+      brokerBootId: this.brokerBootId,
+      getStaleRefCount: () => this.state?.headlessStats?.staleRefsBlocked || 0,
+    });
 
     this.takeoverController =
       takeoverController ||
@@ -617,6 +626,8 @@ export class ComputerUseBrokerServer {
       securityPromptGuard: this.securityPromptGuard,
       explicitSecurityPromptGuard: this.#explicitSecurityPromptGuard,
       actionMetrics: this.actionMetrics,
+      hasLiveStreamForTarget: (target) =>
+        Boolean(this.previewStreamManager?.hasLiveStreamForTarget?.(target)),
     });
 
     this.actExecutor = new AtomicActExecutor({
@@ -626,6 +637,8 @@ export class ComputerUseBrokerServer {
       actionExecutor: this.actionExecutor,
       takeoverController: this.takeoverController,
       actionMetrics: this.actionMetrics,
+      hasLiveStreamForTarget: (target) =>
+        Boolean(this.previewStreamManager?.hasLiveStreamForTarget?.(target)),
       getRunningAppIdentityFn: () => this.runningAppIdentityFn,
       isBrokerPaused: () => this.state.paused,
       checkAppRunning: (peer, appQuery) => this.#checkAppRunning(peer, appQuery),
@@ -2578,6 +2591,22 @@ export class ComputerUseBrokerServer {
   async executeToolCall(name, args = {}, options = {}) {
     const source = options?.source || "ai";
     const isAiSource = source === "ai" || source === "ai-repl";
+    const shouldRecordActionE2e =
+      source !== "ui" &&
+      ![
+        "list_apps",
+        "get_app_state",
+        "query",
+        "verify_state",
+        "find_text",
+        "get_frontmost_app",
+      ].includes(name);
+    const tActionE2e0 =
+      shouldRecordActionE2e && typeof performance?.now === "function"
+        ? performance.now()
+        : shouldRecordActionE2e
+          ? Date.now()
+          : 0;
     const isStrictReadOnly = isStrictlyReadOnlyToolCall(name, args);
     const isExplicitLaunchRead =
       (name === "get_app_state" || name === "query") && args?.allow_launch === true;
@@ -2586,51 +2615,59 @@ export class ComputerUseBrokerServer {
     const allowReadWhenPaused = !isHardMutating;
     let operation = null;
 
-    if (options?.parentOperation) {
-      operation = options.parentOperation;
-      try {
-        this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
-      } catch (err) {
-        if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err, operation);
+    try {
+      if (options?.parentOperation) {
+        operation = options.parentOperation;
+        try {
+          this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
+        } catch (err) {
+          if (isTakeoverAbortedError(err)) {
+            return this.#buildOperationAbortedResult(name, err, operation);
+          }
+          throw err;
         }
-        throw err;
+      } else {
+        try {
+          operation = this.takeoverController.admit({
+            name,
+            isAi: isAiSource,
+            isMutating: !isStrictReadOnly,
+            allowReadWhenPaused,
+            signal: options?.signal || null,
+          });
+          if (source === "ai-repl" || options?.isRepl) {
+            operation.isRepl = true;
+          }
+        } catch (err) {
+          if (isTakeoverAbortedError(err)) {
+            return this.#buildOperationAbortedResult(name, err, operation);
+          }
+          throw err;
+        }
       }
-    } else {
-      try {
-        operation = this.takeoverController.admit({
-          name,
-          isAi: isAiSource,
-          isMutating: !isStrictReadOnly,
-          allowReadWhenPaused,
-          signal: options?.signal || null,
-        });
-        if (source === "ai-repl" || options?.isRepl) {
-          operation.isRepl = true;
+
+      return await this.#runSerializedAction(async () => {
+        try {
+          this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
+          return await this.#executeToolCallUnlocked(name, args, { ...options, operation });
+        } catch (err) {
+          if (isTakeoverAbortedError(err)) {
+            return this.#buildOperationAbortedResult(name, err, operation);
+          }
+          throw err;
+        } finally {
+          if (!options?.parentOperation) {
+            this.takeoverController.clearOperation(operation);
+          }
         }
-      } catch (err) {
-        if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err, operation);
-        }
-        throw err;
+      });
+    } finally {
+      if (shouldRecordActionE2e) {
+        const nowDone =
+          typeof performance?.now === "function" ? performance.now() : Date.now();
+        this.actionMetrics.recordActionE2e(Math.max(0, nowDone - tActionE2e0));
       }
     }
-
-    return this.#runSerializedAction(async () => {
-      try {
-        this.takeoverController.assertMayDispatch(operation, { isRead: !isHardMutating });
-        return await this.#executeToolCallUnlocked(name, args, { ...options, operation });
-      } catch (err) {
-        if (isTakeoverAbortedError(err)) {
-          return this.#buildOperationAbortedResult(name, err, operation);
-        }
-        throw err;
-      } finally {
-        if (!options?.parentOperation) {
-          this.takeoverController.clearOperation(operation);
-        }
-      }
-    });
   }
 
   async #executeToolCallUnlocked(
@@ -4228,10 +4265,14 @@ export class ComputerUseBrokerServer {
         : null
       : this.previewStreamManager.getActiveGeometry();
     if (data.frameRef) {
-      return this.#validateInteractiveFrameRef(data.frameRef, curGeom, null, { scopeRec });
+      const refRes = this.#validateInteractiveFrameRef(data.frameRef, curGeom, null, { scopeRec });
+      if (!refRes.ok) {
+        this.actionMetrics.recordSameWindowReject(refRes);
+      }
+      return refRes;
     }
     if (viewState.pinnedWindowId > 0 || curGeom?.readOnly) {
-      return {
+      const rejRes = {
         ok: false,
         statusCode: 409,
         code: curGeom?.readOnly ? "UNPROVEN_SAME_WINDOW" : "STALE_VIEW",
@@ -4239,6 +4280,8 @@ export class ComputerUseBrokerServer {
           ? "当前窗口处于只读保护状态（尚未证明同窗任意点派发能力）"
           : "显式指定窗口的交互必须携带当前 frameRef",
       };
+      this.actionMetrics.recordSameWindowReject(rejRes);
+      return rejRes;
     }
     return { ok: true };
   }
@@ -4415,6 +4458,7 @@ export class ComputerUseBrokerServer {
       if (data.frameRef) {
         const val = this.#validateInteractiveFrameRef(data.frameRef, curGeom, liveWin, { scopeRec });
         if (!val.ok) {
+          this.actionMetrics.recordSameWindowReject(val);
           await this.#refreshActivePreviewGeometry({
             app,
             allowHelperQuery: false,
@@ -4431,6 +4475,9 @@ export class ComputerUseBrokerServer {
         }
         validatedGeom = curGeom;
       } else if (!curGeom || curGeom.readOnly || viewState.pinnedWindowId > 0) {
+        if (curGeom?.readOnly) {
+          this.actionMetrics.recordSameWindowReject(true);
+        }
         return {
           ok: false,
           statusCode: 409,
@@ -4588,6 +4635,7 @@ export class ComputerUseBrokerServer {
                 (activeGeom.targetKey && geomForPixel.targetKey !== activeGeom.targetKey) ||
                 !boundsStillMatch
               ) {
+                this.actionMetrics.recordSameWindowReject(true);
                 return {
                   ok: false,
                   statusCode: 409,
@@ -4600,6 +4648,7 @@ export class ComputerUseBrokerServer {
             }
             const px = mapToActionPixel(winPt, geomForPixel);
             if (!px) {
+              this.actionMetrics.recordSameWindowReject(true);
               return {
                 ok: false,
                 statusCode: 409,
@@ -4641,6 +4690,7 @@ export class ComputerUseBrokerServer {
             );
             return formatUiCallResult(callRes, true);
           }
+          this.actionMetrics.recordSameWindowReject(true);
           return {
             ok: false,
             statusCode: 409,

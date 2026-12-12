@@ -774,6 +774,7 @@ export class StrictReplSessionManager {
             stableSamples: args.stableSamples,
             signal: operation.signal,
             actionMetrics: this.#broker?.actionMetrics || null,
+            source: "repl",
             readObservation: ({ remainingBudgetMs, signal: obsSignal }) =>
               this.#broker.sampleWindowObservation({
                 app: handle.app,
