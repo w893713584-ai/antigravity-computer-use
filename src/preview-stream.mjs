@@ -454,18 +454,44 @@ export class PreviewStreamManager {
     }
   }
 
+  #clearWarmHoldTimer(target) {
+    if (target?.warmHoldTimer) {
+      clearTimeout(target.warmHoldTimer);
+      target.warmHoldTimer = null;
+    }
+  }
+
+  #scheduleWarmHoldIfIdle(target) {
+    if (
+      this.#closed ||
+      !target ||
+      this.#targets.get(target.targetKey) !== target ||
+      target.viewIds.size > 0 ||
+      !(target.streamId > 0) ||
+      target.warmHoldTimer
+    ) {
+      return;
+    }
+    target.warmHoldTimer = setTimeout(() => {
+      target.warmHoldTimer = null;
+      if (
+        this.#closed ||
+        this.#targets.get(target.targetKey) !== target ||
+        target.viewIds.size > 0
+      ) {
+        return;
+      }
+      void this.stopTargetStream(target.targetKey, "warm_hold_expired");
+    }, this.warmHoldMs);
+    target.warmHoldTimer.unref?.();
+  }
+
   #detachViewFromTarget(view, { subscriptionId = view.subscriptionId || undefined } = {}) {
     if (!view.targetKey) return;
     const prevTarget = this.#targets.get(view.targetKey);
     if (prevTarget) {
       prevTarget.viewIds.delete(view.viewId);
-      if (prevTarget.viewIds.size === 0 && prevTarget.streamId && !prevTarget.warmHoldTimer) {
-        prevTarget.warmHoldTimer = setTimeout(() => {
-          prevTarget.warmHoldTimer = null;
-          void this.stopTargetStream(prevTarget.targetKey, "warm_hold_expired");
-        }, this.warmHoldMs);
-        prevTarget.warmHoldTimer.unref?.();
-      }
+      this.#scheduleWarmHoldIfIdle(prevTarget);
     }
     this.wsHub?.revokeTicketsForView?.(view.viewId, { subscriptionId });
     this.wsHub?.disconnectSubscriber(view.viewId, "view_rebound", { subscriptionId });
@@ -576,41 +602,54 @@ export class PreviewStreamManager {
         // Reclaim an idle warm-hold target before rejecting a new active viewer.
         let evictedKey = null;
         for (const [candKey, cand] of this.#targets) {
-          if (cand.viewIds.size === 0) {
+          if (cand.viewIds.size === 0 && !cand.startingPromise) {
             evictedKey = candKey;
             break;
           }
         }
         if (evictedKey) {
           await this.stopTargetStream(evictedKey, "evicted_for_new_target");
+          if (
+            this.#closed ||
+            this.#views.get(cleanViewId) !== view ||
+            view.subscriptionId !== subId
+          ) {
+            return {
+              mode: "jpeg",
+              viewId: cleanViewId,
+              targetKey: effectiveKey || null,
+              reason: "subscription_superseded",
+              brokerBootId: this.brokerBootId,
+            };
+          }
+          target = this.#targets.get(effectiveKey);
         } else {
           return makeFallback("max_streams_reached", false);
         }
       }
-      target = {
-        targetKey: effectiveKey,
-        pid: geom.pid,
-        processToken: geom.processToken,
-        windowId: geom.windowId,
-        geometry: geom,
-        geometryRev: geom.geometryRev,
-        streamId: null,
-        generation: 0,
-        latestConfigPacket: null,
-        latestStatus: null,
-        streamPaused: false,
-        streamPausedReason: null,
-        viewIds: new Set(),
-        warmHoldTimer: null,
-        startingPromise: null,
-      };
-      this.#targets.set(effectiveKey, target);
+      if (!target) {
+        target = {
+          targetKey: effectiveKey,
+          pid: geom.pid,
+          processToken: geom.processToken,
+          windowId: geom.windowId,
+          geometry: geom,
+          geometryRev: geom.geometryRev,
+          streamId: null,
+          generation: 0,
+          latestConfigPacket: null,
+          latestStatus: null,
+          streamPaused: false,
+          streamPausedReason: null,
+          viewIds: new Set(),
+          warmHoldTimer: null,
+          startingPromise: null,
+        };
+        this.#targets.set(effectiveKey, target);
+      }
     }
 
-    if (target.warmHoldTimer) {
-      clearTimeout(target.warmHoldTimer);
-      target.warmHoldTimer = null;
-    }
+    this.#clearWarmHoldTimer(target);
 
     if (!target.streamId) {
       if (!target.startingPromise) {
@@ -650,19 +689,7 @@ export class PreviewStreamManager {
       this.#targets.get(effectiveKey) !== target ||
       !(target.streamId > 0)
     ) {
-      if (
-        !this.#closed &&
-        this.#targets.get(effectiveKey) === target &&
-        target.viewIds.size === 0 &&
-        target.streamId &&
-        !target.warmHoldTimer
-      ) {
-        target.warmHoldTimer = setTimeout(() => {
-          target.warmHoldTimer = null;
-          void this.stopTargetStream(effectiveKey, "warm_hold_expired");
-        }, this.warmHoldMs);
-        target.warmHoldTimer.unref?.();
-      }
+      this.#scheduleWarmHoldIfIdle(target);
       return {
         mode: "jpeg",
         viewId: cleanViewId,
@@ -679,6 +706,7 @@ export class PreviewStreamManager {
       });
     }
 
+    this.#clearWarmHoldTimer(target);
     this.#clearViewTimers(view);
     view.targetKey = effectiveKey;
     view.mode = "probe";
@@ -960,13 +988,7 @@ export class PreviewStreamManager {
       const target = this.#targets.get(view.targetKey);
       if (target) {
         target.viewIds.delete(view.viewId);
-        if (target.viewIds.size === 0 && target.streamId && !target.warmHoldTimer) {
-          target.warmHoldTimer = setTimeout(() => {
-            target.warmHoldTimer = null;
-            void this.stopTargetStream(target.targetKey, "warm_hold_expired");
-          }, this.warmHoldMs);
-          target.warmHoldTimer.unref?.();
-        }
+        this.#scheduleWarmHoldIfIdle(target);
       }
     }
     view.streamId = null;
@@ -1185,10 +1207,7 @@ export class PreviewStreamManager {
     const target = this.#targets.get(targetKey);
     if (!target) return false;
     this.#targets.delete(targetKey);
-    if (target.warmHoldTimer) {
-      clearTimeout(target.warmHoldTimer);
-      target.warmHoldTimer = null;
-    }
+    this.#clearWarmHoldTimer(target);
     for (const vid of Array.from(target.viewIds)) {
       const view = this.#views.get(vid);
       if (view) {

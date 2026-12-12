@@ -2173,6 +2173,7 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
   const deferredStarts = new Map();
   let nextStreamId = 10;
   let warmStops = 0;
+  const stoppedStreamIds = [];
   const raceMgr = new PreviewStreamManager({
     brokerBootId: "boot-race",
     warmHoldMs: 40,
@@ -2193,8 +2194,9 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
           }
           resolve({ streamId: nextStreamId++ });
         }),
-      stopStream: async () => {
+      stopStream: async (id) => {
         warmStops += 1;
+        stoppedStreamIds.push(id);
       },
       captureWindowJpeg: async () => null,
     },
@@ -2315,6 +2317,44 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
   const rejectResult = await subRejectA2;
   assert.equal(rejectResult.reason, "helper_boom");
   assert.equal(raceMgr.getViewDiagnostics()["v-race2"]?.mode, "h264");
+
+  // Same-target shared startingPromise: A unsubscribes and B attaches before startup resolves;
+  // A's superseded continuation must NOT schedule a warm-hold cleanup that kills B's stream.
+  const gShared = raceMgr.syncActiveGeometry({
+    pid: 5400,
+    processToken: "5400:t1",
+    windowId: 904,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  deferredStarts.set(gShared.targetKey, { deferred: true });
+  const sharedSubA = raceMgr.subscribe({
+    viewId: "v-shared-A",
+    targetKey: gShared.targetKey,
+    scopeId: "paseo:A",
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(await raceMgr.unsubscribeView("v-shared-A", { scopeId: "paseo:A" }), true);
+
+  const sharedSubB = raceMgr.subscribe({
+    viewId: "v-shared-B",
+    targetKey: gShared.targetKey,
+    scopeId: "paseo:B",
+  });
+  deferredStarts.get(gShared.targetKey).resolve({ streamId: 777 });
+  const [sharedResA, sharedResB] = await Promise.all([sharedSubA, sharedSubB]);
+  assert.equal(sharedResA.reason, "subscription_superseded");
+  assert.equal(sharedResB.mode, "probe");
+  assert.equal(sharedResB.streamId, 777);
+  await feedH264Rendered(raceMgr, "v-shared-B", "paseo:B", 777, gShared);
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(stoppedStreamIds.includes(777), false);
+  assert.equal(raceMgr.getViewDiagnostics()["v-shared-B"]?.mode, "h264");
+  assert.equal(
+    raceMgr.hasLiveStreamForTarget({ pid: 5400, processToken: "5400:t1", windowId: 904 }),
+    true
+  );
+
   await raceMgr.closeAll();
 
   // 2. Real VideoWebSocketHub revokes unused tickets on unsubscribe and ignores stale subscriptionId callbacks
