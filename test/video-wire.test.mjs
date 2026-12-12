@@ -1678,7 +1678,16 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
       }
     },
     EventSource: class FakeEventSource {
-      addEventListener() {}
+      constructor() {
+        this.listeners = new Map();
+        htmlBox.__latestEs = this;
+      }
+      addEventListener(type, fn) {
+        this.listeners.set(type, fn);
+      }
+      emit(type, payload) {
+        this.listeners.get(type)?.({ data: JSON.stringify(payload) });
+      }
       close() {}
     },
     fetch: async (url) => {
@@ -1747,13 +1756,51 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
     codedHeight: 300,
   });
   assert.equal(
-    postedMessages.some((m) => m.phase === "frame" && m.transport === "h264"),
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "h264" && m.targetGeneration === 1),
     true
+  );
+
+  // Switch active target via SSE -> targetGeneration strictly increments with zero metadata leak
+  htmlBox.__latestEs?.emit("state", {
+    brokerBootId: "boot-ui",
+    scopeId: "paseo:ui-1",
+    activeApp: "com.example.BetaSecretApp",
+    windowTitle: "TOP_SECRET_TITLE",
+    targetKey: "tk-ui-2",
+    frameSeq: 2,
+    hasFrame: true,
+    paused: false,
+    streamPaused: false,
+    runningApps: [],
+    availableWindows: [],
+    recentActions: [],
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const stateMessages = postedMessages.filter((m) => m.phase === "state" && m.hasTarget === true);
+  assert.ok(stateMessages.some((m) => m.targetGeneration === 1));
+  assert.ok(stateMessages.some((m) => m.targetGeneration === 2));
+  assert.ok(
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "jpeg" && m.targetGeneration === 2)
+  );
+
+  // Stale H.264 frame callback from previous target (tk-ui-1) after switch to tk-ui-2 must be ignored
+  videoCtrlOpts.onH264Frame({
+    frameRef: { targetKey: "tk-ui-1", generation: 2, seq: 2 },
+    codedWidth: 400,
+    codedHeight: 300,
+  });
+  assert.equal(
+    postedMessages.some((m) => m.phase === "frame" && m.transport === "h264" && m.targetGeneration === 2),
+    false
   );
 
   const serializedMsgs = JSON.stringify(postedMessages);
   assert.equal(serializedMsgs.includes("SUPER_SECRET_TOK"), false);
   assert.equal(serializedMsgs.includes("TOP_SECRET_TITLE"), false);
+  assert.equal(serializedMsgs.includes("tk-ui-1"), false);
+  assert.equal(serializedMsgs.includes("tk-ui-2"), false);
+  assert.equal(serializedMsgs.includes("com.apple.TextEdit"), false);
+  assert.equal(serializedMsgs.includes("com.example.BetaSecretApp"), false);
   for (const m of postedMessages) {
     assert.equal(m.type, "cua:preview-status");
     assert.ok(["ready", "state", "frame"].includes(m.phase));
@@ -1873,11 +1920,130 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
   assert.equal(startStreamCalls, 0);
   assert.equal(jpegCaptureCalls, 0);
 
-  const sub = await mgr.subscribe({ viewId: "view-cov", targetKey: g1.targetKey });
+  const sub = await mgr.subscribe({
+    viewId: "view-cov",
+    targetKey: g1.targetKey,
+    scopeId: "paseo:s1",
+  });
   assert.equal(sub.mode, "probe");
   assert.equal(startStreamCalls, 1);
 
-  // Pure read-only match for exact (pid, processToken, windowId)
+  // Newly subscribed probe view must NOT count as an active live H.264 stream
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+
+  const emitConfigForCov = (generation) => {
+    const cfgPayload = Buffer.from(
+      JSON.stringify({
+        codec: "avc1.42c01f",
+        codedWidth: 600,
+        codedHeight: 400,
+        avcC: buildSampleAvcC().avcC.toString("base64"),
+        targetKey: g1.targetKey,
+        geometryRev: g1.geometryRev,
+      })
+    );
+    mgr.handleVideoPacket({
+      type: VIDEO_PACKET_TYPE.CONFIG,
+      flags: 0,
+      streamId: 1,
+      generation,
+      seq: 0,
+      ptsUs: BigInt(100 * generation),
+      durationUs: 0,
+      payload: cfgPayload,
+      rawPacket: encodeVideoPacket({
+        type: VIDEO_PACKET_TYPE.CONFIG,
+        streamId: 1,
+        generation,
+        ptsUs: BigInt(100 * generation),
+        payload: cfgPayload,
+      }),
+    });
+  };
+
+  emitConfigForCov(1);
+  await mgr.handleControl({
+    viewId: "view-cov",
+    scopeId: "paseo:s1",
+    action: "rendered",
+    streamId: 1,
+    generation: 1,
+    seq: 1,
+  });
+
+  // Pure read-only match for exact (pid, processToken, windowId) once generation=1 H.264 rendered
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    true
+  );
+
+  // Cross-scope and unscoped operations against scoped viewId are rejected with VIEW_SCOPE_MISMATCH
+  const wrongSub = await mgr.subscribe({
+    viewId: "view-cov",
+    targetKey: g1.targetKey,
+    scopeId: "paseo:s2",
+  });
+  assert.equal(wrongSub.ok, false);
+  assert.equal(wrongSub.statusCode, 403);
+  assert.equal(wrongSub.code, "VIEW_SCOPE_MISMATCH");
+
+  const unscopedSub = await mgr.subscribe({
+    viewId: "view-cov",
+    targetKey: g1.targetKey,
+    scopeId: null,
+  });
+  assert.equal(unscopedSub.statusCode, 403);
+  assert.equal(unscopedSub.code, "VIEW_SCOPE_MISMATCH");
+
+  const wrongCtrl = await mgr.handleControl({
+    viewId: "view-cov",
+    scopeId: "paseo:s2",
+    action: "fallback",
+    reason: "spoof",
+  });
+  assert.equal(wrongCtrl.statusCode, 403);
+  assert.equal(wrongCtrl.code, "VIEW_SCOPE_MISMATCH");
+
+  const wrongCtrlUnsub = await mgr.handleControl({
+    viewId: "view-cov",
+    scopeId: "paseo:s2",
+    action: "unsubscribe",
+  });
+  assert.equal(wrongCtrlUnsub.statusCode, 403);
+  assert.equal(wrongCtrlUnsub.code, "VIEW_SCOPE_MISMATCH");
+
+  const wrongUnsub = await mgr.unsubscribeView("view-cov", { scopeId: "paseo:s2" });
+  assert.equal(wrongUnsub, false);
+
+  const wrongFrameRef = mgr.validateH264FrameRef(
+    { transport: "h264", targetKey: g1.targetKey, streamId: 1, generation: 1, viewId: "view-cov" },
+    { scopeId: "paseo:s2" }
+  );
+  assert.equal(wrongFrameRef.ok, false);
+  assert.equal(wrongFrameRef.reason, "h264_view_scope_mismatch");
+
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    true
+  );
+
+  // New stream generation invalidates previous view generation until view renders gen=2
+  emitConfigForCov(2);
+  assert.equal(
+    mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
+    false
+  );
+  await mgr.handleControl({
+    viewId: "view-cov",
+    scopeId: "paseo:s1",
+    action: "rendered",
+    streamId: 1,
+    generation: 2,
+    seq: 2,
+  });
   assert.equal(
     mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
     true
@@ -1920,7 +2086,7 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
   );
 
   // Unsubscribe moves target to JPEG/warm-hold without active viewer -> false
-  await mgr.unsubscribeView("view-cov");
+  await mgr.unsubscribeView("view-cov", { scopeId: "paseo:s1" });
   assert.equal(
     mgr.hasLiveStreamForTarget({ pid: 4100, processToken: "4100:t1", windowId: 801 }),
     false

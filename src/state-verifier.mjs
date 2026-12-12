@@ -473,6 +473,23 @@ const UNKNOWN_REASON_ALIAS = Object.freeze({
   paused: "aborted",
 });
 
+const SAFE_VERIFIER_CHECK_REASONS = Object.freeze(
+  new Set([
+    ...OBSERVATION_INCOMPLETE_REASONS,
+    ...ACTION_METRIC_UNKNOWN_REASONS,
+    ...Object.keys(UNKNOWN_REASON_ALIAS),
+    "window_title_mismatch",
+    "unexpected_text_present",
+    "text_not_found",
+    "unexpected_element_present",
+    "element_not_found",
+    "walk_incomplete",
+    "elements_incomplete",
+    "incomplete",
+    "unsupported_predicate",
+  ])
+);
+
 /**
  * Extract low-cardinality decision metadata (`unknownReason`, `verifyReason`, whitelist
  * `incompleteReasons`, and bounded sanitized `checks`) for telemetry and P1 fail payloads.
@@ -494,7 +511,11 @@ export function extractVerificationDecisionSummary({
               ? c.status
               : "unknown",
           ...(typeof c.reason === "string" && c.reason.trim()
-            ? { reason: c.reason.trim().slice(0, 64) }
+            ? {
+                reason: SAFE_VERIFIER_CHECK_REASONS.has(c.reason.trim())
+                  ? c.reason.trim()
+                  : "other",
+              }
             : {}),
         }))
     : [];

@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-import { isValidScopedLiveViewUrl, parseLiveViewUrl } from "../shared/link-parser";
+import { parseLiveViewUrl, VALID_SCOPE_RE } from "../shared/link-parser";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
 interface IframeElement {
@@ -33,7 +33,6 @@ export interface LivePreviewDiagnostic {
 }
 
 export interface LivePreviewHandle {
-  setUrl(url: string): void;
   setBackground(background: string): void;
   destroy(): void;
 }
@@ -48,10 +47,6 @@ export interface LivePreviewCallbacks {
   };
 }
 
-export function isValidLiveViewUrl(raw: string, expectedScope?: string | null): boolean {
-  return isValidScopedLiveViewUrl(raw, expectedScope);
-}
-
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000;
 
 /** DOM code stays here; native never evaluates it. Mounts a sandboxed local <iframe> into a View. */
@@ -63,13 +58,12 @@ export function mountLivePreviewIframe(
   callbacks: LivePreviewCallbacks,
 ): LivePreviewHandle | null {
   if (Platform.OS !== "web" || !parent) return null;
-  if (!isValidScopedLiveViewUrl(url, expectedScope)) {
-    callbacks.onError("Invalid or cross-session local Computer Use mini-window URL.");
-    return null;
-  }
-
-  const parsedInitial = parseLiveViewUrl(url);
-  if (!parsedInitial.valid) {
+  const cleanExpected = typeof expectedScope === "string" ? expectedScope : "";
+  const parsed =
+    cleanExpected && cleanExpected !== "default" && VALID_SCOPE_RE.test(cleanExpected)
+      ? parseLiveViewUrl(url)
+      : { valid: false as const };
+  if (!parsed.valid || parsed.scope !== cleanExpected) {
     callbacks.onError("Invalid or cross-session local Computer Use mini-window URL.");
     return null;
   }
@@ -79,9 +73,6 @@ export function mountLivePreviewIframe(
   const frameMs = Math.max(10, Number(callbacks.timeoutsMs?.frameMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS));
 
   let destroyed = false;
-  let mountGeneration = 0;
-  let currentUrl = url;
-  let currentOrigin = parsedInitial.origin;
   let currentBg = background;
   let iframe: IframeElement | null = null;
   let diagTimer: ReturnType<typeof setTimeout> | null = null;
@@ -92,6 +83,7 @@ export function mountLivePreviewIframe(
   let isHidden = false;
   let hasTarget = false;
   let isPaused = false;
+  let lastTargetGeneration: number | null = null;
 
   const clearDiagTimer = () => {
     if (diagTimer) {
@@ -106,13 +98,13 @@ export function mountLivePreviewIframe(
     }
   };
 
-  const scheduleDiagnosticTimer = (gen: number) => {
+  const scheduleDiagnosticTimer = () => {
     clearDiagTimer();
     if (destroyed || isHidden) return;
     if (!readyReceived) {
       diagTimer = setTimeout(() => {
         diagTimer = null;
-        if (!destroyed && gen === mountGeneration && !readyReceived && !isHidden) {
+        if (!destroyed && !readyReceived && !isHidden) {
           emitDiagnostic({
             kind: "ready_timeout",
             message: "实时小窗初始化超时（5s 未收到页面就绪信号）。可点击「重试」或检查权限。",
@@ -124,7 +116,7 @@ export function mountLivePreviewIframe(
     if (!stateReceived) {
       diagTimer = setTimeout(() => {
         diagTimer = null;
-        if (!destroyed && gen === mountGeneration && !stateReceived && !isHidden) {
+        if (!destroyed && !stateReceived && !isHidden) {
           emitDiagnostic({
             kind: "state_timeout",
             message: "小窗鉴权或会话状态同步超时（Token 可能失效或 Broker 忙）。可点击「重试」或检查权限。",
@@ -136,14 +128,7 @@ export function mountLivePreviewIframe(
     if (hasTarget && !isPaused && !frameReceived) {
       diagTimer = setTimeout(() => {
         diagTimer = null;
-        if (
-          !destroyed &&
-          gen === mountGeneration &&
-          hasTarget &&
-          !isPaused &&
-          !isHidden &&
-          !frameReceived
-        ) {
+        if (!destroyed && hasTarget && !isPaused && !isHidden && !frameReceived) {
           emitDiagnostic({
             kind: "frame_timeout",
             message: "暂未收到后台窗口首帧画面。可点击「重试」或检查「录屏与系统录音」权限。",
@@ -161,57 +146,13 @@ export function mountLivePreviewIframe(
     });
   };
 
-  const teardownIframe = () => {
-    clearDiagTimer();
-    if (iframe) {
-      iframe.removeEventListener("error", onIframeError);
-      iframe.removeAttribute("src");
-      iframe.remove();
-      iframe = null;
-    }
-  };
-
-  const createIframe = (nextUrl: string, nextOrigin: string) => {
-    teardownIframe();
-    mountGeneration += 1;
-    const gen = mountGeneration;
-    currentUrl = nextUrl;
-    currentOrigin = nextOrigin;
-    readyReceived = false;
-    stateReceived = false;
-    frameReceived = false;
-    isHidden = false;
-    hasTarget = false;
-    isPaused = false;
-    emitDiagnostic(null);
-
-    const el = document.createElement("iframe");
-    el.title = "Computer Use Live Preview";
-    el.setAttribute("sandbox", "allow-scripts allow-same-origin");
-    el.setAttribute("referrerpolicy", "no-referrer");
-    el.setAttribute("data-testid", "cua-live-iframe");
-    Object.assign(el.style, {
-      width: "100%",
-      height: "100%",
-      border: "0",
-      display: "block",
-      backgroundColor: currentBg,
-    });
-    el.addEventListener("error", onIframeError);
-    el.src = nextUrl;
-    iframe = el;
-    (parent as ParentElement).appendChild(el);
-    scheduleDiagnosticTimer(gen);
-  };
-
   const onMessage = (ev: MessageEventLike) => {
     if (destroyed || !iframe) return;
-    if (typeof ev.origin !== "string" || ev.origin !== currentOrigin) return;
+    if (typeof ev.origin !== "string" || ev.origin !== parsed.origin) return;
     if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     const msg = ev.data as Record<string, unknown> | null;
     if (!msg || typeof msg !== "object" || msg.type !== "cua:preview-status") return;
 
-    const gen = mountGeneration;
     const phase = msg.phase;
     if (phase === "ready") {
       readyReceived = true;
@@ -219,16 +160,29 @@ export function mountLivePreviewIframe(
         isHidden = msg.hidden;
       }
       emitDiagnostic(null);
-      scheduleDiagnosticTimer(gen);
+      scheduleDiagnosticTimer();
       return;
     }
     if (phase === "state") {
       readyReceived = true;
       stateReceived = true;
       if (typeof msg.hidden === "boolean") isHidden = msg.hidden;
+      const nextTargetGen =
+        typeof msg.targetGeneration === "number" &&
+        Number.isInteger(msg.targetGeneration) &&
+        msg.targetGeneration >= 0
+          ? msg.targetGeneration
+          : null;
+      const targetChanged =
+        nextTargetGen !== null &&
+        lastTargetGeneration !== null &&
+        nextTargetGen !== lastTargetGeneration;
+      if (nextTargetGen !== null) {
+        lastTargetGeneration = nextTargetGen;
+      }
       const nextHasTarget = Boolean(msg.hasTarget);
       const nextPaused = Boolean(msg.paused || msg.streamPaused);
-      if (!nextHasTarget || msg.streamPaused) {
+      if (!nextHasTarget || msg.streamPaused || targetChanged) {
         frameReceived = false;
       }
       hasTarget = nextHasTarget;
@@ -238,11 +192,24 @@ export function mountLivePreviewIframe(
         emitDiagnostic(null);
       } else {
         emitDiagnostic(null);
-        scheduleDiagnosticTimer(gen);
+        scheduleDiagnosticTimer();
       }
       return;
     }
     if (phase === "frame") {
+      const frameTargetGen =
+        typeof msg.targetGeneration === "number" &&
+        Number.isInteger(msg.targetGeneration) &&
+        msg.targetGeneration >= 0
+          ? msg.targetGeneration
+          : null;
+      if (
+        frameTargetGen !== null &&
+        lastTargetGeneration !== null &&
+        frameTargetGen !== lastTargetGeneration
+      ) {
+        return;
+      }
       readyReceived = true;
       stateReceived = true;
       frameReceived = true;
@@ -252,23 +219,26 @@ export function mountLivePreviewIframe(
   };
 
   window.addEventListener("message", onMessage);
-  createIframe(url, parsedInitial.origin);
+
+  const el = document.createElement("iframe");
+  el.title = "Computer Use Live Preview";
+  el.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  el.setAttribute("referrerpolicy", "no-referrer");
+  el.setAttribute("data-testid", "cua-live-iframe");
+  Object.assign(el.style, {
+    width: "100%",
+    height: "100%",
+    border: "0",
+    display: "block",
+    backgroundColor: currentBg,
+  });
+  el.addEventListener("error", onIframeError);
+  el.src = url;
+  iframe = el;
+  (parent as ParentElement).appendChild(el);
+  scheduleDiagnosticTimer();
 
   return {
-    setUrl(next) {
-      if (destroyed) return;
-      if (!isValidScopedLiveViewUrl(next, expectedScope)) {
-        callbacks.onError("Invalid or cross-session local Computer Use mini-window URL.");
-        return;
-      }
-      if (next === currentUrl) return;
-      const parsedNext = parseLiveViewUrl(next);
-      if (!parsedNext.valid) {
-        callbacks.onError("Invalid or cross-session local Computer Use mini-window URL.");
-        return;
-      }
-      createIframe(next, parsedNext.origin);
-    },
     setBackground(nextBackground) {
       currentBg = nextBackground;
       if (iframe) {
@@ -279,7 +249,13 @@ export function mountLivePreviewIframe(
       if (destroyed) return;
       destroyed = true;
       window.removeEventListener("message", onMessage);
-      teardownIframe();
+      clearDiagTimer();
+      if (iframe) {
+        iframe.removeEventListener("error", onIframeError);
+        iframe.removeAttribute("src");
+        iframe.remove();
+        iframe = null;
+      }
     },
   };
 }

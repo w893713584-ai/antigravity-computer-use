@@ -220,12 +220,7 @@ export class ComputerUseBrokerServer {
     this.openPermissionSettingsFn = openPermissionSettingsFn;
     this.replManager = replManager;
     this.reclaimStaleOwner = Boolean(reclaimStaleOwner);
-    this.actionMetrics =
-      actionMetrics ||
-      new ActionMetricsRegistry({
-        brokerBootId: this.brokerBootId,
-        getStaleRefCount: () => this.state?.headlessStats?.staleRefsBlocked || 0,
-      });
+    this.actionMetrics = actionMetrics || new ActionMetricsRegistry();
     this.actionMetrics.bindRuntime?.({
       brokerBootId: this.brokerBootId,
       getStaleRefCount: () => this.state?.headlessStats?.staleRefsBlocked || 0,
@@ -2468,19 +2463,27 @@ export class ComputerUseBrokerServer {
     const scopeId = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = scopeId ? this.#getPreviewScope(scopeId) : null;
     const viewState = scopeId ? scopeRec : this.state;
-    const targetApp = String(data.app || viewState?.activeApp || "").trim() || null;
+    const explicitApp = typeof data.app === "string" ? data.app.trim() : "";
     const isSame = (t) =>
       scopeId ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
-    if (
+    if (scopeId && explicitApp) {
+      if (!scopeRec || !scopeRec.activeApp || !this.#isSameAppInScope(explicitApp, scopeRec)) {
+        const err = new Error("Active app changed before interaction; ignored stale target");
+        err.statusCode = 409;
+        throw err;
+      }
+    } else if (
+      !scopeId &&
       data.requireActiveMatch &&
-      targetApp &&
+      explicitApp &&
       viewState?.activeApp &&
-      !isSame(targetApp)
+      !isSame(explicitApp)
     ) {
       const err = new Error("Active app changed before interaction; ignored stale target");
       err.statusCode = 409;
       throw err;
     }
+    const targetApp = explicitApp || viewState?.activeApp || null;
     const targetMeta = targetApp ? this.registry.getMeta(targetApp) : null;
     const out = this.takeoverController.requestPause({
       reason: String(data.reason || "ui_interact"),
@@ -4029,6 +4032,7 @@ export class ComputerUseBrokerServer {
     if (cleanScope && !scopeRec) {
       return this.previewStreamManager.subscribe({
         viewId: data.viewId,
+        scopeId: cleanScope,
         targetKey: null,
         allowActiveFallback: false,
         supportsWebCodecs: data.supportsWebCodecs !== false,
@@ -4065,6 +4069,7 @@ export class ComputerUseBrokerServer {
     }
     return this.previewStreamManager.subscribe({
       viewId: data.viewId,
+      scopeId: cleanScope,
       targetKey: cleanScope ? viewState.targetKey || null : data.targetKey || viewState.targetKey,
       allowActiveFallback: !cleanScope,
       supportsWebCodecs: data.supportsWebCodecs !== false,
@@ -4073,7 +4078,11 @@ export class ComputerUseBrokerServer {
   }
 
   async #handleVideoControl(data = {}) {
-    return this.previewStreamManager.handleControl(data);
+    const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
+    return this.previewStreamManager.handleControl({
+      ...data,
+      scopeId: cleanScope,
+    });
   }
 
   async #handleSelectApp(target, data = {}) {
@@ -4189,42 +4198,62 @@ export class ComputerUseBrokerServer {
   async #handleBringToFront(target, { scopeId = null } = {}) {
     const cleanScope = sanitizePreviewScope(scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
+    if (cleanScope) {
+      if (!scopeRec || !scopeRec.activeApp) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "STALE_VIEW",
+          error: "当前会话尚未绑定后台窗口",
+        };
+      }
+      if (target && !this.#isSameAppInScope(target, scopeRec)) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "STALE_VIEW",
+          error: "Active app changed before bring-to-front; ignored stale target",
+        };
+      }
+    }
     const viewState = cleanScope ? scopeRec : this.state;
+    const effectiveTarget = cleanScope ? target || scopeRec.activeApp : target;
     const isSame = (t) =>
       cleanScope ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
-    const targetMeta = target ? this.registry.getMeta(target) : null;
+    const targetMeta = effectiveTarget ? this.registry.getMeta(effectiveTarget) : null;
     const targetPid =
-      target && isSame(target) ? viewState?.pid || targetMeta?.pid : targetMeta?.pid;
+      effectiveTarget && isSame(effectiveTarget) ? viewState?.pid || targetMeta?.pid : targetMeta?.pid;
     this.takeoverController.requestPause({
       reason: "ui_bring_to_front",
       source: "ui",
       rule: "ui_bring_to_front",
-      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || target || "目标窗口"}`,
-      targetApp: targetMeta?.bundleId || target || null,
+      label: `置顶原窗口接管 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || effectiveTarget || "目标窗口"}`,
+      targetApp: targetMeta?.bundleId || effectiveTarget || null,
       targetPid: targetPid || null,
       transfersFocusToTarget: true,
     });
     this.focusPolicyGuard.cancelForHumanTargetTakeover(targetPid || null);
     this.focusPolicyGuard.cancelForExplicitRaise();
-    if (!target) return;
+    if (!effectiveTarget) return { ok: true };
     await this.takeoverController.waitForDrain({ timeoutMs: this.bringToFrontDrainTimeoutMs });
-    await bringAppToFrontExplicit(target, targetPid);
+    await bringAppToFrontExplicit(effectiveTarget, targetPid);
     this.#pushScopedActionEvent(
       cleanScope,
       {
         type: "activate",
-        label: `已置顶原窗口 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || target}`,
+        label: `已置顶原窗口 · ${targetMeta?.appDisplayName || viewState?.appDisplayName || effectiveTarget}`,
         source: "ui",
-        targetApp: targetMeta?.bundleId || target,
+        targetApp: targetMeta?.bundleId || effectiveTarget,
       },
       { mirrorToGlobal: !cleanScope }
     );
+    return { ok: true };
   }
 
   #preQueueValidateInteract(app, data = {}) {
     const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
-    if (cleanScope && !scopeRec) {
+    if (cleanScope && (!scopeRec || !scopeRec.activeApp)) {
       return {
         ok: false,
         statusCode: 409,
@@ -4235,7 +4264,11 @@ export class ComputerUseBrokerServer {
     const viewState = scopeRec || this.state;
     const isSame = (t) =>
       cleanScope ? Boolean(scopeRec && this.#isSameAppInScope(t, scopeRec)) : this.#isSameActiveApp(t);
-    if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
+    if (
+      cleanScope
+        ? !this.#isSameAppInScope(app, scopeRec)
+        : data.requireActiveMatch && viewState.activeApp && !isSame(app)
+    ) {
       return {
         ok: false,
         statusCode: 409,
@@ -4298,7 +4331,9 @@ export class ComputerUseBrokerServer {
       };
     }
     if (frameRef.transport === "h264") {
-      const h264Val = this.previewStreamManager.validateH264FrameRef(frameRef);
+      const h264Val = this.previewStreamManager.validateH264FrameRef(frameRef, {
+        scopeId: scopeRec ? scopeRec.scopeId : null,
+      });
       if (!h264Val.ok) {
         return {
           ok: false,
@@ -4334,7 +4369,7 @@ export class ComputerUseBrokerServer {
   async #handleInteract(app, data = {}) {
     const cleanScope = sanitizePreviewScope(data.scopeId || "") || null;
     const scopeRec = cleanScope ? this.#getPreviewScope(cleanScope) : null;
-    if (cleanScope && !scopeRec) {
+    if (cleanScope && (!scopeRec || !scopeRec.activeApp)) {
       return {
         ok: false,
         statusCode: 409,
@@ -4352,7 +4387,11 @@ export class ComputerUseBrokerServer {
           ? this.previewStreamManager.getGeometry(scopeRec.targetKey)
           : null
         : this.previewStreamManager.getActiveGeometry();
-    if (data.requireActiveMatch && viewState.activeApp && !isSame(app)) {
+    if (
+      cleanScope
+        ? !this.#isSameAppInScope(app, scopeRec)
+        : data.requireActiveMatch && viewState.activeApp && !isSame(app)
+    ) {
       const err = new Error("Active app changed before interaction; ignored stale target");
       err.statusCode = 409;
       throw err;

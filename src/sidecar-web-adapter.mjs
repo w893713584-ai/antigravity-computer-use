@@ -886,8 +886,7 @@ export class SidecarWebAdapter {
 
         if (url.pathname === "/api/bring-to-front") {
           const scopeState = this.publicState(scopeId);
-          const target = String(data.app || scopeState?.activeApp || "").trim();
-          if (scopeId && !target) {
+          if (scopeId && !scopeState?.activeApp) {
             res.writeHead(409, { "Content-Type": "application/json" });
             res.end(
               JSON.stringify({
@@ -899,7 +898,13 @@ export class SidecarWebAdapter {
             );
             return;
           }
-          await this.onBringToFront(target, { scopeId });
+          const target = String(data.app || scopeState?.activeApp || "").trim();
+          const out = await this.onBringToFront(target, { scopeId });
+          if (out && out.ok === false) {
+            res.writeHead(out.statusCode || 409, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ...out, state: this.publicState(scopeId) }));
+            return;
+          }
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true }));
           return;
@@ -912,7 +917,9 @@ export class SidecarWebAdapter {
             throw staleErr;
           }
           const out = await this.onVideoSubscribe(scopedData);
-          res.writeHead(200, { "Content-Type": "application/json" });
+          res.writeHead(out?.ok === false && out?.statusCode ? out.statusCode : 200, {
+            "Content-Type": "application/json",
+          });
           res.end(JSON.stringify(out));
           return;
         }

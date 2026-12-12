@@ -146,4 +146,21 @@ test("buildPreviewScope and isValidScopedLiveViewUrl enforce strict per-agent sc
     ),
     false,
   );
+  const rawNonCanonicalUrls = [
+    `http://127.1:54321/?token=${SECRET_TOKEN}&scope=paseo:agent-123`,
+    `http://127.0.0.1:54321/./?token=${SECRET_TOKEN}&scope=paseo:agent-123`,
+    `http://127.0.0.1:54321/?token=${SECRET_TOKEN}&scope=paseo:agent-123#`,
+    `http://127.0.0.1:54321/?token=${SECRET_TOKEN}&scope=paseo:agent-123#frag`,
+    `http://127.0.0.1:054321/?token=${SECRET_TOKEN}&scope=paseo:agent-123`,
+    `HTTP://127.0.0.1:54321/?token=${SECRET_TOKEN}&scope=paseo:agent-123`,
+    `http://127.0.0.1:54321/?token=${SECRET_TOKEN}\\x`,
+  ];
+  for (const rawBadUrl of rawNonCanonicalUrls) {
+    assert.equal(parseLiveViewUrl(rawBadUrl).valid, false, `Expected parseLiveViewUrl invalid for ${rawBadUrl}`);
+    assert.equal(
+      isValidScopedLiveViewUrl(rawBadUrl, "paseo:agent-123"),
+      false,
+      `Expected scoped check false for ${rawBadUrl}`,
+    );
+  }
 });

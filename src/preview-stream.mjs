@@ -46,6 +46,10 @@ function normalizeWindowEntry(raw) {
   };
 }
 
+function normalizeViewScope(scopeId) {
+  return typeof scopeId === "string" && scopeId.trim() ? scopeId.trim() : null;
+}
+
 /**
  * Coordinates same-window target selection, `PreviewGeometry` revisions, dual-target
  * `SCStream + VTCompressionSession` lifecycle (3s warm hold, max 2 concurrent streams),
@@ -338,6 +342,8 @@ export class PreviewStreamManager {
       if (winGenEntry && targetWinGen > 0 && targetWinGen !== winGenEntry.gen) {
         continue;
       }
+      const targetStreamGen = Number(target.generation || 0);
+      if (!(targetStreamGen > 0)) continue;
       if (!target.viewIds || target.viewIds.size === 0) continue;
       for (const vid of target.viewIds) {
         const view = this.#views.get(vid);
@@ -345,7 +351,8 @@ export class PreviewStreamManager {
           view &&
           view.targetKey === target.targetKey &&
           view.streamId === target.streamId &&
-          (view.mode === "h264" || view.mode === "probe" || view.mode === "decode_ready")
+          view.mode === "h264" &&
+          Number(view.generation || 0) === targetStreamGen
         ) {
           return true;
         }
@@ -401,7 +408,7 @@ export class PreviewStreamManager {
     return matchingViews === 0;
   }
 
-  #ensureView(viewId) {
+  #ensureView(viewId, ownerScope = null) {
     let view = this.#views.get(viewId);
     if (!view) {
       while (this.#views.size >= 16) {
@@ -415,6 +422,7 @@ export class PreviewStreamManager {
       }
       view = {
         viewId,
+        ownerScope: normalizeViewScope(ownerScope),
         targetKey: null,
         mode: "jpeg",
         fallbackReason: null,
@@ -463,6 +471,7 @@ export class PreviewStreamManager {
   async subscribe({
     viewId,
     targetKey = null,
+    scopeId = null,
     allowActiveFallback = true,
     supportsWebCodecs = true,
     webCodecsReason = null,
@@ -474,11 +483,24 @@ export class PreviewStreamManager {
     if (!cleanViewId) {
       throw new Error("viewId is required");
     }
+    const ownerScope = normalizeViewScope(scopeId);
+    const existingView = this.#views.get(cleanViewId);
+    if (existingView && existingView.ownerScope !== ownerScope) {
+      return {
+        ok: false,
+        statusCode: 403,
+        mode: "jpeg",
+        code: "VIEW_SCOPE_MISMATCH",
+        reason: "view_scope_mismatch",
+        viewId: cleanViewId,
+        brokerBootId: this.brokerBootId,
+      };
+    }
     const effectiveKey = String(
       targetKey || (allowActiveFallback ? this.#activeTargetKey : "") || ""
     ).trim();
     const geom = effectiveKey ? this.#geometries.get(effectiveKey) : null;
-    const view = this.#ensureView(cleanViewId);
+    const view = this.#ensureView(cleanViewId, ownerScope);
 
     const makeFallback = (reason, suppress = false) => {
       this.#clearViewTimers(view);
@@ -639,7 +661,7 @@ export class PreviewStreamManager {
     };
   }
 
-  validateH264FrameRef(frameRef) {
+  validateH264FrameRef(frameRef, { scopeId = undefined } = {}) {
     if (!frameRef || typeof frameRef !== "object" || frameRef.transport !== "h264") {
       return {
         ok: false,
@@ -667,6 +689,15 @@ export class PreviewStreamManager {
     }
     const viewId = typeof frameRef.viewId === "string" ? frameRef.viewId.trim() : "";
     const view = viewId ? this.#views.get(viewId) : null;
+    if (scopeId !== undefined && view && view.ownerScope !== normalizeViewScope(scopeId)) {
+      return {
+        ok: false,
+        statusCode: 409,
+        code: "STALE_VIEW",
+        reason: "h264_view_scope_mismatch",
+        message: "H.264 订阅视图不属于当前预览会话，请刷新后重试。",
+      };
+    }
     if (
       !view ||
       view.targetKey !== frameRef.targetKey ||
@@ -721,14 +752,31 @@ export class PreviewStreamManager {
     });
   }
 
-  async handleControl({ viewId, action, streamId = null, generation = null, seq = 0, reason = null } = {}) {
+  async handleControl({
+    viewId,
+    scopeId = null,
+    action,
+    streamId = null,
+    generation = null,
+    seq = 0,
+    reason = null,
+  } = {}) {
     const cleanViewId = String(viewId || "").trim();
     if (!cleanViewId) {
       throw new Error("viewId is required");
     }
+    const ownerScope = normalizeViewScope(scopeId);
     const view = this.#views.get(cleanViewId);
     if (!view) {
       return { ok: false, reason: "unknown_view" };
+    }
+    if (view.ownerScope !== ownerScope) {
+      return {
+        ok: false,
+        statusCode: 403,
+        code: "VIEW_SCOPE_MISMATCH",
+        reason: "view_scope_mismatch",
+      };
     }
     if (streamId !== null && streamId !== undefined && Number(streamId) !== view.streamId) {
       return { ok: false, reason: "stale_stream_id" };
@@ -790,16 +838,22 @@ export class PreviewStreamManager {
     }
 
     if (action === "unsubscribe") {
-      await this.unsubscribeView(cleanViewId, { reason: reason || "client_unsubscribe" });
+      await this.unsubscribeView(cleanViewId, {
+        reason: reason || "client_unsubscribe",
+        scopeId: ownerScope,
+      });
       return { ok: true };
     }
 
     throw new Error(`Unsupported video control action: ${action}`);
   }
 
-  async unsubscribeView(viewId, { reason = "unsubscribed" } = {}) {
+  async unsubscribeView(viewId, { reason = "unsubscribed", scopeId = undefined } = {}) {
     const view = this.#views.get(viewId);
     if (!view) return false;
+    if (scopeId !== undefined && view.ownerScope !== normalizeViewScope(scopeId)) {
+      return false;
+    }
     this.#clearViewTimers(view);
     this.#detachViewFromTarget(view);
     this.#views.delete(viewId);

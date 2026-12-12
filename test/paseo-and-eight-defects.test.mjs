@@ -1172,6 +1172,133 @@ test("P0-1: Scoped fail-closed isolation rejects invalid/conflicting scopes, blo
     );
     assert.equal(frontBRes.status, 409);
 
+    // Explicit app in missing/unbound scope must ALSO fail closed (no takeover, pause, or front raise)
+    const frontExplicitMissingRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/bring-to-front?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha" }),
+      }
+    );
+    assert.equal(frontExplicitMissingRes.status, 409);
+    const frontExplicitMissingBody = await frontExplicitMissingRes.json();
+    assert.equal(frontExplicitMissingBody.code, "STALE_VIEW");
+    assert.equal(broker.takeoverController.paused, false);
+
+    // Scoped settings creates empty scopeRec (activeApp: null); target-dependent calls remain rejected
+    const initSettingsC = await fetch(
+      `http://127.0.0.1:${webPort}/api/settings?token=${token}&scope=paseo%3Asession-C`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ followAi: false }),
+      }
+    );
+    assert.equal(initSettingsC.status, 200);
+    const frontEmptyC = await fetch(
+      `http://127.0.0.1:${webPort}/api/bring-to-front?token=${token}&scope=paseo%3Asession-C`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha" }),
+      }
+    );
+    assert.equal(frontEmptyC.status, 409);
+    const keyEmptyC = await fetch(
+      `http://127.0.0.1:${webPort}/api/interact?token=${token}&scope=paseo%3Asession-C`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", kind: "press_key", key: "Return" }),
+      }
+    );
+    assert.equal(keyEmptyC.status, 409);
+    const claimExplicitEmptyC = await fetch(
+      `http://127.0.0.1:${webPort}/api/takeover-claim?token=${token}&scope=paseo%3Asession-C`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", requireActiveMatch: true }),
+      }
+    );
+    assert.equal(claimExplicitEmptyC.status, 409);
+    assert.equal(broker.takeoverController.paused, false);
+
+    // Targetless manual pause/resume and explicit /api/select-app continue working in empty scope C
+    const targetlessClaimC = await (
+      await fetch(
+        `http://127.0.0.1:${webPort}/api/takeover-claim?token=${token}&scope=paseo%3Asession-C`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        }
+      )
+    ).json();
+    assert.equal(targetlessClaimC.ok, true);
+    assert.equal(broker.takeoverController.paused, true);
+    await fetch(`http://127.0.0.1:${webPort}/api/settings?token=${token}&scope=paseo%3Asession-C`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: false, expectedPauseEpoch: targetlessClaimC.pauseEpoch }),
+    });
+    assert.equal(broker.takeoverController.paused, false);
+    const selectAppC = await fetch(
+      `http://127.0.0.1:${webPort}/api/select-app?token=${token}&scope=paseo%3Asession-C`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", windowId: 777 }),
+      }
+    );
+    assert.equal(selectAppC.status, 200);
+
+    // Cross-scope & unscoped viewId ownership protection across /api/video/subscribe and /api/video/control
+    const subARes = await fetch(
+      `http://127.0.0.1:${webPort}/api/video/subscribe?token=${token}&scope=paseo%3Asession-A`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ viewId: "owned-view-A", supportsWebCodecs: true }),
+      }
+    );
+    assert.equal(subARes.status, 200);
+    for (const badScopeQuery of ["&scope=paseo%3Asession-B", ""]) {
+      const stealSub = await fetch(
+        `http://127.0.0.1:${webPort}/api/video/subscribe?token=${token}${badScopeQuery}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ viewId: "owned-view-A", supportsWebCodecs: true }),
+        }
+      );
+      assert.equal(stealSub.status, 403);
+      assert.equal((await stealSub.json()).code, "VIEW_SCOPE_MISMATCH");
+
+      for (const action of ["fallback", "rendered", "unsubscribe"]) {
+        const stealCtrl = await fetch(
+          `http://127.0.0.1:${webPort}/api/video/control?token=${token}${badScopeQuery}`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ viewId: "owned-view-A", action, reason: "spoof" }),
+          }
+        );
+        assert.equal(stealCtrl.status, 403);
+        assert.equal((await stealCtrl.json()).code, "VIEW_SCOPE_MISMATCH");
+      }
+    }
+    const ownerReSubA = await fetch(
+      `http://127.0.0.1:${webPort}/api/video/subscribe?token=${token}&scope=paseo%3Asession-A`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ viewId: "owned-view-A", supportsWebCodecs: true }),
+      }
+    );
+    assert.equal(ownerReSubA.status, 200);
+
     const claimBRes = await (
       await fetch(
         `http://127.0.0.1:${webPort}/api/takeover-claim?token=${token}&scope=paseo%3Asession-B`,
@@ -1203,6 +1330,36 @@ test("P0-1: Scoped fail-closed isolation rejects invalid/conflicting scopes, blo
     });
     assert.equal(clickB.isError, false);
     assert.notEqual(lastWinClickArgs?.windowId, 777);
+
+    // Mismatched app inside bound Session B (beta) targeting Session A's app (alpha) -> 409 STALE_VIEW
+    const frontMismatchB = await fetch(
+      `http://127.0.0.1:${webPort}/api/bring-to-front?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha" }),
+      }
+    );
+    assert.equal(frontMismatchB.status, 409);
+    const interactMismatchB = await fetch(
+      `http://127.0.0.1:${webPort}/api/interact?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", kind: "press_key", key: "Return" }),
+      }
+    );
+    assert.equal(interactMismatchB.status, 409);
+    const claimMismatchB = await fetch(
+      `http://127.0.0.1:${webPort}/api/takeover-claim?token=${token}&scope=paseo%3Asession-B`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", requireActiveMatch: true }),
+      }
+    );
+    assert.equal(claimMismatchB.status, 409);
+    assert.equal(broker.takeoverController.paused, false);
 
     // 4. Invalid/duplicate/conflicting scopes return HTTP 400; invalid UDS previewScope returns RPC error
     const badHttpUrls = [
@@ -1252,6 +1409,49 @@ test("P0-1: Scoped fail-closed isolation rejects invalid/conflicting scopes, blo
     ).json();
     assert.equal(globalState.scopeId, null);
     assert.equal(globalState.activeApp, "com.example.beta");
+
+    // 6. Evicted scope exceeding MAX_PREVIEW_SCOPES (32) fails closed even with explicit app
+    const evictBindRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/select-app?token=${token}&scope=paseo%3Aevict-pinned`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", windowId: 777 }),
+      }
+    );
+    assert.equal(evictBindRes.status, 200);
+    await new Promise((r) => setTimeout(r, 5));
+    for (let i = 0; i < 35; i += 1) {
+      const r = await fetch(
+        `http://127.0.0.1:${webPort}/api/select-app?token=${token}&scope=paseo%3Afill-${i}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ app: "com.example.alpha", windowId: 777 }),
+        }
+      );
+      assert.equal(r.status, 200);
+    }
+    const frontEvictedRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/bring-to-front?token=${token}&scope=paseo%3Aevict-pinned`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha" }),
+      }
+    );
+    assert.equal(frontEvictedRes.status, 409);
+    assert.equal((await frontEvictedRes.json()).code, "STALE_VIEW");
+    const interactEvictedRes = await fetch(
+      `http://127.0.0.1:${webPort}/api/interact?token=${token}&scope=paseo%3Aevict-pinned`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "com.example.alpha", kind: "press_key", key: "Return" }),
+      }
+    );
+    assert.equal(interactEvictedRes.status, 409);
+    assert.equal(broker.takeoverController.paused, false);
   } finally {
     await clientA.close();
     await clientB.close();

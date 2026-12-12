@@ -674,6 +674,17 @@ test("P0-2 decision metrics: firstSampleHit, verifyBySource, unknownReasons fixe
     }).unknownReason,
     "other"
   );
+  const customReasonSummary = extractVerificationDecisionSummary({
+    status: "unknown",
+    checks: [
+      { index: 0, status: "unknown", reason: "window_title_mismatch" },
+      { index: 1, status: "unknown", reason: `SECRET_WINDOW_TITLE/${secretTitle}` },
+    ],
+  });
+  assert.equal(customReasonSummary.checks[0].reason, "window_title_mismatch");
+  assert.equal(customReasonSummary.checks[1].reason, "other");
+  assert.equal(JSON.stringify(customReasonSummary).includes(secretTitle), false);
+  assert.equal(JSON.stringify(customReasonSummary).includes("SECRET_WINDOW_TITLE"), false);
 
   // 2. ActionMetricsRegistry wiring inside verifyWindowState
   const metrics = new ActionMetricsRegistry();

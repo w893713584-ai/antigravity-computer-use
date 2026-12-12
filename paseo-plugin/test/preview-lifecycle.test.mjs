@@ -349,13 +349,15 @@ test("client/web.ts validates postMessage origin/source/generation, avoids 4s re
       timeoutsMs: { readyMs: 40, stateMs: 40, frameMs: 40 },
     });
     assert.ok(handle);
+    assert.equal("setUrl" in handle, false);
+    assert.equal(webMod.isValidLiveViewUrl, undefined);
     assert.equal(createdIframes.length, 1);
     const firstIframe = createdIframes[0];
     assert.equal(firstIframe.attrs.sandbox, "allow-scripts allow-same-origin");
     assert.equal(firstIframe.attrs.referrerpolicy, "no-referrer");
 
-    handle.setUrl(validUrl);
-    assert.equal(createdIframes.length, 1, "Polling identical URL must not recreate iframe");
+    handle.setBackground("#222");
+    assert.equal(createdIframes.length, 1, "setBackground must not recreate iframe");
 
     // 3. Ready timeout triggers non-destructive diagnostic (iframe stays mounted), then late ready clears it
     await new Promise((r) => setTimeout(r, 60));
@@ -423,11 +425,69 @@ test("client/web.ts validates postMessage origin/source/generation, avoids 4s re
     });
     assert.equal(diags.at(-1), null);
 
-    // 4. URL change recreates iframe and ignores stale messages from previous iframe.contentWindow
+    // Target A -> Target B transition resets frameReceived and ignores stale Target A frames
+    dispatchWindowMessage({
+      origin: "http://127.0.0.1:61234",
+      source: firstIframe.contentWindow,
+      data: {
+        type: "cua:preview-status",
+        phase: "state",
+        hasTarget: true,
+        paused: false,
+        streamPaused: false,
+        hidden: false,
+        targetGeneration: 1,
+      },
+    });
+    dispatchWindowMessage({
+      origin: "http://127.0.0.1:61234",
+      source: firstIframe.contentWindow,
+      data: { type: "cua:preview-status", phase: "frame", transport: "h264", targetGeneration: 1 },
+    });
+    assert.equal(diags.at(-1), null);
+
+    // Switch to Target B (targetGeneration=2) and send stale Target A frame (targetGeneration=1)
+    dispatchWindowMessage({
+      origin: "http://127.0.0.1:61234",
+      source: firstIframe.contentWindow,
+      data: {
+        type: "cua:preview-status",
+        phase: "state",
+        hasTarget: true,
+        paused: false,
+        streamPaused: false,
+        hidden: false,
+        targetGeneration: 2,
+      },
+    });
+    dispatchWindowMessage({
+      origin: "http://127.0.0.1:61234",
+      source: firstIframe.contentWindow,
+      data: { type: "cua:preview-status", phase: "frame", transport: "h264", targetGeneration: 1 },
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(diags.at(-1)?.kind, "frame_timeout");
+    assert.equal(firstIframe.removed, false);
+
+    // Authentic Target B frame clears the diagnostic
+    dispatchWindowMessage({
+      origin: "http://127.0.0.1:61234",
+      source: firstIframe.contentWindow,
+      data: { type: "cua:preview-status", phase: "frame", transport: "h264", targetGeneration: 2 },
+    });
+    assert.equal(diags.at(-1), null);
+
+    // 4. URL change unmounts/remounts iframe and ignores stale messages from previous iframe.contentWindow
     const nextUrl = "http://127.0.0.1:61235/?token=tok2&scope=paseo%3Aa1";
-    handle.setUrl(nextUrl);
-    assert.equal(createdIframes.length, 2);
+    handle.destroy();
     assert.equal(firstIframe.removed, true);
+    const handle2 = webMod.mountLivePreviewIframe(parent, nextUrl, "#111", "paseo:a1", {
+      onError: (m) => hardErrors.push(m),
+      onDiagnostic: (d) => diags.push(d),
+      timeoutsMs: { readyMs: 40, stateMs: 40, frameMs: 40 },
+    });
+    assert.ok(handle2);
+    assert.equal(createdIframes.length, 2);
     const secondIframe = createdIframes[1];
 
     // Send late message from firstIframe.contentWindow -> MUST be discarded!
@@ -440,7 +500,7 @@ test("client/web.ts validates postMessage origin/source/generation, avoids 4s re
     assert.equal(diags.at(-1)?.kind, "ready_timeout");
 
     // 5. destroy() removes all listeners and stops timers cleanly
-    handle.destroy();
+    handle2.destroy();
     const countAfterDestroy = diags.length;
     assert.equal(secondIframe.removed, true);
     assert.equal(secondIframe.listenerCount(), 0);

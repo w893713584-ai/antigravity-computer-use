@@ -20,7 +20,8 @@ import {
 } from "../src/background-policy.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
-import { PROJECT_ROOT, UI_HTML_PATH } from "../src/constants.mjs";
+import { PROJECT_ROOT, UI_HTML_PATH, VIDEO_PACKET_TYPE } from "../src/constants.mjs";
+import { encodeVideoPacket } from "../src/video-websocket.mjs";
 import { FocusPolicyGuard } from "../src/focus-policy-guard.mjs";
 import { verifySetValueObservation } from "../src/headless-engine.mjs";
 import { runJsonRpcStdioServer } from "../src/jsonrpc-stdio.mjs";
@@ -2120,6 +2121,57 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
         jxaTrusted: true,
       });
       await broker.previewStreamManager.subscribe({ viewId: "v-p02", targetKey: liveGeom.targetKey });
+      assert.equal(
+        broker.previewStreamManager.hasLiveStreamForTarget({
+          pid: process.pid,
+          processToken: `${process.pid}:p02`,
+          windowId: 710,
+        }),
+        false
+      );
+      const sps = Buffer.from([0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x04, 0x40]);
+      const pps = Buffer.from([0x68, 0xce, 0x3c, 0x80]);
+      const avcC = Buffer.concat([
+        Buffer.from([1, sps[1], sps[2], sps[3], 0xff, 0xe1, (sps.length >> 8) & 0xff, sps.length & 0xff]),
+        sps,
+        Buffer.from([1, (pps.length >> 8) & 0xff, pps.length & 0xff]),
+        pps,
+      ]);
+      const cfg = Buffer.from(
+        JSON.stringify({
+          codec: "avc1.42c01f",
+          codedWidth: 800,
+          codedHeight: 600,
+          avcC: avcC.toString("base64"),
+          targetKey: liveGeom.targetKey,
+          geometryRev: liveGeom.geometryRev,
+        })
+      );
+      broker.previewStreamManager.handleVideoPacket({
+        type: VIDEO_PACKET_TYPE.CONFIG,
+        flags: 0,
+        streamId: 88,
+        generation: 1,
+        seq: 0,
+        ptsUs: 100n,
+        durationUs: 0,
+        payload: cfg,
+        rawPacket: encodeVideoPacket({
+          type: VIDEO_PACKET_TYPE.CONFIG,
+          streamId: 88,
+          generation: 1,
+          ptsUs: 100n,
+          payload: cfg,
+        }),
+      });
+      await broker.previewStreamManager.handleControl({
+        viewId: "v-p02",
+        brokerBootId: broker.brokerBootId,
+        action: "rendered",
+        streamId: 88,
+        generation: 1,
+        seq: 1,
+      });
 
       const liveClick = await broker.executeToolCall(
         "click",

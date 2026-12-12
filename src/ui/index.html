@@ -671,6 +671,7 @@
       let localVideoReason = null;
       let lastStateNotifySig = "";
       let lastFrameNotifySig = "";
+      let targetGeneration = 0;
 
       function notifyParent(phase, extra = {}) {
         if (!window.parent || window.parent === window) return;
@@ -796,6 +797,13 @@
             getScope: () => previewScope,
             getBrokerBootId: () => currentState.brokerBootId || "",
             onH264Frame: ({ frameRef, codedWidth, codedHeight }) => {
+              if (
+                frameRef?.targetKey &&
+                currentState.targetKey &&
+                frameRef.targetKey !== currentState.targetKey
+              ) {
+                return;
+              }
               displayedFrameRef = frameRef;
               displayedFrameSeq = frameRef.seq;
               displayedFrameApp = currentAppIdentity();
@@ -806,10 +814,10 @@
               canvasBox.style.display = "flex";
               renderStreamBadge();
               renderWinMeta();
-              const frameSig = `h264:${frameRef.targetKey || ""}:${frameRef.generation || 0}`;
+              const frameSig = `h264:${targetGeneration}:${frameRef.targetKey || ""}:${frameRef.generation || 0}`;
               if (lastFrameNotifySig !== frameSig) {
                 lastFrameNotifySig = frameSig;
-                notifyParent("frame", { transport: "h264" });
+                notifyParent("frame", { transport: "h264", targetGeneration });
               }
             },
             onTransportChange: ({ mode, reason }) => {
@@ -844,6 +852,7 @@
 
       function syncBootId(bootId) {
         if (bootId && currentState.brokerBootId && bootId !== currentState.brokerBootId) {
+          targetGeneration += 1;
           clearDisplayedCanvas();
           bumpViewGeneration();
         }
@@ -919,10 +928,10 @@
           canvasBox.style.display = "flex";
           renderStreamBadge();
           if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-            const frameSig = `jpeg:${expectedTargetKey}:${seq}`;
+            const frameSig = `jpeg:${targetGeneration}:${expectedTargetKey}:${seq}`;
             if (lastFrameNotifySig !== frameSig) {
               lastFrameNotifySig = frameSig;
-              notifyParent("frame", { transport: "jpeg" });
+              notifyParent("frame", { transport: "jpeg", targetGeneration });
             }
           }
 
@@ -1238,6 +1247,7 @@
           prevAppIdentity !== nextAppIdentity ||
           (prevTargetKey !== nextTargetKey && (prevTargetKey || nextTargetKey))
         ) {
+          targetGeneration += 1;
           clearDisplayedCanvas();
           bumpViewGeneration();
         }
@@ -1294,6 +1304,7 @@
           pauseBackgroundStreams("pane_hidden");
           const hiddenSig = [
             Boolean(currentState.activeApp),
+            targetGeneration,
             currentState.targetKey || "",
             Boolean(currentState.paused),
             Boolean(currentState.streamPaused),
@@ -1303,6 +1314,7 @@
             lastStateNotifySig = hiddenSig;
             notifyParent("state", {
               hasTarget: Boolean(currentState.activeApp),
+              targetGeneration,
               paused: Boolean(currentState.paused),
               streamPaused: Boolean(currentState.streamPaused),
               hidden: true,
@@ -1313,6 +1325,7 @@
 
         const stateSig = [
           Boolean(currentState.activeApp),
+          targetGeneration,
           currentState.targetKey || "",
           Boolean(currentState.paused),
           Boolean(currentState.streamPaused),
@@ -1322,6 +1335,7 @@
           lastStateNotifySig = stateSig;
           notifyParent("state", {
             hasTarget: Boolean(currentState.activeApp),
+            targetGeneration,
             paused: Boolean(currentState.paused),
             streamPaused: Boolean(currentState.streamPaused),
             hidden: false,

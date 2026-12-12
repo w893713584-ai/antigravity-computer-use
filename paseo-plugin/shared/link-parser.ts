@@ -5,6 +5,7 @@ export type CuaMessageSegment =
 const CANONICAL_LABELS = new Set(["Computer Use 实时小窗", "Computer Use 小窗"]);
 export const VALID_SCOPE_RE = /^[A-Za-z0-9._:-]{1,128}$/u;
 const LINK_RE = /\[([^\]\r\n]+)\]\((http:\/\/127\.0\.0\.1:\d{1,5}\/[^\s)\r\n]*)\)/gu;
+const CANONICAL_LIVE_VIEW_URL_RE = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/\?([^\s#\\]+)$/u;
 
 export function buildPreviewScope(agentId?: string): string | null {
   const clean = String(agentId || "").trim();
@@ -110,7 +111,7 @@ export type ParsedLiveViewUrl =
 
 export function parseLiveViewUrl(rawUrl: string): ParsedLiveViewUrl {
   try {
-    if (typeof rawUrl !== "string" || !rawUrl || rawUrl !== rawUrl.trim()) {
+    if (typeof rawUrl !== "string" || !CANONICAL_LIVE_VIEW_URL_RE.test(rawUrl)) {
       return { valid: false };
     }
     const parsed = new URL(rawUrl);
