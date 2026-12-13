@@ -155,16 +155,23 @@ export function parseLiveViewUrl(rawUrl: string): ParsedLiveViewUrl {
   }
 }
 
-export function isValidScopedLiveViewUrl(
+export type ParsedScopedLiveViewUrl =
+  | { valid: true; origin: string; scope: string }
+  | { valid: false };
+
+export function parseScopedLiveViewUrl(
   rawUrl: string,
   expectedScope?: string | null,
-): boolean {
+): ParsedScopedLiveViewUrl {
   const cleanExpected = typeof expectedScope === "string" ? expectedScope : "";
   if (!cleanExpected || cleanExpected === "default" || !VALID_SCOPE_RE.test(cleanExpected)) {
-    return false;
+    return { valid: false };
   }
   const parsed = parseLiveViewUrl(rawUrl);
-  return parsed.valid && parsed.scope === cleanExpected;
+  if (!parsed.valid || parsed.scope !== cleanExpected) {
+    return { valid: false };
+  }
+  return { valid: true, origin: parsed.origin, scope: cleanExpected };
 }
 
 export function parseCuaPreviewMessage(text: string): CuaMessageSegment[] | null {

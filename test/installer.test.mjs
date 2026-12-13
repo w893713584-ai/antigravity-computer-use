@@ -14,13 +14,14 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { PROJECT_ROOT } from "../src/constants.mjs";
+import { PROJECT_ROOT, computeRuntimeFingerprint } from "../src/constants.mjs";
 import { sha256File, stageAndInstallNativePayloads, verifyNativeAppBundle } from "../src/native-distribution.mjs";
 import {
   findInstalledOcuRuntime,
   installCodexComputerUse,
   uninstallCodexComputerUse,
 } from "../scripts/installer-lib.mjs";
+import { runDoctor } from "../scripts/open-permissions.mjs";
 import { buildNativeBundles } from "../scripts/build-native.mjs";
 import { buildShareZip } from "../scripts/pack-share.mjs";
 
@@ -566,5 +567,101 @@ test("buildNativeBundles reuses unchanged native bundles across package.json ver
     assert.equal(sha256File(helperBin), shaBefore);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("P1-3: installCodexComputerUse syncs runtimeFingerprint and runDoctor detects same-version source drift", async () => {
+  const fakeHome = mkdtempSync(path.join(tmpdir(), "agy-cua-p13-inst-"));
+  const fakeSource = path.join(fakeHome, "source-repo");
+  const configDir = path.join(fakeHome, ".gemini", "config");
+  const installDir = path.join(fakeHome, ".gemini", "codex-style-computer-use");
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(fakeSource, { recursive: true });
+
+  const fakeOcuAppBin = path.join(
+    configDir,
+    "computer-use-1.2.0/node_modules/open-computer-use/dist/Open Computer Use.app/Contents/MacOS"
+  );
+  mkdirSync(fakeOcuAppBin, { recursive: true });
+  writeFileSync(path.join(fakeOcuAppBin, "OpenComputerUse"), "#!/bin/sh\n", { mode: 0o755 });
+
+  try {
+    for (const rel of ["package.json", "src", "scripts", "native-payloads"]) {
+      cpSync(path.join(PROJECT_ROOT, rel), path.join(fakeSource, rel), { recursive: true });
+    }
+
+    await installCodexComputerUse({
+      sourceRoot: fakeSource,
+      homeDir: fakeHome,
+      installDir,
+      nodeExecPath: "/custom/bin/node",
+      skipDoctor: true,
+      skipProcessKill: true,
+      skipNativeSelfTest: true,
+      liveRpcFn: async () => false,
+      log: () => {},
+    });
+
+    const syncedFp = computeRuntimeFingerprint(installDir);
+    assert.ok(syncedFp);
+    assert.equal(syncedFp, computeRuntimeFingerprint(fakeSource));
+
+    const okDoctor = await runDoctor({
+      platform: "darwin",
+      homeDir: fakeHome,
+      repoRoot: fakeSource,
+      installDir,
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: "inst-secret-tok",
+        brokerPid: process.pid,
+        brokerBootId: "boot-inst",
+        runtimeDir: installDir,
+        packageVersion: JSON.parse(readFileSync(path.join(fakeSource, "package.json"), "utf8")).version,
+        runtimeFingerprint: syncedFp,
+        helperPath: path.join(installDir, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: async () => ({
+        valid: true,
+        adhoc: false,
+        signingMode: "local_cert",
+        authorities: ["Codex CUA Local Code Signing"],
+      }),
+      log: () => {},
+    });
+    assert.equal(okDoctor.status, "OK");
+
+    // Mutate one core file in source without bumping package.json version -> SOURCE_INSTALL_DRIFT
+    const srcConstants = path.join(fakeSource, "src", "constants.mjs");
+    writeFileSync(srcConstants, `${readFileSync(srcConstants, "utf8")}\n// p13 drift marker\n`);
+    const driftedDoctor = await runDoctor({
+      platform: "darwin",
+      homeDir: fakeHome,
+      repoRoot: fakeSource,
+      installDir,
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: "inst-secret-tok",
+        brokerPid: process.pid,
+        brokerBootId: "boot-inst",
+        runtimeDir: installDir,
+        packageVersion: JSON.parse(readFileSync(path.join(fakeSource, "package.json"), "utf8")).version,
+        runtimeFingerprint: syncedFp,
+        helperPath: path.join(installDir, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: async () => ({
+        valid: true,
+        adhoc: false,
+        signingMode: "local_cert",
+        authorities: ["Codex CUA Local Code Signing"],
+      }),
+      log: () => {},
+    });
+    assert.equal(driftedDoctor.status, "SOURCE_INSTALL_DRIFT");
+    assert.equal(JSON.stringify(driftedDoctor).includes("inst-secret-tok"), false);
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true });
   }
 });

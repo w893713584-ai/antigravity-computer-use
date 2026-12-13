@@ -518,7 +518,11 @@ export function legacyExpectToPredicates(expectSpec) {
 /**
  * Pure single-sample evaluator: all predicates share the exact same `WindowObservation`.
  */
-export function evaluateObservationPredicates(rawObs, predicates, { expectedTarget = null } = {}) {
+export function evaluateObservationPredicates(
+  rawObs,
+  predicates,
+  { expectedTarget = null, titleObserved = undefined } = {}
+) {
   const { complete, reason: incompleteReason, observation: norm } =
     evaluateWindowObservationCompleteness(rawObs, expectedTarget);
 
@@ -540,11 +544,19 @@ export function evaluateObservationPredicates(rawObs, predicates, { expectedTarg
     }
 
     if (pred.kind === "window_title") {
+      if (titleObserved === false) {
+        return { index, status: "unknown", reason: "observation_unavailable" };
+      }
       if (norm.title !== null && textMatches(norm.title, pred.text, pred.match)) {
         return { index, status: "satisfied" };
       }
-      if (norm.incompleteReasons.includes("ax_read_error") && norm.title === null) {
-        return { index, status: "unknown", reason: "ax_read_error" };
+      if (norm.title === null) {
+        if (norm.incompleteReasons.includes("ax_read_error")) {
+          return { index, status: "unknown", reason: "ax_read_error" };
+        }
+        if (titleObserved !== true) {
+          return { index, status: "unknown", reason: "observation_unavailable" };
+        }
       }
       return { index, status: "unsatisfied", reason: "window_title_mismatch" };
     }
@@ -610,8 +622,13 @@ export function evaluateObservationPredicates(rawObs, predicates, { expectedTarg
     status = "unknown";
   }
 
+  const hasMissingTitleObs =
+    (titleObserved === false || (titleObserved !== true && norm.title === null)) &&
+    predicates.some((p) => p.kind === "window_title");
+
   return {
     status,
+    complete: Boolean(complete && !identityBlockingReason && !hasMissingTitleObs),
     target: norm.target,
     observation: norm,
     checks,
@@ -871,6 +888,16 @@ export async function verifyWindowState({
       })),
       { incompleteReasons: [], aborted: true }
     );
+  const finishTimeLimit = () =>
+    finishVerify(
+      "unknown",
+      validated.predicates.map((_p, index) => ({
+        index,
+        status: "unknown",
+        reason: "time_limit",
+      })),
+      { incompleteReasons: ["time_limit"] }
+    );
 
   if (signal?.aborted) {
     return finishAborted();
@@ -884,6 +911,9 @@ export async function verifyWindowState({
       });
       if (signal?.aborted) {
         return finishAborted();
+      }
+      if (validated.timeoutMs > 0 && nowFn() >= deadlineAt) {
+        return finishTimeLimit();
       }
       if (ownership && ownership.ok === false) {
         const reason = ownership.reason || "observation_unavailable";
@@ -923,12 +953,23 @@ export async function verifyWindowState({
     }
   }
 
+  if (validated.timeoutMs > 0 && nowFn() >= deadlineAt) {
+    return finishTimeLimit();
+  }
+
   for (;;) {
     if (signal?.aborted) {
       return finishAborted();
     }
 
-    const remainingBefore = validated.timeoutMs === 0 ? 450 : Math.max(40, deadlineAt - nowFn());
+    const remainingRaw = validated.timeoutMs === 0 ? 450 : deadlineAt - nowFn();
+    if (validated.timeoutMs > 0 && remainingRaw <= 0) {
+      if (!lastEval) {
+        return finishTimeLimit();
+      }
+      break;
+    }
+    const remainingBefore = validated.timeoutMs === 0 ? 450 : Math.max(1, remainingRaw);
     const targetConstraint =
       pinnedTarget ||
       validated.expectedTarget ||
@@ -942,6 +983,7 @@ export async function verifyWindowState({
     try {
       rawObs = await readObservation({
         remainingBudgetMs: remainingBefore,
+        deadlineAt: validated.timeoutMs > 0 ? deadlineAt : null,
         signal,
         pinnedTarget,
         appIdentity,
@@ -963,6 +1005,9 @@ export async function verifyWindowState({
     samples += 1;
     if (signal?.aborted) {
       return finishAborted();
+    }
+    if (validated.timeoutMs > 0 && nowFn() >= deadlineAt) {
+      return finishTimeLimit();
     }
 
     const isUnavailableObs =

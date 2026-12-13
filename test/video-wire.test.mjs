@@ -385,7 +385,7 @@ test("VideoWebSocketHub enforces Host/Origin/single-use-ticket/control-only RFC6
 
     // Client sends masked ping -> hub replies pong; decode_ready + IDR + rendered -> JPEG polling turns OFF
     ws1.socket.write(makeWsMaskedControlFrame(0x9, Buffer.from("hi")));
-    await manager.handleControl({ viewId: "v1", action: "decode_ready", streamId: sub1b.streamId, generation: 1 });
+    await manager.handleControl({ viewId: "v1", action: "decode_ready", streamId: sub1b.streamId, subscriptionId: sub1b.subscriptionId, generation: 1 });
     assert.equal(keyframeRequests.length >= 1, true);
 
     const idrPayload = Buffer.from([0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21]);
@@ -415,7 +415,7 @@ test("VideoWebSocketHub enforces Host/Origin/single-use-ticket/control-only RFC6
     assert.equal(ws1.frames.filter((f) => f.opcode === 2).length, 2, "IDR must arrive after decode_ready");
     assert.equal(manager.needsJpegPolling(geom1.targetKey), true, "JPEG polling MUST remain active until rendered");
 
-    await manager.handleControl({ viewId: "v1", action: "rendered", streamId: sub1b.streamId, generation: 1, seq: 2 });
+    await manager.handleControl({ viewId: "v1", action: "rendered", streamId: sub1b.streamId, subscriptionId: sub1b.subscriptionId, generation: 1, seq: 2 });
     assert.equal(manager.needsJpegPolling(geom1.targetKey), false, "JPEG polling pauses only after rendered");
 
     // Stale generation AU rejected by hub
@@ -447,7 +447,7 @@ test("VideoWebSocketHub enforces Host/Origin/single-use-ticket/control-only RFC6
     const subSlow = await manager.subscribe({ viewId: "vSlow", targetKey: geom1.targetKey });
     const wsSlow = new WsTestClient(port, subSlow.wsPath);
     await wsSlow.connect();
-    await manager.handleControl({ viewId: "vSlow", action: "decode_ready", streamId: subSlow.streamId, generation: 1 });
+    await manager.handleControl({ viewId: "vSlow", action: "decode_ready", streamId: subSlow.streamId, subscriptionId: subSlow.subscriptionId, generation: 1 });
     // Deliver an IDR first so vSlow exits awaitIdr, then transition it to rendered
     manager.handleVideoPacket({
       type: VIDEO_PACKET_TYPE.ACCESS_UNIT,
@@ -471,7 +471,7 @@ test("VideoWebSocketHub enforces Host/Origin/single-use-ticket/control-only RFC6
       }),
     });
     await new Promise((r) => setTimeout(r, 20));
-    await manager.handleControl({ viewId: "vSlow", action: "rendered", streamId: subSlow.streamId, generation: 1, seq: 3 });
+    await manager.handleControl({ viewId: "vSlow", action: "rendered", streamId: subSlow.streamId, subscriptionId: subSlow.subscriptionId, generation: 1, seq: 3 });
 
     // Force slow backpressure on vSlow's internal subscriber object while pushing AU seq=4
     const slowSubObj = wsHub.getSubscribersForTarget(geom1.targetKey).find((s) => s.viewId === "vSlow");
@@ -1257,8 +1257,8 @@ test("Codex 6.2 regressions: WS permessage-deflate upgrade, strict Close validat
         payload: cfgBuf,
       }),
     });
-    await manager.handleControl({ viewId: "v-issued", action: "decode_ready", streamId: 21, generation: 1 });
-    await manager.handleControl({ viewId: "v-issued", action: "rendered", streamId: 21, generation: 1, seq: 1 });
+    await manager.handleControl({ viewId: "v-issued", action: "decode_ready", streamId: 21, subscriptionId: sub.subscriptionId, generation: 1 });
+    await manager.handleControl({ viewId: "v-issued", action: "rendered", streamId: 21, subscriptionId: sub.subscriptionId, generation: 1, seq: 1 });
 
     assert.equal(
       manager.validateH264FrameRef({
@@ -1280,7 +1280,7 @@ test("Codex 6.2 regressions: WS permessage-deflate upgrade, strict Close validat
       }).code,
       "STALE_VIEW"
     );
-    await manager.handleControl({ viewId: "v-issued", action: "fallback", streamId: 21, reason: "test_drop" });
+    await manager.handleControl({ viewId: "v-issued", action: "fallback", streamId: 21, subscriptionId: sub.subscriptionId, reason: "test_drop" });
     assert.equal(
       manager.validateH264FrameRef({
         transport: "h264",
@@ -1535,6 +1535,7 @@ test("P0-1 video & UI isolation: getViewTransportSummary(null) avoids cross-view
       brokerBootId: "boot-iso",
       action: "rendered",
       streamId: 88,
+      subscriptionId: sub.subscriptionId,
       generation: 1,
       seq: 1,
     });
@@ -2020,6 +2021,7 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
     scopeId: "paseo:s1",
     action: "rendered",
     streamId: 1,
+    subscriptionId: sub.subscriptionId,
     generation: 1,
     seq: 1,
   });
@@ -2108,6 +2110,7 @@ test("P0-2 metrics snapshot immutability, zero sensitive leaks, and read-only Pr
     scopeId: "paseo:s1",
     action: "rendered",
     streamId: 1,
+    subscriptionId: sub.subscriptionId,
     generation: 2,
     seq: 2,
   });
@@ -2247,7 +2250,7 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
     scopeId: "paseo:B",
   });
   assert.equal(subRaceB.mode, "probe");
-  const feedH264Rendered = async (mgrInst, viewId, scopeId, streamId, geom) => {
+  const feedH264Rendered = async (mgrInst, viewId, scopeId, streamId, geom, subscriptionId) => {
     const cfg = Buffer.from(
       JSON.stringify({
         codec: "avc1.42c01f",
@@ -2280,11 +2283,12 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
       scopeId,
       action: "rendered",
       streamId,
+      subscriptionId,
       generation: 1,
       seq: 1,
     });
   };
-  await feedH264Rendered(raceMgr, "v-race", "paseo:B", subRaceB.streamId, g2);
+  await feedH264Rendered(raceMgr, "v-race", "paseo:B", subRaceB.streamId, g2, subRaceB.subscriptionId);
   assert.equal(
     raceMgr.hasLiveStreamForTarget({ pid: 5200, processToken: "5200:t1", windowId: 902 }),
     true
@@ -2312,7 +2316,7 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
     targetKey: g2.targetKey,
     scopeId: "paseo:B",
   });
-  await feedH264Rendered(raceMgr, "v-race2", "paseo:B", subRaceB2.streamId, g2);
+  await feedH264Rendered(raceMgr, "v-race2", "paseo:B", subRaceB2.streamId, g2, subRaceB2.subscriptionId);
   deferredStarts.get(g3.targetKey).reject(new Error("helper_boom"));
   const rejectResult = await subRejectA2;
   assert.equal(rejectResult.reason, "helper_boom");
@@ -2346,7 +2350,7 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
   assert.equal(sharedResA.reason, "subscription_superseded");
   assert.equal(sharedResB.mode, "probe");
   assert.equal(sharedResB.streamId, 777);
-  await feedH264Rendered(raceMgr, "v-shared-B", "paseo:B", 777, gShared);
+  await feedH264Rendered(raceMgr, "v-shared-B", "paseo:B", 777, gShared, sharedResB.subscriptionId);
   await new Promise((r) => setTimeout(r, 90));
   assert.equal(stoppedStreamIds.includes(777), false);
   assert.equal(raceMgr.getViewDiagnostics()["v-shared-B"]?.mode, "h264");
@@ -2438,7 +2442,7 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
     const wsB = new WsTestClient(port, subB.wsPath);
     const upB = await wsB.connect();
     assert.equal(upB.upgraded, true);
-    await feedH264Rendered(wsMgr, "v-ws-reuse", "paseo:B", subB.streamId, gWs);
+    await feedH264Rendered(wsMgr, "v-ws-reuse", "paseo:B", subB.streamId, gWs, subB.subscriptionId);
     assert.equal(wsMgr.getViewDiagnostics()["v-ws-reuse"]?.mode, "h264");
 
     // Stale callbacks for capturedSubA must NOT degrade or affect Scope B's replacement view
@@ -2457,5 +2461,256 @@ test("P0 video lifecycle: pending startStream races and old WS tickets/closures 
     await wsMgr.closeAll();
     wsHub.closeAll();
     await new Promise((r) => server.close(r));
+  }
+});
+
+test("PreviewStreamManager enforces HTTP subscriptionId fencing, same-target JPEG eviction, and concurrent capacity limit", async () => {
+  const stoppedStreamIds = [];
+  let nextStreamId = 100;
+  const deferredStops = new Map();
+  const mgr = new PreviewStreamManager({
+    brokerBootId: "boot-races",
+    maxActiveTargets: 1,
+    warmHoldMs: 40,
+    firstFrameTimeoutMs: 500,
+    wsHub: {
+      issueTicket: ({ viewId, targetKey, streamId, subscriptionId }) =>
+        `t-${viewId}-${targetKey}-${streamId}-${subscriptionId}`,
+      revokeTicketsForView() {},
+      disconnectSubscriber() {},
+      markDecodeReady() {},
+      markAwaitIdr() {},
+      broadcastPacket() {},
+      getSubscribersForTarget: () => [],
+      sendPacket() {},
+    },
+    desktopHelperClient: {
+      getDiagnostics: () => ({
+        available: true,
+        videoAvailable: true,
+        capabilities: { screenRecordingPreflight: true },
+      }),
+      startStream: async () => ({ streamId: ++nextStreamId }),
+      stopStream: async (streamId) => {
+        stoppedStreamIds.push(streamId);
+        const def = deferredStops.get(streamId);
+        if (def) {
+          await def.promise;
+        }
+      },
+      requestKeyframe: async () => {},
+      captureWindowJpeg: async () => null,
+    },
+  });
+
+  const g1 = mgr.syncActiveGeometry({
+    pid: 7100,
+    processToken: "7100:t1",
+    windowId: 101,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  const g2 = mgr.syncActiveGeometry({
+    pid: 7200,
+    processToken: "7200:t1",
+    windowId: 202,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+  const g3 = mgr.syncActiveGeometry({
+    pid: 7300,
+    processToken: "7300:t1",
+    windowId: 303,
+    windowBoundsPt: { x: 0, y: 0, width: 800, height: 600 },
+    jxaTrusted: true,
+  });
+
+  try {
+    // 1. Late HTTP unsubscribe & rendered with stale subscriptionId must NOT destroy or mutate a newer subscription
+    const sub1 = await mgr.subscribe({
+      viewId: "v-order",
+      targetKey: g1.targetKey,
+      scopeId: "paseo:A",
+    });
+    assert.equal(sub1.mode, "probe");
+    assert.ok(sub1.subscriptionId);
+
+    const sub2 = await mgr.subscribe({
+      viewId: "v-order",
+      targetKey: g1.targetKey,
+      scopeId: "paseo:A",
+    });
+    assert.equal(sub2.mode, "probe");
+    assert.ok(sub2.subscriptionId > sub1.subscriptionId);
+
+    const staleUnsub = await mgr.handleControl({
+      viewId: "v-order",
+      scopeId: "paseo:A",
+      action: "unsubscribe",
+      subscriptionId: sub1.subscriptionId,
+      reason: "late_pane_hidden",
+    });
+    assert.equal(staleUnsub.ok, false);
+    assert.equal(staleUnsub.reason, "stale_subscription_id");
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "probe");
+
+    // Missing subscriptionId on unsubscribe after resubscribe must ALSO be rejected
+    const missingSubIdUnsub = await mgr.handleControl({
+      viewId: "v-order",
+      scopeId: "paseo:A",
+      action: "unsubscribe",
+      reason: "legacy_missing_sub_id",
+    });
+    assert.equal(missingSubIdUnsub.ok, false);
+    assert.equal(missingSubIdUnsub.reason, "stale_subscription_id");
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "probe");
+
+    // Even after unsubscribeView deletes a view and the same viewId is reused,
+    // any control request without subscriptionId (e.g. stale rendered / unsubscribe) MUST be rejected!
+    assert.equal(await mgr.unsubscribeView("v-order", { scopeId: "paseo:A", subscriptionId: sub2.subscriptionId }), true);
+    const subReused = await mgr.subscribe({
+      viewId: "v-order",
+      targetKey: g1.targetKey,
+      scopeId: "paseo:A",
+    });
+    assert.equal(subReused.mode, "probe");
+    assert.ok(subReused.subscriptionId > sub2.subscriptionId);
+    for (const missingAction of ["rendered", "decode_ready", "need_idr", "fallback", "unsubscribe"]) {
+      const missingCtrl = await mgr.handleControl({
+        viewId: "v-order",
+        scopeId: "paseo:A",
+        action: missingAction,
+        streamId: subReused.streamId,
+        generation: 1,
+        seq: 1,
+      });
+      assert.equal(missingCtrl.ok, false, `Missing subscriptionId must fail for reused viewId action=${missingAction}`);
+      assert.equal(missingCtrl.reason, "stale_subscription_id");
+    }
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "probe");
+
+    const staleRendered = await mgr.handleControl({
+      viewId: "v-order",
+      scopeId: "paseo:A",
+      action: "rendered",
+      streamId: sub1.streamId,
+      subscriptionId: sub1.subscriptionId,
+      generation: 1,
+      seq: 1,
+    });
+    assert.equal(staleRendered.ok, false);
+    assert.equal(staleRendered.reason, "stale_subscription_id");
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "probe");
+
+    const freshRendered = await mgr.handleControl({
+      viewId: "v-order",
+      scopeId: "paseo:A",
+      action: "rendered",
+      streamId: subReused.streamId,
+      subscriptionId: subReused.subscriptionId,
+      generation: 1,
+      seq: 2,
+    });
+    assert.equal(freshRendered.ok, true);
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "h264");
+
+    // 2. Same-target JPEG downgrade detaches H.264 membership, stops stream after warmHoldMs, and frees capacity
+    const downgrade = await mgr.subscribe({
+      viewId: "v-order",
+      targetKey: g1.targetKey,
+      scopeId: "paseo:A",
+      supportsWebCodecs: false,
+      webCodecsReason: "webcodecs_unavailable",
+    });
+    assert.equal(downgrade.mode, "jpeg");
+    assert.equal(mgr.getViewDiagnostics()["v-order"]?.mode, "jpeg");
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(stoppedStreamIds.includes(subReused.streamId), true, "Downgraded H.264 stream must stop after warmHoldMs");
+
+    // New target g2 can now subscribe cleanly without hitting max_streams_reached
+    const subG2 = await mgr.subscribe({
+      viewId: "v-cap-1",
+      targetKey: g2.targetKey,
+      scopeId: "paseo:B",
+    });
+    assert.equal(subG2.mode, "probe");
+    assert.equal(await mgr.unsubscribeView("v-cap-1", { scopeId: "paseo:B" }), true);
+
+    // 3. Concurrent eviction race: while A awaits deferred stopStream(g2), B takes the single slot for g3;
+    // A must re-check capacity and return max_streams_reached (active streams stay <= 1).
+    let releaseStop;
+    deferredStops.set(subG2.streamId, {
+      promise: new Promise((resolve) => {
+        releaseStop = resolve;
+      }),
+    });
+
+    const raceA = mgr.subscribe({
+      viewId: "v-race-A",
+      targetKey: g1.targetKey,
+      scopeId: "paseo:A",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    const raceB = await mgr.subscribe({
+      viewId: "v-race-B",
+      targetKey: g3.targetKey,
+      scopeId: "paseo:B",
+    });
+    assert.equal(raceB.mode, "probe");
+
+    releaseStop();
+    const resA = await raceA;
+    assert.equal(resA.mode, "jpeg");
+    assert.equal(resA.reason, "max_streams_reached");
+    assert.equal(mgr.getViewDiagnostics()["v-race-B"]?.mode, "probe");
+    assert.equal(mgr.getViewDiagnostics()["v-race-A"]?.mode, "jpeg");
+    const cfg3 = Buffer.from(
+      JSON.stringify({
+        codec: "avc1.42c01f",
+        codedWidth: 800,
+        codedHeight: 600,
+        avcC: buildSampleAvcC().avcC.toString("base64"),
+        targetKey: g3.targetKey,
+        geometryRev: g3.geometryRev,
+      })
+    );
+    mgr.handleVideoPacket({
+      type: VIDEO_PACKET_TYPE.CONFIG,
+      flags: 0,
+      streamId: raceB.streamId,
+      generation: 1,
+      seq: 0,
+      ptsUs: 100n,
+      durationUs: 0,
+      payload: cfg3,
+      rawPacket: encodeVideoPacket({
+        type: VIDEO_PACKET_TYPE.CONFIG,
+        streamId: raceB.streamId,
+        generation: 1,
+        ptsUs: 100n,
+        payload: cfg3,
+      }),
+    });
+    const renderedB = await mgr.handleControl({
+      viewId: "v-race-B",
+      scopeId: "paseo:B",
+      action: "rendered",
+      streamId: raceB.streamId,
+      subscriptionId: raceB.subscriptionId,
+      generation: 1,
+      seq: 1,
+    });
+    assert.equal(renderedB.ok, true);
+    assert.equal(
+      mgr.hasLiveStreamForTarget({ pid: 7300, processToken: "7300:t1", windowId: 303 }),
+      true
+    );
+    assert.equal(
+      mgr.hasLiveStreamForTarget({ pid: 7100, processToken: "7100:t1", windowId: 101 }),
+      false
+    );
+  } finally {
+    await mgr.closeAll();
   }
 });

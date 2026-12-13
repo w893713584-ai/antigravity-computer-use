@@ -1,11 +1,66 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import crypto from "node:crypto";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(__dirname, "..");
+
+export const RUNTIME_FINGERPRINT_FILES = Object.freeze([
+  "src/broker-sidecar.mjs",
+  "src/action-executor.mjs",
+  "src/act-executor.mjs",
+  "src/state-verifier.mjs",
+  "src/action-metrics.mjs",
+  "src/constants.mjs",
+  "src/sidecar-web-adapter.mjs",
+  "src/ui/index.html",
+]);
+
+export function canonicalizeRuntimePath(dirPath) {
+  if (typeof dirPath !== "string" || !dirPath.trim()) return null;
+  const trimmed = dirPath.trim();
+  try {
+    return realpathSync(trimmed);
+  } catch {
+    return path.resolve(trimmed);
+  }
+}
+
+export function readPackageVersion(runtimeDir) {
+  const base = canonicalizeRuntimePath(runtimeDir);
+  if (!base) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(base, "package.json"), "utf8"));
+    return typeof parsed?.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeRuntimeFingerprint(runtimeDir) {
+  const base = canonicalizeRuntimePath(runtimeDir);
+  if (!base) return null;
+  try {
+    const hash = crypto.createHash("sha256");
+    for (const relPath of RUNTIME_FINGERPRINT_FILES) {
+      const content = readFileSync(path.join(base, relPath));
+      hash.update(relPath);
+      hash.update("\0");
+      hash.update(String(content.length));
+      hash.update("\0");
+      hash.update(content);
+      hash.update("\0");
+    }
+    return hash.digest("hex");
+  } catch {
+    return null;
+  }
+}
 
 const HOME = process.env.HOME || homedir();
 

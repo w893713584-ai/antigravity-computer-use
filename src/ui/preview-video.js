@@ -125,6 +125,7 @@
     this.onTransportChange = opts.onTransportChange || function () {};
 
     this.viewId = randomViewId();
+    this.subscriptionId = null;
     this.targetKey = null;
     this.mode = "jpeg";
     this.fallbackReason = null;
@@ -203,15 +204,22 @@
     }
   };
 
-  PreviewVideoController.prototype.unsubscribeServer = function (reason, useKeepalive) {
-    if (!this.hadServerView) return;
-    this.hadServerView = false;
+  PreviewVideoController.prototype.unsubscribeServer = function (reason, useKeepalive, opts) {
+    if (!opts && !this.hadServerView) return;
+    if (!opts) {
+      this.hadServerView = false;
+    }
+    var targetViewId = (opts && opts.viewId) || this.viewId;
+    var targetSubId = opts && opts.subscriptionId !== undefined ? opts.subscriptionId : this.subscriptionId;
     var payload = {
-      viewId: this.viewId,
+      viewId: targetViewId,
       brokerBootId: this.getBrokerBootId(),
       action: "unsubscribe",
       reason: reason || "stop",
     };
+    if (targetSubId !== null && targetSubId !== undefined) {
+      payload.subscriptionId = targetSubId;
+    }
     if (useKeepalive && typeof root.fetch === "function") {
       try {
         var tok = this.getToken ? this.getToken() : "";
@@ -252,6 +260,7 @@
       this.unsubscribeServer(reason, reason === "pagehide");
     }
     this.streamId = 0;
+    this.subscriptionId = null;
     this.configuredGeneration = 0;
     this.renderedGeneration = 0;
     this.latestConfig = null;
@@ -264,7 +273,9 @@
 
   PreviewVideoController.prototype.triggerFallback = function (reason, suppress) {
     var curTarget = this.targetKey;
+    var curViewId = this.viewId;
     var curStreamId = this.streamId;
+    var curSubId = this.subscriptionId;
     var epochNow = this.epoch;
     this.stop(reason);
     if (suppress) {
@@ -274,13 +285,17 @@
     }
     this.onTransportChange({ mode: "jpeg", reason: reason, targetKey: curTarget });
     if (curStreamId && this.apiPost) {
-      this.apiPost("/api/video/control", {
-        viewId: this.viewId,
+      var fallbackPayload = {
+        viewId: curViewId,
         brokerBootId: this.getBrokerBootId(),
         action: "fallback",
         streamId: curStreamId,
         reason: reason,
-      }).catch(function () {});
+      };
+      if (curSubId !== null && curSubId !== undefined) {
+        fallbackPayload.subscriptionId = curSubId;
+      }
+      this.apiPost("/api/video/control", fallbackPayload).catch(function () {});
     }
     return epochNow;
   };
@@ -322,19 +337,29 @@
   PreviewVideoController.prototype.subscribe = function (targetKey) {
     var self = this;
     this.stop("resubscribe");
+    if (!this.hadServerView) {
+      this.viewId = randomViewId();
+    }
     var myEpoch = this.epoch;
+    var reqViewId = this.viewId;
     var support = this.isWebCodecsSupported();
     if (!support.ok) {
       this.suppressedUntilCapabilityChange = true;
       this.onTransportChange({ mode: "jpeg", reason: support.reason, targetKey: targetKey });
       this.hadServerView = true;
       this.apiPost("/api/video/subscribe", {
-        viewId: this.viewId,
+        viewId: reqViewId,
         targetKey: targetKey,
         brokerBootId: this.getBrokerBootId(),
         supportsWebCodecs: false,
         webCodecsReason: support.reason,
-      }).catch(function () {});
+      })
+        .then(function (res) {
+          if (myEpoch === self.epoch && res && res.subscriptionId !== undefined) {
+            self.subscriptionId = res.subscriptionId;
+          }
+        })
+        .catch(function () {});
       return;
     }
 
@@ -343,13 +368,24 @@
     this.onTransportChange({ mode: "jpeg", reason: "probing_h264", targetKey: targetKey });
 
     this.apiPost("/api/video/subscribe", {
-      viewId: this.viewId,
+      viewId: reqViewId,
       targetKey: targetKey,
       brokerBootId: this.getBrokerBootId(),
       supportsWebCodecs: true,
     })
       .then(function (res) {
-        if (myEpoch !== self.epoch || self.targetKey !== targetKey) return;
+        if (myEpoch !== self.epoch || self.targetKey !== targetKey) {
+          if (res && res.subscriptionId !== undefined && (res.viewId || reqViewId)) {
+            self.unsubscribeServer("stale_subscribe_response", false, {
+              viewId: res.viewId || reqViewId,
+              subscriptionId: res.subscriptionId,
+            });
+          }
+          return;
+        }
+        if (res && res.subscriptionId !== undefined) {
+          self.subscriptionId = res.subscriptionId;
+        }
         if (!res || res.mode !== "probe" || !res.wsPath) {
           var r = (res && res.reason) || "jpeg_only";
           var perm =
@@ -516,14 +552,18 @@
                 self.mode = "h264";
                 self.clearTimers();
                 self.onTransportChange({ mode: "h264", reason: null, targetKey: self.targetKey });
-                self.apiPost("/api/video/control", {
+                var renderedPayload = {
                   viewId: self.viewId,
                   brokerBootId: self.getBrokerBootId(),
                   action: "rendered",
                   streamId: self.streamId,
                   generation: pkt.generation,
                   seq: outSeq,
-                }).catch(function () {});
+                };
+                if (self.subscriptionId !== null && self.subscriptionId !== undefined) {
+                  renderedPayload.subscriptionId = self.subscriptionId;
+                }
+                self.apiPost("/api/video/control", renderedPayload).catch(function () {});
               }
             } finally {
               try {
@@ -540,13 +580,17 @@
         });
         self.decoder.configure(decoderCfg);
         self.mode = "decode_ready";
-        self.apiPost("/api/video/control", {
+        var readyPayload = {
           viewId: self.viewId,
           brokerBootId: self.getBrokerBootId(),
           action: "decode_ready",
           streamId: self.streamId,
           generation: pkt.generation,
-        }).catch(function () {});
+        };
+        if (self.subscriptionId !== null && self.subscriptionId !== undefined) {
+          readyPayload.subscriptionId = self.subscriptionId;
+        }
+        self.apiPost("/api/video/control", readyPayload).catch(function () {});
       })
       .catch(function () {
         if (myEpoch === self.epoch) {
@@ -567,13 +611,17 @@
         }
       }, 1000);
     }
-    this.apiPost("/api/video/control", {
+    var idrPayload = {
       viewId: this.viewId,
       brokerBootId: this.getBrokerBootId(),
       action: "need_idr",
       streamId: this.streamId,
       generation: this.configuredGeneration,
-    }).catch(function () {});
+    };
+    if (this.subscriptionId !== null && this.subscriptionId !== undefined) {
+      idrPayload.subscriptionId = this.subscriptionId;
+    }
+    this.apiPost("/api/video/control", idrPayload).catch(function () {});
   };
 
   PreviewVideoController.prototype.handleAccessUnitPacket = function (pkt, myEpoch) {

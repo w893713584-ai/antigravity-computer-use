@@ -8,13 +8,17 @@ import {
   BROKER_INFO_PATH,
   BROKER_SOCKET_PATH,
   MAX_LINE_BUFFER_BYTES,
+  PROJECT_ROOT,
   SCRIPT_RUNNER_APP_PATH,
   SCRIPT_RUNNER_BIN_PATH,
   SIDECAR_PILL_MARKDOWN,
+  canonicalizeRuntimePath,
+  computeRuntimeFingerprint,
   detectBrokerHostContext,
   isLocalHttpPreviewHost,
   isMainModule,
   isStrictlyReadOnlyToolCall,
+  readPackageVersion,
   resolveSafeSystemTmpDir,
   sanitizePreviewScope,
 } from "./constants.mjs";
@@ -238,11 +242,18 @@ export class ComputerUseBrokerServer {
     bringToFrontDrainTimeoutMs = 250,
     maxSseClients = 2,
     reclaimStaleOwner = false,
+    runtimeDir = PROJECT_ROOT,
   } = {}) {
     this.uiToken = uiToken;
     this.socketPath = socketPath;
     this.infoPath = infoPath;
     this.brokerBootId = crypto.randomUUID();
+    const resolvedRuntimeDir = canonicalizeRuntimePath(runtimeDir || PROJECT_ROOT);
+    this.runtimeIdentity = Object.freeze({
+      runtimeDir: resolvedRuntimeDir,
+      packageVersion: readPackageVersion(resolvedRuntimeDir),
+      runtimeFingerprint: computeRuntimeFingerprint(resolvedRuntimeDir),
+    });
     this.hostContext = detectBrokerHostContext(process.env);
     this.scriptRunnerBinPath = scriptRunnerBinPath || SCRIPT_RUNNER_BIN_PATH;
     this.interactDrainTimeoutMs = interactDrainTimeoutMs;
@@ -946,15 +957,12 @@ export class ComputerUseBrokerServer {
     const vs = this.previewStreamManager.getViewTransportSummary(
       resolvedGeom?.targetKey || scopeRec.targetKey
     );
-    const activeMetaWid = scopeRec.activeApp
-      ? this.registry.getMeta(scopeRec.activeApp)?.windowId || null
-      : null;
     scopeRec.targetKey = resolvedGeom?.targetKey || null;
     scopeRec.geometryRev = resolvedGeom?.geometryRev || 1;
     scopeRec.windowId =
       resolvedGeom?.windowId > 0
         ? resolvedGeom.windowId
-        : activeMetaWid || scopeRec.pinnedWindowId || null;
+        : scopeRec.pinnedWindowId || scopeRec.windowId || null;
     if (Array.isArray(availableWindows)) {
       scopeRec.availableWindows = availableWindows;
     }
@@ -1217,6 +1225,7 @@ export class ComputerUseBrokerServer {
     readOnlyOverride = false,
     readOnlyReasonOverride = null,
     resolveReadOnlyOverride = null,
+    preferredWindowId = null,
     scopeRec = null,
   } = {}) {
     const isScoped = Boolean(scopeRec);
@@ -1253,10 +1262,22 @@ export class ComputerUseBrokerServer {
       liveWindows = await this.desktopHelperClient.listWindows(pid).catch(() => []);
     }
 
+    const scopeProvenWid = isScoped
+      ? sameActive && Number(viewState.windowId) > 0
+        ? Number(viewState.windowId)
+        : Number(preferredWindowId) > 0
+          ? Number(preferredWindowId)
+          : null
+      : Number(preferredWindowId) > 0
+        ? Number(preferredWindowId)
+        : null;
+
     const selection = this.previewStreamManager.selectTargetWindow({
       pid,
       meta,
       explicitWindowId: viewState.pinnedWindowId,
+      preferredWindowId: scopeProvenWid,
+      ignoreMetaWindowId: isScoped,
       windows: liveWindows || [],
     });
     if (selection.notFound) {
@@ -1275,15 +1296,19 @@ export class ComputerUseBrokerServer {
     const selectedWid =
       selected?.windowId ||
       viewState.pinnedWindowId ||
-      meta?.tinyWindowOverride?.wid ||
-      meta?.windowId ||
+      scopeProvenWid ||
+      (!isScoped ? meta?.tinyWindowOverride?.wid || meta?.windowId || 0 : 0) ||
       (sameActive ? viewState.windowId : 0) ||
       0;
 
+    const metaWid = Number(meta?.tinyWindowOverride?.wid || meta?.windowId || 0);
+    const canUseMetaBounds =
+      !isScoped || !(selectedWid > 0) || !(metaWid > 0) || metaWid === selectedWid;
     const windowBoundsPt =
       selected?.boundsPt ||
-      normalizeRectPt(meta?.tinyWindowOverride?.bounds) ||
-      normalizeRectPt(meta?.windowBounds) ||
+      (canUseMetaBounds
+        ? normalizeRectPt(meta?.tinyWindowOverride?.bounds) || normalizeRectPt(meta?.windowBounds)
+        : null) ||
       null;
 
     if (!windowBoundsPt) {
@@ -2962,14 +2987,18 @@ export class ComputerUseBrokerServer {
           source: "verify_state",
           checkOwnership: ({ expectedTarget, signal: ownSignal }) =>
             this.checkVerifyTargetOwnership(parsed.app, expectedTarget, { signal: ownSignal }),
-          readObservation: ({ remainingBudgetMs, signal: obsSignal, pinnedTarget, appIdentity }) =>
+          readObservation: ({ remainingBudgetMs, deadlineAt, signal: obsSignal, pinnedTarget, appIdentity }) =>
             raceWithReadOnlyAbort(
               this.sampleWindowObservation({
                 app: parsed.app,
                 windowId: parsed.windowId,
                 expectedTarget: pinnedTarget || parsed.expectedTarget,
                 appIdentity,
-                budgetMs: Math.min(450, Math.max(80, remainingBudgetMs || 450)),
+                budgetMs:
+                  parsed.timeoutMs === 0
+                    ? 450
+                    : Math.min(450, Math.max(1, remainingBudgetMs || 1)),
+                deadlineAt,
                 signal: obsSignal,
                 operation,
               }),
@@ -4069,6 +4098,8 @@ export class ComputerUseBrokerServer {
     expectedTarget = null,
     appIdentity = null,
     budgetMs = 450,
+    deadlineAt = null,
+    nowFn = Date.now,
     signal = null,
     operation = null,
   } = {}) {
@@ -4078,6 +4109,19 @@ export class ComputerUseBrokerServer {
       }
       if (signal?.aborted) {
         return null;
+      }
+      const makeTimeLimitObs = () =>
+        normalizeWindowObservation({
+          source: "native_ax",
+          sourceTrusted: false,
+          walk_complete: false,
+          elements_complete: false,
+          observations_truncated: false,
+          elements: [],
+          incompleteReasons: ["time_limit"],
+        });
+      if (deadlineAt !== null && nowFn() >= deadlineAt) {
+        return makeTimeLimitObs();
       }
       let resolvedIdentity = null;
       if (!expectedTarget && !appIdentity && app) {
@@ -4134,6 +4178,11 @@ export class ComputerUseBrokerServer {
           targetWid = Number(focusObs.wid);
         }
       }
+      if (deadlineAt !== null && nowFn() >= deadlineAt) {
+        return makeTimeLimitObs();
+      }
+      const effectiveBudgetMs =
+        deadlineAt !== null ? Math.min(budgetMs, Math.max(1, deadlineAt - nowFn())) : budgetMs;
       return this.#readWindowObservation(
         {
           bundleId: identity?.bundleId || null,
@@ -4141,7 +4190,7 @@ export class ComputerUseBrokerServer {
           processToken: identity?.processToken || null,
           windowId: targetWid,
         },
-        { budgetMs, signal }
+        { budgetMs: effectiveBudgetMs, signal }
       );
     });
   }
@@ -4336,19 +4385,21 @@ export class ComputerUseBrokerServer {
       }
       if (meta.pid) viewState.pid = meta.pid;
       if (meta.bundleId) viewState.bundleId = meta.bundleId;
-      if (meta.windowTitle && meta.windowTitle !== viewState.windowTitle) {
-        viewState.windowTitle = meta.windowTitle;
-        viewState.appDisplayName = meta.appDisplayName || viewState.appDisplayName;
-        this.webAdapter.broadcastState(scopeId);
-      }
       const img = extractResultImage(res);
       if (img) {
         const dims = img.data ? parseImageDimensions(Buffer.from(img.data, "base64")) : null;
-        if (dims) {
-          viewState.frameWidth = dims.width;
-          viewState.frameHeight = dims.height;
+        if (!scopeRec) {
+          if (meta.windowTitle && meta.windowTitle !== viewState.windowTitle) {
+            viewState.windowTitle = meta.windowTitle;
+            viewState.appDisplayName = meta.appDisplayName || viewState.appDisplayName;
+            this.webAdapter.broadcastState(scopeId);
+          }
+          if (dims) {
+            viewState.frameWidth = dims.width;
+            viewState.frameHeight = dims.height;
+          }
         }
-        await this.#refreshAndPublishPreviewFrame({
+        const published = await this.#refreshAndPublishPreviewFrame({
           app: targetApp,
           pid: viewState.pid,
           img,
@@ -4356,7 +4407,22 @@ export class ComputerUseBrokerServer {
           provenWid: Number(upgraded.override?.wid || meta.windowId || 0) || null,
           forceCheckMultiWindow: true,
           scopeRec,
-        }).catch(() => {});
+        }).catch(() => false);
+        if (scopeRec && published) {
+          if (dims) {
+            viewState.frameWidth = dims.width;
+            viewState.frameHeight = dims.height;
+          }
+          if (meta.windowTitle && meta.windowTitle !== viewState.windowTitle) {
+            viewState.windowTitle = meta.windowTitle;
+            viewState.appDisplayName = meta.appDisplayName || viewState.appDisplayName;
+            this.webAdapter.broadcastState(scopeId);
+          }
+        }
+      } else if (!scopeRec && meta.windowTitle && meta.windowTitle !== viewState.windowTitle) {
+        viewState.windowTitle = meta.windowTitle;
+        viewState.appDisplayName = meta.appDisplayName || viewState.appDisplayName;
+        this.webAdapter.broadcastState(scopeId);
       }
     }
   }
@@ -4414,14 +4480,24 @@ export class ComputerUseBrokerServer {
     const startEpoch = getEpoch();
     let ambiguousEvaluated = false;
     let multiWindowAmbiguous = false;
-    await this.#refreshActivePreviewGeometry({
+    let resolvedSelectedWid = 0;
+    const prevScopeWid =
+      scopeRec && isSame(app) && Number(scopeRec.windowId) > 0 ? Number(scopeRec.windowId) : 0;
+    const preferredWindowId = scopeRec
+      ? prevScopeWid > 0
+        ? prevScopeWid
+        : Number(provenWid || 0) || null
+      : null;
+    const geomRes = await this.#refreshActivePreviewGeometry({
       app,
       pid,
       allowHelperQuery: Boolean(this.desktopHelperClient?.available),
       selectAsActive: !scopeRec,
+      preferredWindowId,
       scopeRec,
       resolveReadOnlyOverride: ({ selectedWid, helperWinCount: liveHelperWinCount }) => {
         ambiguousEvaluated = true;
+        resolvedSelectedWid = Number(selectedWid || 0);
         const helperWinCount = Math.max(Number(minWinCount || 0), liveHelperWinCount);
         multiWindowAmbiguous = Boolean(
           forceCheckMultiWindow &&
@@ -4435,20 +4511,36 @@ export class ComputerUseBrokerServer {
             }
           : null;
       },
-    }).catch(() => {});
+    }).catch(() => null);
     if (getEpoch() !== startEpoch || !isSame(app)) {
-      return;
+      return false;
     }
+    if (scopeRec && geomRes?.notFound) {
+      return false;
+    }
+    const effectiveWid = Number(resolvedSelectedWid || viewState.windowId || 0);
     if (!ambiguousEvaluated && forceCheckMultiWindow) {
       const availWinLen = Array.isArray(viewState.availableWindows)
         ? viewState.availableWindows.length
         : this.previewStreamManager.availableWindows.length;
       const helperWinCount = Math.max(Number(minWinCount || 0), availWinLen);
-      const fallbackWid = Number(viewState.windowId || 0);
       multiWindowAmbiguous = Boolean(
         helperWinCount > 1 &&
-          (!provenWid || (fallbackWid > 0 && provenWid !== fallbackWid))
+          (!provenWid || (effectiveWid > 0 && provenWid !== effectiveWid))
       );
+    }
+    const explicitWindowMismatch = Boolean(
+      (effectiveWid > 0 && provenWid > 0 && provenWid !== effectiveWid) ||
+        (prevScopeWid > 0 && provenWid > 0 && provenWid !== prevScopeWid)
+    );
+    const unprovenScopedWindowFrame = Boolean(
+      scopeRec &&
+        prevScopeWid > 0 &&
+        !provenWid &&
+        !geomRes?.geometry?.singleWindowProven
+    );
+    if (scopeRec && (multiWindowAmbiguous || explicitWindowMismatch || unprovenScopedWindowFrame)) {
+      return false;
     }
     const frameMeta = {
       targetKey: viewState.targetKey,
@@ -4461,6 +4553,7 @@ export class ComputerUseBrokerServer {
     } else {
       this.webAdapter.updateFrameFromImageItem(img, latencyMs, { frameMeta });
     }
+    return true;
   }
 
   async #handleGetWindows({ scopeId = null } = {}) {
@@ -5862,11 +5955,25 @@ export class ComputerUseBrokerServer {
           reply({ error: { code: -32602, message: "Invalid previewScope" } });
           return;
         }
+        const helperDiag =
+          typeof this.desktopHelperClient?.getDiagnostics === "function"
+            ? this.desktopHelperClient.getDiagnostics()
+            : null;
+        const helperPath = helperDiag?.appPath ?? this.desktopHelperClient?.appPath ?? null;
+        const helperConnected = Boolean(
+          helperDiag?.available ?? this.desktopHelperClient?.available ?? false
+        );
         reply({
           result: {
             webPort: this.webAdapter?.webPort || this.webPort || 0,
             uiToken: this.uiToken || "",
             brokerBootId: this.brokerBootId,
+            brokerPid: process.pid,
+            runtimeDir: this.runtimeIdentity.runtimeDir,
+            packageVersion: this.runtimeIdentity.packageVersion,
+            runtimeFingerprint: this.runtimeIdentity.runtimeFingerprint,
+            helperPath,
+            helperConnected,
             ...(scoped.scope ? { previewScope: scoped.scope } : {}),
           },
         });

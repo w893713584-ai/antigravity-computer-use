@@ -134,6 +134,8 @@ export class PreviewStreamManager {
     pid = 0,
     meta = null,
     explicitWindowId = null,
+    preferredWindowId = null,
+    ignoreMetaWindowId = false,
     windows = [],
   } = {}) {
     const normalized = (Array.isArray(windows) ? windows : [])
@@ -152,7 +154,40 @@ export class PreviewStreamManager {
       };
     }
 
-    const provenWid = Number(meta?.tinyWindowOverride?.wid || meta?.windowId || 0);
+    const scopeProvenWid = Number(preferredWindowId) > 0 ? Number(preferredWindowId) : 0;
+    if (scopeProvenWid > 0) {
+      const scopeHit = normalized.find((w) => w.windowId === scopeProvenWid) || null;
+      if (scopeHit) {
+        return {
+          selected: scopeHit,
+          explicitWindowId: false,
+          notFound: false,
+          availableWindows: this.availableWindows,
+        };
+      }
+      if (ignoreMetaWindowId && normalized.length > 0) {
+        return {
+          selected: null,
+          explicitWindowId: false,
+          notFound: true,
+          availableWindows: this.availableWindows,
+        };
+      }
+    }
+
+    if (ignoreMetaWindowId && !(scopeProvenWid > 0) && normalized.length > 1) {
+      return {
+        selected: null,
+        explicitWindowId: false,
+        notFound: true,
+        ambiguous: true,
+        availableWindows: this.availableWindows,
+      };
+    }
+
+    const provenWid = !ignoreMetaWindowId
+      ? Number(meta?.tinyWindowOverride?.wid || meta?.windowId || 0)
+      : 0;
     if (provenWid > 0) {
       const provenHit = normalized.find((w) => w.windowId === provenWid) || null;
       if (provenHit) {
@@ -539,16 +574,15 @@ export class PreviewStreamManager {
         return {
           mode: "jpeg",
           viewId: cleanViewId,
+          subscriptionId: subId,
           targetKey: effectiveKey || null,
           reason,
           brokerBootId: this.brokerBootId,
         };
       }
       this.#clearViewTimers(view);
-      if (view.targetKey !== effectiveKey) {
-        this.#detachViewFromTarget(view, { subscriptionId: prevSubId || undefined });
-        view.targetKey = effectiveKey || null;
-      }
+      this.#detachViewFromTarget(view, { subscriptionId: prevSubId || undefined });
+      view.targetKey = effectiveKey || null;
       view.mode = "jpeg";
       view.streamId = null;
       view.fallbackReason = reason;
@@ -562,6 +596,7 @@ export class PreviewStreamManager {
       return {
         mode: "jpeg",
         viewId: cleanViewId,
+        subscriptionId: subId,
         targetKey: effectiveKey || null,
         reason,
         brokerBootId: this.brokerBootId,
@@ -597,56 +632,58 @@ export class PreviewStreamManager {
     }
 
     let target = this.#targets.get(effectiveKey);
-    if (!target) {
-      if (this.#targets.size >= this.maxActiveTargets) {
-        // Reclaim an idle warm-hold target before rejecting a new active viewer.
-        let evictedKey = null;
-        for (const [candKey, cand] of this.#targets) {
-          if (cand.viewIds.size === 0 && !cand.startingPromise) {
-            evictedKey = candKey;
-            break;
-          }
-        }
-        if (evictedKey) {
-          await this.stopTargetStream(evictedKey, "evicted_for_new_target");
-          if (
-            this.#closed ||
-            this.#views.get(cleanViewId) !== view ||
-            view.subscriptionId !== subId
-          ) {
-            return {
-              mode: "jpeg",
-              viewId: cleanViewId,
-              targetKey: effectiveKey || null,
-              reason: "subscription_superseded",
-              brokerBootId: this.brokerBootId,
-            };
-          }
-          target = this.#targets.get(effectiveKey);
-        } else {
-          return makeFallback("max_streams_reached", false);
+    while (!target && this.#targets.size >= this.maxActiveTargets) {
+      // Reclaim an idle warm-hold target before rejecting a new active viewer.
+      let evictedKey = null;
+      for (const [candKey, cand] of this.#targets) {
+        if (cand.viewIds.size === 0 && !cand.startingPromise) {
+          evictedKey = candKey;
+          break;
         }
       }
-      if (!target) {
-        target = {
-          targetKey: effectiveKey,
-          pid: geom.pid,
-          processToken: geom.processToken,
-          windowId: geom.windowId,
-          geometry: geom,
-          geometryRev: geom.geometryRev,
-          streamId: null,
-          generation: 0,
-          latestConfigPacket: null,
-          latestStatus: null,
-          streamPaused: false,
-          streamPausedReason: null,
-          viewIds: new Set(),
-          warmHoldTimer: null,
-          startingPromise: null,
+      if (!evictedKey) {
+        return makeFallback("max_streams_reached", false);
+      }
+      await this.stopTargetStream(evictedKey, "evicted_for_new_target");
+      if (
+        this.#closed ||
+        this.#views.get(cleanViewId) !== view ||
+        view.subscriptionId !== subId
+      ) {
+        return {
+          mode: "jpeg",
+          viewId: cleanViewId,
+          subscriptionId: subId,
+          targetKey: effectiveKey || null,
+          reason: "subscription_superseded",
+          brokerBootId: this.brokerBootId,
         };
-        this.#targets.set(effectiveKey, target);
       }
+      target = this.#targets.get(effectiveKey);
+    }
+    if (!target) {
+      const latestGeom = this.#geometries.get(effectiveKey);
+      if (!latestGeom || !(latestGeom.pid > 0) || !(latestGeom.windowId > 0)) {
+        return makeFallback("no_target_window", false);
+      }
+      target = {
+        targetKey: effectiveKey,
+        pid: latestGeom.pid,
+        processToken: latestGeom.processToken,
+        windowId: latestGeom.windowId,
+        geometry: latestGeom,
+        geometryRev: latestGeom.geometryRev,
+        streamId: null,
+        generation: 0,
+        latestConfigPacket: null,
+        latestStatus: null,
+        streamPaused: false,
+        streamPausedReason: null,
+        viewIds: new Set(),
+        warmHoldTimer: null,
+        startingPromise: null,
+      };
+      this.#targets.set(effectiveKey, target);
     }
 
     this.#clearWarmHoldTimer(target);
@@ -740,6 +777,7 @@ export class PreviewStreamManager {
     return {
       mode: "probe",
       viewId: cleanViewId,
+      subscriptionId: subId,
       targetKey: effectiveKey,
       streamId: target.streamId,
       generation: target.generation || 0,
@@ -863,6 +901,7 @@ export class PreviewStreamManager {
     scopeId = null,
     action,
     streamId = null,
+    subscriptionId = null,
     generation = null,
     seq = 0,
     reason = null,
@@ -883,6 +922,16 @@ export class PreviewStreamManager {
         code: "VIEW_SCOPE_MISMATCH",
         reason: "view_scope_mismatch",
       };
+    }
+    const hasSubId =
+      subscriptionId !== null &&
+      subscriptionId !== undefined &&
+      String(subscriptionId).trim() !== "";
+    if (
+      Number(view.subscriptionId || 0) > 0 &&
+      (!hasSubId || String(view.subscriptionId) !== String(subscriptionId))
+    ) {
+      return { ok: false, reason: "stale_subscription_id" };
     }
     if (streamId !== null && streamId !== undefined && Number(streamId) !== view.streamId) {
       return { ok: false, reason: "stale_stream_id" };
@@ -950,20 +999,32 @@ export class PreviewStreamManager {
     }
 
     if (action === "unsubscribe") {
-      await this.unsubscribeView(cleanViewId, {
+      const unsubscribed = await this.unsubscribeView(cleanViewId, {
         reason: reason || "client_unsubscribe",
         scopeId: ownerScope,
+        subscriptionId,
       });
-      return { ok: true };
+      return unsubscribed ? { ok: true } : { ok: false, reason: "stale_subscription_id" };
     }
 
     throw new Error(`Unsupported video control action: ${action}`);
   }
 
-  async unsubscribeView(viewId, { reason = "unsubscribed", scopeId = null, allowAnyScope = false } = {}) {
+  async unsubscribeView(
+    viewId,
+    { reason = "unsubscribed", scopeId = null, allowAnyScope = false, subscriptionId = null } = {}
+  ) {
     const view = this.#views.get(viewId);
     if (!view) return false;
     if (!allowAnyScope && view.ownerScope !== normalizeViewScope(scopeId)) {
+      return false;
+    }
+    if (
+      subscriptionId !== null &&
+      subscriptionId !== undefined &&
+      String(subscriptionId).trim() !== "" &&
+      String(view.subscriptionId || "") !== String(subscriptionId)
+    ) {
       return false;
     }
     this.#clearViewTimers(view);

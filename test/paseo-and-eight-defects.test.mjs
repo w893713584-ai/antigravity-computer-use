@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -11,6 +11,7 @@ import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import {
   PROJECT_ROOT,
   REPL_MAX_RESULT_BYTES,
+  RUNTIME_FINGERPRINT_FILES,
   SIDECAR_PILL_MARKDOWN,
   UI_HTML_PATH,
   buildLocalHttpOneTimePillHint,
@@ -28,7 +29,7 @@ import {
   truncateMcpResultTo256KiB,
 } from "../src/repl-schema.mjs";
 import { installCodexComputerUse } from "../scripts/installer-lib.mjs";
-import { runPermissionGuide } from "../scripts/open-permissions.mjs";
+import { runDoctor, runPermissionGuide } from "../scripts/open-permissions.mjs";
 
 function makeShortTmpDir(prefix = "cua-d8-") {
   return mkdtempSync(path.join("/tmp", prefix));
@@ -1609,6 +1610,318 @@ test("P1-1 Paseo MCP verify_state: keeps content[0].text pure JSON and places Pa
     assert.equal(observeCalls, 2);
   } finally {
     await mcp.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-3 end-to-end: runDoctor over real UDS detects symlink OK, post-start disk drift, legacy -32601, and never leaks uiToken", async () => {
+  const dir = makeShortTmpDir("cua-p13-e2e-");
+  const rtDir = path.join(dir, "runtime");
+  const linkRtDir = path.join(dir, "runtime-link");
+  const sock = path.join(dir, "b.sock");
+  const legacySock = path.join(dir, "legacy.sock");
+  const secretToken = "P13_E2E_UI_TOKEN_99999";
+
+  mkdirSync(path.join(rtDir, "src", "ui"), { recursive: true });
+  mkdirSync(path.join(rtDir, "native-runtime", "CUADesktopHelper.app", "Contents", "MacOS"), {
+    recursive: true,
+  });
+  writeFileSync(path.join(rtDir, "package.json"), JSON.stringify({ name: "rt", version: "1.1.6" }));
+  for (const rel of RUNTIME_FINGERPRINT_FILES) {
+    writeFileSync(path.join(rtDir, rel), `// ${rel} baseline\n`);
+  }
+  const helperApp = path.join(rtDir, "native-runtime", "CUADesktopHelper.app");
+  writeFileSync(path.join(helperApp, "Contents", "MacOS", "CUADesktopHelper"), "#!/bin/sh\nexit 0\n", {
+    mode: 0o755,
+  });
+  symlinkSync(rtDir, linkRtDir);
+
+  const fakePeer = {
+    child: null,
+    isConnected: false,
+    async listTools() {
+      return { tools: [] };
+    },
+    async callTool() {
+      return { content: [{ type: "text", text: "[]" }] };
+    },
+    async close() {},
+  };
+  const fakeAx = {
+    enabled: false,
+    async checkPermissions() {
+      return { platform: "darwin", accessibility: true, screenRecording: true };
+    },
+    async close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: secretToken,
+    socketPath: sock,
+    infoPath: null,
+    runtimeDir: rtDir,
+    actionPeer: fakePeer,
+    streamPeer: fakePeer,
+    axBridge: fakeAx,
+    desktopHelperClient: {
+      appPath: helperApp,
+      available: true,
+      getDiagnostics() {
+        return { available: true, appPath: helperApp, pid: process.pid, capabilities: {} };
+      },
+      async setTakeoverTargets() {
+        return true;
+      },
+      async resetTakeoverLatch() {
+        return true;
+      },
+      async close() {},
+    },
+    launchHelperOnStart: false,
+  });
+  const legacyBroker = createFakeUdsBroker(legacySock, (msg) => ({
+    error: { code: -32601, message: `Unknown broker method: ${msg.method}` },
+  }));
+
+  const validSign = async () => ({
+    valid: true,
+    adhoc: false,
+    signingMode: "local_cert",
+    authorities: ["Codex CUA Local Code Signing"],
+  });
+
+  try {
+    await broker.start();
+    await legacyBroker.start();
+
+    // 1. Live UDS sidecar/info with symlinked repo/install dir -> OK, no uiToken leaked
+    const logsOk = [];
+    const okRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: linkRtDir,
+      installDir: linkRtDir,
+      socketPath: sock,
+      inspectCodesignFn: validSign,
+      log: (line) => logsOk.push(String(line)),
+    });
+    assert.equal(okRes.status, "OK");
+    assert.equal(okRes.broker.online, true);
+    assert.equal(okRes.broker.pid, process.pid);
+    assert.equal(okRes.broker.helperConnected, true);
+    assert.equal(logsOk.join("\n").includes(secretToken), false);
+    assert.equal(JSON.stringify(okRes).includes(secretToken), false);
+
+    // 2. Replace core file after startup -> real UDS doctor detects BROKER_RESTART_REQUIRED
+    writeFileSync(path.join(rtDir, "src", "act-executor.mjs"), "// updated on disk\n");
+    const staleRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: rtDir,
+      installDir: rtDir,
+      socketPath: sock,
+      inspectCodesignFn: validSign,
+      log: () => {},
+    });
+    assert.equal(staleRes.status, "BROKER_RESTART_REQUIRED");
+    assert.equal(JSON.stringify(staleRes).includes(secretToken), false);
+
+    // 3. Old UDS broker returning -32601 on sidecar/info -> LEGACY_BROKER
+    const legacyRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: rtDir,
+      installDir: rtDir,
+      socketPath: legacySock,
+      inspectCodesignFn: validSign,
+      log: () => {},
+    });
+    assert.equal(legacyRes.status, "LEGACY_BROKER");
+  } finally {
+    await legacyBroker.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Scoped same-app agents preserve per-scope proven window identity and reject cross-window or ambiguous JPEG frames", async () => {
+  const dir = makeShortTmpDir("cua-same-app-scope-");
+  const sock = path.join(dir, "b.sock");
+  const imgA = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+    "base64"
+  ).toString("base64");
+  const imgB = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAAD416hVAAAADElEQVR42mNk+M8AAwAI/AL+X4YEAAAAAElFTkSuQmCC",
+    "base64"
+  ).toString("base64");
+  let nextToolWid = 101;
+  let nextStreamWid = 202;
+  const multiWindows = [
+    { pid: 9100, windowId: 101, layer: 0, title: "Doc A", alpha: 1, onScreen: true, boundsPt: { x: 0, y: 0, width: 800, height: 600 } },
+    { pid: 9100, windowId: 202, layer: 0, title: "Doc B", alpha: 1, onScreen: true, boundsPt: { x: 820, y: 0, width: 800, height: 600 } },
+  ];
+  const makeStateResp = (wid, title, imgB64) => ({
+    isError: false,
+    content: [
+      {
+        type: "text",
+        text: `App=com.example.shared (pid 9100)\nWindow: "${title}", App: SharedApp.\n\t1 button Ok`,
+      },
+      { type: "image", mimeType: "image/png", data: imgB64 },
+    ],
+  });
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "same-app-tok",
+    socketPath: sock,
+    infoPath: null,
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    runningAppIdentityFn: async (q) =>
+      q === "com.example.shared"
+        ? { alive: true, pid: 9100, bundleId: "com.example.shared", processToken: "9100:t1" }
+        : null,
+    axBridge: {
+      enabled: false,
+      setSyntheticEventTag() {},
+      async close() {},
+    },
+    actionPeer: {
+      async listTools() {
+        return { tools: [{ name: "list_apps" }, { name: "get_app_state" }] };
+      },
+      async callTool(name) {
+        if (name === "list_apps") {
+          return {
+            isError: false,
+            content: [{ type: "text", text: "SharedApp (com.example.shared) [running, pid=9100]\n" }],
+          };
+        }
+        if (name === "get_app_state") {
+          return nextToolWid === 101
+            ? makeStateResp(101, "Doc A", imgA)
+            : makeStateResp(202, "Doc B", imgB);
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+      close() {},
+    },
+    streamPeer: {
+      async listTools() {
+        return { tools: [{ name: "get_app_state" }] };
+      },
+      async callTool(name) {
+        if (name === "get_app_state") {
+          if (nextStreamWid === 0) {
+            return {
+              isError: false,
+              content: [
+                { type: "text", text: `App=com.example.shared (pid 9100)\nWindow: "Unattributed", App: SharedApp.\n` },
+                { type: "image", mimeType: "image/png", data: imgB },
+              ],
+            };
+          }
+          return makeStateResp(nextStreamWid, nextStreamWid === 101 ? "Doc A" : "Doc B", nextStreamWid === 101 ? imgA : imgB);
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+      close() {},
+    },
+    desktopHelperClient: {
+      available: true,
+      getDiagnostics: () => ({ available: true, videoAvailable: false, capabilities: {} }),
+      listWindows: async () => multiWindows,
+      captureWindowJpeg: async () => null,
+      setTakeoverTargets: async () => {},
+      async close() {},
+    },
+  });
+  await broker.start();
+  const webPort = broker.webAdapter.webPort;
+  const token = broker.uiToken;
+  try {
+    // Seed registry screenshot provenance as proven for each agent's own call
+    const origEvalProof = broker.registry.evaluateActionScreenshotProof.bind(broker.registry);
+    broker.registry.evaluateActionScreenshotProof = (meta, opts) => ({
+      ...origEvalProof(meta, opts),
+      proven: true,
+      sameWindowProven: true,
+      singleWindowProven: false,
+      windowCount: 2,
+    });
+    const origRecord = broker.registry.recordMeta.bind(broker.registry);
+    let markWindowProven = true;
+    broker.registry.recordMeta = (key, data, opts) =>
+      origRecord(
+        key,
+        {
+          ...data,
+          ...(markWindowProven ? { windowId: nextToolWid } : { windowId: null }),
+          windowBounds: { x: 0, y: 0, width: 800, height: 600 },
+        },
+        opts
+      );
+
+    // Agent A observes window 101, then Agent B observes window 202 (shared registry now points to 202)
+    nextToolWid = 101;
+    await broker.executeToolCall(
+      "get_app_state",
+      { app: "com.example.shared", include_screenshot: true },
+      { source: "ai", previewScope: "paseo:agent-A" }
+    );
+    nextToolWid = 202;
+    await broker.executeToolCall(
+      "get_app_state",
+      { app: "com.example.shared", include_screenshot: true },
+      { source: "ai", previewScope: "paseo:agent-B" }
+    );
+
+    const stateA1 = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Aagent-A`)
+    ).json();
+    const stateB1 = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Aagent-B`)
+    ).json();
+    assert.equal(stateA1.windowId, 101);
+    assert.equal(stateB1.windowId, 202);
+    const frameSeqABefore = stateA1.frameSeq;
+
+    // Refresh Scope A geometry via /api/windows -> MUST keep window 101 even though shared registry holds 202
+    const winResA = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/windows?token=${token}&scope=paseo%3Aagent-A`)
+    ).json();
+    assert.equal(winResA.ok, true);
+
+    const stateA2 = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Aagent-A`)
+    ).json();
+    assert.equal(stateA2.windowId, 101, "Scoped refresh must prefer scope A's proven window 101 over shared registry window 202");
+    assert.equal(stateA2.frameSeq, frameSeqABefore);
+
+    // If Scope A's window 101 disappears and only window 202 remains, selectTargetWindow MUST NOT bind Scope A to 202
+    const selMissing101 = broker.previewStreamManager.selectTargetWindow({
+      pid: 9100,
+      meta: { windowId: 202 },
+      preferredWindowId: 101,
+      ignoreMetaWindowId: true,
+      windows: [multiWindows[1]],
+    });
+    assert.equal(selMissing101.notFound, true);
+    assert.equal(selMissing101.selected, null);
+
+    // Ambiguous unattributed frame for a brand-new Scope C on the multi-window app must NOT be published
+    markWindowProven = false;
+    nextToolWid = 202;
+    await broker.executeToolCall(
+      "get_app_state",
+      { app: "com.example.shared", include_screenshot: true },
+      { source: "ai", previewScope: "paseo:agent-C" }
+    );
+    const stateC = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}&scope=paseo%3Aagent-C`)
+    ).json();
+    assert.equal(stateC.hasFrame, false, "Ambiguous multi-window frame must be refused in scoped preview");
+    assert.equal(stateC.windowId, null, "Unproven multi-window scoped session must not bind to another window");
+  } finally {
     await broker.close();
     rmSync(dir, { recursive: true, force: true });
   }

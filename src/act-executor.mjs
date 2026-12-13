@@ -655,18 +655,6 @@ export class AtomicActExecutor {
         (explicitWindowPinned || (Number(defaultWindowId) > 0 && wantWid !== Number(defaultWindowId)))
     );
     const rem = () => Math.max(50, Math.min(8000, deadlineAt - Date.now()));
-    const isCompleteObs = (evalOut) => {
-      const o = evalOut?.observation;
-      return Boolean(
-        o?.sourceTrusted &&
-          o?.walk_complete &&
-          o?.elements_complete &&
-          Array.isArray(o?.observations) &&
-          !o?.observations_truncated &&
-          (!Array.isArray(o?.incompleteReasons) || o.incompleteReasons.length === 0) &&
-          !evalOut.checks?.some((c) => c.reason === "process_changed" || c.reason === "window_mismatch")
-      );
-    };
     const mapped = Array.isArray(predicates)
       ? { ok: true, predicates }
       : legacyExpectToPredicates(expectSpec);
@@ -691,6 +679,7 @@ export class AtomicActExecutor {
     let observedWid = null;
     let image = null;
     let winTitle = "";
+    let titleObserved = false;
     let bodyText = "";
 
     focusScope?.enterObservationPhase?.();
@@ -718,12 +707,13 @@ export class AtomicActExecutor {
           if (nativeObs) {
             const evalOut = evaluateObservationPredicates(nativeObs, activePredicates, {
               expectedTarget: dispatchTarget || (wantWid > 0 ? { windowId: wantWid, pid } : null),
+              titleObserved: typeof nativeObs.title === "string",
             });
             this.actionMetrics?.recordRendererCoverage(evalOut.observation);
             return {
               matched: evalOut.status === "satisfied",
               status: evalOut.status,
-              complete: isCompleteObs(evalOut),
+              complete: Boolean(evalOut.complete),
               checks: evalOut.checks,
               incompleteReasons: evalOut.observation?.incompleteReasons || [],
               windowTitle: evalOut.observation?.title || null,
@@ -796,7 +786,10 @@ export class AtomicActExecutor {
         if (stateReadOk && stateWindowProven) {
           const rawText = extractResultText(stateRes);
           const meta = parseSnapshotMetadata(rawText);
-          winTitle = String(meta.windowTitle || "");
+          if (typeof meta.windowTitle === "string") {
+            winTitle = meta.windowTitle;
+            titleObserved = true;
+          }
           bodyText = this.#extractAxBodyText(rawText);
         }
       }
@@ -851,11 +844,12 @@ export class AtomicActExecutor {
           const parsed = JSON.parse(extractResultText(qRes));
           const responseWid = Number(parsed?.window_id || 0);
           if (
-            !winTitle &&
-            parsed?.window_title &&
+            !titleObserved &&
+            typeof parsed?.window_title === "string" &&
             (wantWid > 0 ? responseWid === wantWid : responseWid > 0 && !stateAmbiguousMultiWindow)
           ) {
-            winTitle = String(parsed.window_title);
+            winTitle = parsed.window_title;
+            titleObserved = true;
           }
           if (wantWid > 0 && responseWid > 0 && responseWid !== wantWid) {
             fallbackWindowMismatch = true;
@@ -873,6 +867,9 @@ export class AtomicActExecutor {
           const matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
           if (wantWid > 0 && responseWid === 0) {
             const exactHits = matches.filter((m) => Number(m?.window_id || 0) === wantWid);
+            if (!observedWid && exactHits.length > 0) {
+              observedWid = wantWid;
+            }
             for (const m of exactHits) {
               const txt = m.title || m.description || (typeof m.value === "string" ? m.value : "") || m.text || "";
               if (txt) sharedObsRows.push({ kind: "control", role: m.role || "AXUnknown", text: txt });
@@ -897,14 +894,15 @@ export class AtomicActExecutor {
 
       const titlePreds = activePredicates.filter((p) => p.kind === "window_title");
       const hasTerms = activePredicates.some((p) => p.kind === "text" || p.kind === "any_text");
-      if (wantWid > 0 && titlePreds.length > 0 && !winTitle && pid > 0 && typeof axBridge?.resolveActionTarget === "function") {
+      if (wantWid > 0 && titlePreds.length > 0 && !titleObserved && pid > 0 && typeof axBridge?.resolveActionTarget === "function") {
         const resolvedWin = await axBridge.resolveActionTarget(pid, { wid: wantWid }).catch(() => null);
         await this.#reclaimObservationFocus(focusScope);
         const resWid = Number(resolvedWin?.wid || 0);
         if (resWid === wantWid) {
           if (!observedWid) observedWid = wantWid;
-          if (resolvedWin?.windowTitle) {
-            winTitle = String(resolvedWin.windowTitle);
+          if (typeof resolvedWin?.windowTitle === "string") {
+            winTitle = resolvedWin.windowTitle;
+            titleObserved = true;
           }
         } else if (resWid > 0 && resWid !== wantWid) {
           fallbackWindowMismatch = true;
@@ -934,7 +932,29 @@ export class AtomicActExecutor {
         (stateReadOk && !stateWindowProven && Number(stateAfterMeta?.windowId) > 0
           ? Number(stateAfterMeta.windowId)
           : null) ||
-        (wantWid > 0 ? wantWid : Number(latestMeta?.windowId) > 0 ? Number(latestMeta.windowId) : null);
+        (wantWid > 0
+          ? null
+          : Number(latestMeta?.windowId) > 0
+            ? Number(latestMeta.windowId)
+            : null);
+      const missingWindowObservation = Boolean(
+        wantWid > 0 && !fallbackWindowMismatch && !fallbackTargetWid
+      );
+      if (missingWindowObservation) {
+        return {
+          matched: false,
+          status: "unknown",
+          complete: false,
+          checks: activePredicates.map((_p, index) => ({
+            index,
+            status: "unknown",
+            reason: "observation_unavailable",
+          })),
+          incompleteReasons: [],
+          windowTitle: null,
+          image,
+        };
+      }
       const fallbackObs = {
         target: {
           bundleId: latestMeta?.bundleId || dispatchTarget?.bundleId || null,
@@ -942,7 +962,7 @@ export class AtomicActExecutor {
           processToken: latestMeta?.processToken || dispatchTarget?.processToken || null,
           windowId: fallbackTargetWid,
         },
-        title: winTitle || null,
+        title: titleObserved ? winTitle : null,
         source: "peer_query",
         sourceTrusted: true,
         walk_complete:
@@ -963,14 +983,15 @@ export class AtomicActExecutor {
         dispatchTarget || (wantWid > 0 || pid > 0 ? { windowId: wantWid || null, pid: pid || null } : null);
       const evalOut = evaluateObservationPredicates(fallbackObs, activePredicates, {
         expectedTarget: fallbackExpectedTarget,
+        titleObserved,
       });
       return {
         matched: evalOut.status === "satisfied",
         status: evalOut.status,
-        complete: isCompleteObs(evalOut),
+        complete: Boolean(evalOut.complete),
         checks: evalOut.checks,
         incompleteReasons: evalOut.observation?.incompleteReasons || [],
-        windowTitle: winTitle || null,
+        windowTitle: titleObserved ? winTitle : null,
         image,
       };
     } finally {

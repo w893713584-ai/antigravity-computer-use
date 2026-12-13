@@ -293,6 +293,7 @@ async function main() {
         headers: { "Content-Type": "application/json", "X-Sidecar-Token": brokerToken },
         body: JSON.stringify({
           viewId: "live-verify-view",
+          subscriptionId: subRes.subscriptionId,
           brokerBootId: broker.brokerBootId,
           action: "unsubscribe",
         }),

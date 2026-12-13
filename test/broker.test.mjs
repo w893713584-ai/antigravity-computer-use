@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { BROKER_INFO_PATH, OPEN_COMPUTER_USE_BIN, PROJECT_ROOT, SIDECAR_PILL_MARKDOWN, UI_HTML_PATH } from "../src/constants.mjs";
+import {
+  BROKER_INFO_PATH,
+  OPEN_COMPUTER_USE_BIN,
+  PROJECT_ROOT,
+  RUNTIME_FINGERPRINT_FILES,
+  SIDECAR_PILL_MARKDOWN,
+  UI_HTML_PATH,
+  computeRuntimeFingerprint,
+} from "../src/constants.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { getStaticFallbackTools } from "../src/mcp-server.mjs";
@@ -4428,5 +4436,129 @@ test("P1-1 B3: broker and UDS state/verify sanitize internal exceptions and MCP 
     mcpChild.kill("SIGTERM");
     await new Promise((r) => mockServer.close(r));
     rmSync(mockSock, { force: true });
+  }
+});
+
+test("P1-3: sidecar/info caches runtimeIdentity once, omits it from /api/state & /api/permissions, and handles missing files gracefully", async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "cua-p13-broker-"));
+  const rtDir = path.join(dir, "runtime");
+  const missingRtDir = path.join(dir, "missing-runtime");
+  mkdirSync(path.join(rtDir, "src", "ui"), { recursive: true });
+  mkdirSync(missingRtDir, { recursive: true });
+  writeFileSync(path.join(rtDir, "package.json"), JSON.stringify({ name: "rt", version: "1.1.6" }));
+  for (const rel of RUNTIME_FINGERPRINT_FILES) {
+    writeFileSync(path.join(rtDir, rel), `// ${rel} initial\n`);
+  }
+
+  const token = "broker-p13-secret-token";
+  const sock1 = path.join(dir, "b1.sock");
+  const sock2 = path.join(dir, "b2.sock");
+  const fakeHelper = {
+    appPath: path.join(rtDir, "native-runtime", "CUADesktopHelper.app"),
+    available: true,
+    getDiagnostics() {
+      return {
+        available: true,
+        appPath: this.appPath,
+        pid: 9876,
+        capabilities: {},
+      };
+    },
+    async setTakeoverTargets() {
+      return true;
+    },
+    async resetTakeoverLatch() {
+      return true;
+    },
+    async close() {},
+  };
+  const fakePeer = {
+    child: null,
+    isConnected: false,
+    async listTools() {
+      return { tools: [] };
+    },
+    async callTool() {
+      return { content: [{ type: "text", text: "[]" }] };
+    },
+    async close() {},
+  };
+  const fakeAx = {
+    enabled: false,
+    async checkPermissions() {
+      return { platform: "darwin", accessibility: true, screenRecording: true };
+    },
+    async close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: token,
+    socketPath: sock1,
+    infoPath: null,
+    runtimeDir: rtDir,
+    actionPeer: fakePeer,
+    streamPeer: fakePeer,
+    axBridge: fakeAx,
+    desktopHelperClient: fakeHelper,
+    launchHelperOnStart: false,
+  });
+  const missingFpBroker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: token,
+    socketPath: sock2,
+    infoPath: null,
+    runtimeDir: missingRtDir,
+    actionPeer: fakePeer,
+    streamPeer: fakePeer,
+    axBridge: fakeAx,
+    desktopHelperClient: null,
+    launchHelperOnStart: false,
+  });
+
+  const client1 = new BrokerRpcClient({ socketPath: sock1, autoSpawn: false, enableFallback: false });
+  const client2 = new BrokerRpcClient({ socketPath: sock2, autoSpawn: false, enableFallback: false });
+
+  try {
+    const { webPort } = await broker.start();
+    await missingFpBroker.start();
+
+    const expectedFpAtStart = computeRuntimeFingerprint(rtDir);
+    const infoBefore = await client1.request("sidecar/info", {});
+    assert.equal(infoBefore.brokerPid, process.pid);
+    assert.equal(infoBefore.packageVersion, "1.1.6");
+    assert.equal(infoBefore.runtimeFingerprint, expectedFpAtStart);
+    assert.equal(infoBefore.helperPath, fakeHelper.appPath);
+    assert.equal(infoBefore.helperConnected, true);
+
+    // Mutate a core file AFTER startup -> cached sidecar/info.runtimeFingerprint stays at startup value
+    writeFileSync(path.join(rtDir, "src", "broker-sidecar.mjs"), "// modified after startup\n");
+    const infoAfter = await client1.request("sidecar/info", {});
+    assert.equal(infoAfter.runtimeFingerprint, expectedFpAtStart);
+    assert.notEqual(infoAfter.runtimeFingerprint, computeRuntimeFingerprint(rtDir));
+
+    // HTTP /api/state and /api/permissions must NEVER include runtimeDir or runtimeFingerprint
+    const stateJson = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/state?token=${token}`)
+    ).json();
+    const permJson = await (
+      await fetch(`http://127.0.0.1:${webPort}/api/permissions?token=${token}`)
+    ).json();
+    assert.equal(Object.hasOwn(stateJson, "runtimeDir"), false);
+    assert.equal(Object.hasOwn(stateJson, "runtimeFingerprint"), false);
+    assert.equal(Object.hasOwn(permJson, "runtimeDir"), false);
+    assert.equal(Object.hasOwn(permJson, "runtimeFingerprint"), false);
+
+    // Missing/unreadable core files yield runtimeFingerprint: null without blocking startup
+    const missingInfo = await client2.request("sidecar/info", {});
+    assert.equal(missingInfo.runtimeFingerprint, null);
+    assert.equal(missingInfo.packageVersion, null);
+    assert.equal(missingInfo.helperConnected, false);
+  } finally {
+    await client1.close();
+    await client2.close();
+    await broker.close();
+    await missingFpBroker.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildPreviewScope,
-  isValidScopedLiveViewUrl,
   parseCuaPreviewMessage,
   parseLiveViewUrl,
+  parseScopedLiveViewUrl,
 } from "../shared/link-parser.ts";
 
 const SECRET_TOKEN = "tok_super_secret_12345";
@@ -108,7 +108,7 @@ test("rejects malformed, incomplete, non-loopback, non-canonical, or tampered li
   }
 });
 
-test("buildPreviewScope and isValidScopedLiveViewUrl enforce strict per-agent scope matching", () => {
+test("buildPreviewScope and parseScopedLiveViewUrl enforce strict per-agent scope matching", () => {
   assert.equal(buildPreviewScope("agent-123"), "paseo:agent-123");
   assert.equal(buildPreviewScope(""), null);
   assert.equal(buildPreviewScope(undefined), null);
@@ -121,29 +121,33 @@ test("buildPreviewScope and isValidScopedLiveViewUrl enforce strict per-agent sc
     origin: "http://127.0.0.1:54321",
     scope: "paseo:agent-123",
   });
-  assert.equal(isValidScopedLiveViewUrl(validUrl, "paseo:agent-123"), true);
-  assert.equal(isValidScopedLiveViewUrl(validUrl, "paseo:agent-other"), false);
-  assert.equal(isValidScopedLiveViewUrl(validUrl, null), false);
-  assert.equal(isValidScopedLiveViewUrl(validUrl, ""), false);
-  assert.equal(isValidScopedLiveViewUrl(validUrl, "default"), false);
+  assert.deepEqual(parseScopedLiveViewUrl(validUrl, "paseo:agent-123"), {
+    valid: true,
+    origin: "http://127.0.0.1:54321",
+    scope: "paseo:agent-123",
+  });
+  assert.equal(parseScopedLiveViewUrl(validUrl, "paseo:agent-other").valid, false);
+  assert.equal(parseScopedLiveViewUrl(validUrl, null).valid, false);
+  assert.equal(parseScopedLiveViewUrl(validUrl, "").valid, false);
+  assert.equal(parseScopedLiveViewUrl(validUrl, "default").valid, false);
 
   // Historical links without scope or scope=default work for timeline panel open, NEVER as iframe URLs
   const historical = `http://127.0.0.1:54321/?token=${SECRET_TOKEN}`;
   const defaultScoped = `http://127.0.0.1:54321/?token=${SECRET_TOKEN}&scope=default`;
-  assert.equal(isValidScopedLiveViewUrl(historical, "paseo:agent-123"), false);
-  assert.equal(isValidScopedLiveViewUrl(defaultScoped, "paseo:agent-123"), false);
+  assert.equal(parseScopedLiveViewUrl(historical, "paseo:agent-123").valid, false);
+  assert.equal(parseScopedLiveViewUrl(defaultScoped, "paseo:agent-123").valid, false);
   assert.equal(
-    isValidScopedLiveViewUrl(
+    parseScopedLiveViewUrl(
       `http://127.0.0.1:54321/?token=${SECRET_TOKEN}&token=dup&scope=paseo:agent-123`,
       "paseo:agent-123",
-    ),
+    ).valid,
     false,
   );
   assert.equal(
-    isValidScopedLiveViewUrl(
+    parseScopedLiveViewUrl(
       `http://127.0.0.1:54321/?token=${SECRET_TOKEN}&scope=%20paseo%3Aagent-123`,
       "paseo:agent-123",
-    ),
+    ).valid,
     false,
   );
   const rawNonCanonicalUrls = [
@@ -158,7 +162,7 @@ test("buildPreviewScope and isValidScopedLiveViewUrl enforce strict per-agent sc
   for (const rawBadUrl of rawNonCanonicalUrls) {
     assert.equal(parseLiveViewUrl(rawBadUrl).valid, false, `Expected parseLiveViewUrl invalid for ${rawBadUrl}`);
     assert.equal(
-      isValidScopedLiveViewUrl(rawBadUrl, "paseo:agent-123"),
+      parseScopedLiveViewUrl(rawBadUrl, "paseo:agent-123").valid,
       false,
       `Expected scoped check false for ${rawBadUrl}`,
     );

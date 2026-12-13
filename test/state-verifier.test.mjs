@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1793,5 +1794,135 @@ test("P1-1 REPL app-only verifyState rejects wrong application", async (t) => {
   } finally {
     await client.close();
     await broker.close();
+  }
+});
+
+test("verifyWindowState strictly enforces positive timeoutMs deadline across ownership, queue wait, and sampling while keeping timeoutMs=0 single-sample", async () => {
+  const target = {
+    bundleId: "com.example.Budget",
+    pid: 4444,
+    processToken: "4444:b1",
+    windowId: 88,
+  };
+  const satisfiedObs = {
+    target,
+    title: "Budget",
+    source: "native_ax",
+    sourceTrusted: true,
+    walk_complete: true,
+    elements_complete: true,
+    observations_truncated: false,
+    observations: [{ kind: "text", role: "AXStaticText", text: "Ready" }],
+    elements: [],
+    incompleteReasons: [],
+  };
+
+  // 1. checkOwnership exceeds timeoutMs=10 (takes 150ms) -> unknown/time_limit with 0 samples
+  let clock = 1000;
+  let readCalls = 0;
+  const ownOverrun = await verifyWindowState({
+    expectedTarget: target,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 10,
+    nowFn: () => clock,
+    checkOwnership: async () => {
+      clock += 150;
+      return { ok: true, appIdentity: target };
+    },
+    readObservation: async () => {
+      readCalls += 1;
+      return satisfiedObs;
+    },
+  });
+  assert.equal(ownOverrun.status, "unknown");
+  assert.equal(ownOverrun.samples, 0);
+  assert.equal(ownOverrun.checks[0].reason, "time_limit");
+  assert.equal(readCalls, 0);
+
+  // 1b. checkOwnership fails with process_changed AFTER exhausting timeoutMs=10 -> still unknown/time_limit
+  clock = 1500;
+  const ownFailOverrun = await verifyWindowState({
+    expectedTarget: target,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 10,
+    nowFn: () => clock,
+    checkOwnership: async () => {
+      clock += 150;
+      return { ok: false, reason: "process_changed" };
+    },
+    readObservation: async () => satisfiedObs,
+  });
+  assert.equal(ownFailOverrun.status, "unknown");
+  assert.equal(ownFailOverrun.checks[0].reason, "time_limit");
+
+  // 2. readObservation overruns deadline -> unknown/time_limit (never satisfied)
+  clock = 2000;
+  let seenBudget = null;
+  const sampleOverrun = await verifyWindowState({
+    expectedTarget: target,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 10,
+    nowFn: () => clock,
+    readObservation: async ({ remainingBudgetMs }) => {
+      seenBudget = remainingBudgetMs;
+      clock += 25;
+      return satisfiedObs;
+    },
+  });
+  assert.equal(seenBudget, 10);
+  assert.equal(sampleOverrun.status, "unknown");
+  assert.equal(sampleOverrun.checks[0].reason, "time_limit");
+
+  // 3. timeoutMs=0 preserves single-sample semantics even when ownership/sample takes 150ms
+  clock = 3000;
+  const zeroTimeout = await verifyWindowState({
+    expectedTarget: target,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 0,
+    nowFn: () => clock,
+    checkOwnership: async () => {
+      clock += 150;
+      return { ok: true, appIdentity: target };
+    },
+    readObservation: async () => {
+      clock += 50;
+      return satisfiedObs;
+    },
+  });
+  assert.equal(zeroTimeout.status, "satisfied");
+  assert.equal(zeroTimeout.samples, 1);
+
+  // 4. Broker sampleWindowObservation checks deadline after entering serial queue
+  const dir = mkdtempSync(path.join(tmpdir(), "cua-verify-deadline-"));
+  const sock = path.join(dir, "b.sock");
+  let axObserveCalls = 0;
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    socketPath: sock,
+    infoPath: null,
+    launchHelperOnStart: false,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    actionPeer: { async listTools() { return { tools: [] }; }, async callTool() { return { isError: false, content: [] }; }, close() {} },
+    axBridge: {
+      enabled: true,
+      async observeWindow() {
+        axObserveCalls += 1;
+        return satisfiedObs;
+      },
+      async close() {},
+    },
+  });
+  try {
+    const expiredObs = await broker.sampleWindowObservation({
+      expectedTarget: target,
+      deadlineAt: 5000,
+      nowFn: () => 5050,
+    });
+    assert.equal(expiredObs.sourceTrusted, false);
+    assert.deepEqual(expiredObs.incompleteReasons, ["time_limit"]);
+    assert.equal(axObserveCalls, 0);
+  } finally {
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

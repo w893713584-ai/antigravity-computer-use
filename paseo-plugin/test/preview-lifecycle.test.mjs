@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -510,5 +511,455 @@ test("client/web.ts validates postMessage origin/source/generation, avoids 4s re
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
+  }
+});
+
+test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child processes, validates contracts, and renders 1-line drift notice only on anomaly", async () => {
+  const work = mkdtempSync(path.join(tmpdir(), "paseo-p13-"));
+  const fakeHome = path.join(work, "home");
+  const rtDir = path.join(work, "runtime");
+  const linkRtDir = path.join(work, "runtime-link");
+  const otherDir = path.join(work, "other-runtime");
+  const installedDir = path.join(fakeHome, ".gemini", "codex-style-computer-use");
+  const coreFiles = [
+    "src/broker-sidecar.mjs",
+    "src/action-executor.mjs",
+    "src/act-executor.mjs",
+    "src/state-verifier.mjs",
+    "src/action-metrics.mjs",
+    "src/constants.mjs",
+    "src/sidecar-web-adapter.mjs",
+    "src/ui/index.html",
+  ];
+  const seedRuntime = (dir, version = "1.1.6", marker = "base") => {
+    mkdirSync(path.join(dir, "src", "ui"), { recursive: true });
+    writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "cua", version }));
+    for (const rel of coreFiles) {
+      writeFileSync(path.join(dir, rel), `// ${rel} ${marker}\n`);
+    }
+    writeFileSync(path.join(dir, "src", "mcp-server.mjs"), "// mcp\n");
+  };
+
+  seedRuntime(rtDir, "1.1.6", "v1");
+  seedRuntime(otherDir, "1.1.6", "other");
+  seedRuntime(installedDir, "1.1.6", "drifted-from-repo");
+  symlinkSync(rtDir, linkRtDir);
+
+  const secretToken = "paseo-secret-ui-tok-1234";
+  const prevHome = process.env.HOME;
+  const prevFetch = globalThis.fetch;
+  const execCalls = [];
+  const spawnCalls = [];
+  const readPaths = [];
+  let offlineMode = false;
+  let rpcMode = "normal";
+  let rpcInfoOverride = {};
+  const realFs = require("node:fs");
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("/api/state")) {
+      return {
+        ok: true,
+        async json() {
+          return { scopeId: "paseo:a1", activeApp: "com.apple.TextEdit", windowTitle: "Doc" };
+        },
+      };
+    }
+    if (String(url).includes("/api/permissions")) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            accessibility: true,
+            screenRecording: true,
+            takeoverMode: "enhanced",
+            components: { jxa: { hostAppName: "Paseo.app" }, desktopHelper: { preflight: {} } },
+          };
+        },
+      };
+    }
+    return { ok: false, async json() { return {}; } };
+  };
+
+  try {
+    process.env.HOME = fakeHome;
+    const fakeNet = {
+      createConnection() {
+        const listeners = new Map();
+        return {
+          setEncoding() {},
+          destroy() {},
+          once(ev, cb) {
+            listeners.set(ev, cb);
+            if (offlineMode) {
+              if (ev === "error") {
+                const err = new Error("connect ECONNREFUSED");
+                err.code = "ECONNREFUSED";
+                queueMicrotask(() => cb(err));
+              }
+              return;
+            }
+            if (rpcMode === "eacces") {
+              if (ev === "error") {
+                const err = new Error("permission denied");
+                err.code = "EACCES";
+                queueMicrotask(() => cb(err));
+              }
+              return;
+            }
+            if (rpcMode === "socket_close") {
+              if (ev === "close") queueMicrotask(() => cb());
+              return;
+            }
+            if (rpcMode === "timeout") {
+              return;
+            }
+            if (ev === "connect") queueMicrotask(() => cb());
+          },
+          on(ev, cb) {
+            listeners.set(ev, cb);
+          },
+          write(raw) {
+            const req = JSON.parse(raw.trim());
+            queueMicrotask(() => {
+              if (rpcMode === "unknown_method") {
+                listeners.get("data")?.(
+                  `${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Unknown broker method: sidecar/info" } })}\n`,
+                );
+                return;
+              }
+              listeners.get("data")?.(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  result: {
+                    webPort: 61234,
+                    uiToken: secretToken,
+                    previewScope: "paseo:a1",
+                    brokerPid: process.pid,
+                    brokerBootId: "boot-paseo",
+                    runtimeDir: rtDir,
+                    packageVersion: "1.1.6",
+                    ...rpcInfoOverride,
+                  },
+                })}\n`,
+              );
+            });
+          },
+        };
+      },
+    };
+
+    const brokerMod = loadTsModule("server/broker.ts", {
+      "node:net": fakeNet,
+      "node:fs": {
+        ...realFs,
+        readFileSync(p, ...rest) {
+          readPaths.push(String(p));
+          return realFs.readFileSync(p, ...rest);
+        },
+      },
+      "node:child_process": {
+        spawn(bin, args) {
+          spawnCalls.push({ bin, args });
+          return { on() {}, unref() {} };
+        },
+      },
+      "@getpaseo/plugin/server": {
+        execCommand: async (cmd, args) => {
+          execCalls.push({ cmd, args });
+          return { stdout: "", stderr: "" };
+        },
+      },
+    });
+    const contractsMod = loadTsModule("shared/contracts.ts", {});
+    const expectedFp = brokerMod.computeRuntimeFingerprint(rtDir);
+    assert.ok(expectedFp);
+    readPaths.length = 0;
+
+    // 1. Symlinked configuredRuntimeDir + matching identity -> OK, schema parses, zero child processes
+    //    and zero repeated core source reads across consecutive 4s polls
+    rpcInfoOverride = { runtimeDir: linkRtDir, runtimeFingerprint: expectedFp };
+    const firstOkSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: linkRtDir,
+    });
+    assert.equal(firstOkSnap.drift.code, "OK");
+    assert.equal(firstOkSnap.drift.message, null);
+    contractsMod.cuaStatusRpc.output.parse(firstOkSnap);
+    const readsAfterFirstPoll = readPaths.length;
+    assert.ok(readsAfterFirstPoll > 0, "First poll populates cached expected identity");
+
+    for (let i = 0; i < 4; i += 1) {
+      const okSnap = await brokerMod.getBrokerStatusSnapshot({
+        agentId: "a1",
+        configuredRuntimeDir: linkRtDir,
+      });
+      assert.equal(okSnap.drift.code, "OK");
+      assert.equal(okSnap.drift.message, null);
+      contractsMod.cuaStatusRpc.output.parse(okSnap);
+    }
+    assert.equal(
+      readPaths.length,
+      readsAfterFirstPoll,
+      "Consecutive polls must NOT re-read core source files or recompute SHA-256",
+    );
+    assert.equal(execCalls.length, 0);
+    assert.equal(spawnCalls.length, 0);
+
+    // 2. Runtime dir mismatch -> RUNTIME_DIR_MISMATCH (no uiToken)
+    rpcInfoOverride = { runtimeDir: otherDir, runtimeFingerprint: brokerMod.computeRuntimeFingerprint(otherDir) };
+    const mismatchSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(mismatchSnap.drift.code, "RUNTIME_DIR_MISMATCH");
+    assert.equal(mismatchSnap.drift.message.includes(secretToken), false);
+    contractsMod.cuaStatusRpc.output.parse(mismatchSnap);
+
+    // 3. Stale broker fingerprint vs cached expected identity (or refreshed after runtime dir switch) -> BROKER_RESTART_REQUIRED
+    writeFileSync(path.join(rtDir, "src", "constants.mjs"), "// modified on disk\n");
+    brokerMod.invalidateExpectedRuntimeIdentityCache();
+    rpcInfoOverride = { runtimeDir: rtDir, runtimeFingerprint: expectedFp };
+    const restartSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(restartSnap.drift.code, "BROKER_RESTART_REQUIRED");
+    contractsMod.cuaStatusRpc.output.parse(restartSnap);
+
+    // 4. Null fingerprint -> UNKNOWN
+    rpcInfoOverride = { runtimeDir: rtDir, runtimeFingerprint: null };
+    const unknownSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(unknownSnap.drift.code, "UNKNOWN");
+
+    // 5. Legacy broker missing fields & -32601 -> LEGACY_BROKER; startBrokerIfNeeded MUST NOT spawn duplicate broker
+    rpcInfoOverride = { runtimeDir: undefined, packageVersion: undefined, runtimeFingerprint: undefined };
+    const legacyFieldsSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(legacyFieldsSnap.drift.code, "LEGACY_BROKER");
+
+    rpcMode = "unknown_method";
+    const legacyMethodSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(legacyMethodSnap.drift.code, "LEGACY_BROKER");
+    const legacyStartRes = await brokerMod.startBrokerIfNeeded({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(legacyStartRes.ok, false);
+    assert.equal(spawnCalls.length, 0, "Legacy broker (-32601) must never trigger spawning a second broker");
+
+    // 5b. Non-offline probe failures (EACCES, socket close) -> UNKNOWN and MUST NOT spawn duplicate broker
+    rpcMode = "eacces";
+    const eaccesSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(eaccesSnap.drift.code, "UNKNOWN");
+    const eaccesStartRes = await brokerMod.startBrokerIfNeeded({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(eaccesStartRes.ok, false);
+    assert.equal(spawnCalls.length, 0);
+
+    rpcMode = "socket_close";
+    const closedStartRes = await brokerMod.startBrokerIfNeeded({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(closedStartRes.ok, false);
+    assert.equal(spawnCalls.length, 0);
+    rpcMode = "normal";
+
+    // 6. Auto-detected ~/.gemini/codex-style-computer-use matching running broker -> OK without deep repo diff in polling,
+    //    while explicit invalid configuredRuntimeDir MUST NOT silently fall back and return OK
+    const installedFp = brokerMod.computeRuntimeFingerprint(installedDir);
+    readPaths.length = 0;
+    rpcInfoOverride = { runtimeDir: installedDir, runtimeFingerprint: installedFp };
+    const autoSnap1 = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: "",
+    });
+    assert.equal(autoSnap1.drift.code, "OK");
+    const readsAfterAuto1 = readPaths.length;
+    const autoSnap2 = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: "",
+    });
+    assert.equal(autoSnap2.drift.code, "OK");
+    assert.equal(readPaths.length, readsAfterAuto1, "Auto-detected runtime poll must stay cached with zero re-reads");
+
+    const invalidConfiguredDir = path.join(work, "missing-custom-runtime");
+    mkdirSync(invalidConfiguredDir, { recursive: true });
+    const invalidCfgSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: invalidConfiguredDir,
+    });
+    assert.equal(invalidCfgSnap.drift.code, "RUNTIME_DIR_MISMATCH");
+    assert.ok(invalidCfgSnap.drift.message);
+    contractsMod.cuaStatusRpc.output.parse(invalidCfgSnap);
+
+    // 6b. RPC timeout -> UNKNOWN and startBrokerIfNeeded MUST NOT spawn duplicate broker
+    rpcMode = "timeout";
+    const timeoutStartRes = await brokerMod.startBrokerIfNeeded({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(timeoutStartRes.ok, false);
+    assert.match(timeoutStartRes.message, /timed out/i);
+    assert.equal(spawnCalls.length, 0);
+    rpcMode = "normal";
+
+    // 7. Offline broker (ECONNREFUSED) -> BROKER_OFFLINE without spawning during status poll
+    offlineMode = true;
+    const offlineSnap = await brokerMod.getBrokerStatusSnapshot({
+      agentId: "a1",
+      configuredRuntimeDir: rtDir,
+    });
+    assert.equal(offlineSnap.brokerRunning, false);
+    assert.equal(offlineSnap.drift.code, "BROKER_OFFLINE");
+    assert.equal(execCalls.length, 0);
+    assert.equal(spawnCalls.length, 0);
+
+    // 8. panel.tsx renders single-line cua-drift-notice ONLY on drift/anomaly (never on OK or BROKER_OFFLINE)
+    let currentMockStatus = null;
+    const el = (type, props, ...children) => ({ type, props: { ...(props || {}), children } });
+    const panelMod = loadTsModule("client/panel.tsx", {
+      "@getpaseo/plugin/client": { useRpc: () => async () => currentMockStatus },
+      "@getpaseo/plugin/client/ui": {
+        Icon: (p) => el("Icon", p),
+        Loading: (p) => el("Loading", p),
+        ScrollView: (p) => el("ScrollView", p),
+        useToast: () => ({ show() {}, error() {} }),
+      },
+      "@tanstack/react-query": {
+        useQuery: () => ({ data: currentMockStatus, isLoading: false, refetch: async () => {} }),
+        useMutation: () => ({ isPending: false, mutate() {} }),
+        useQueryClient: () => ({ invalidateQueries: async () => {} }),
+      },
+      react: {
+        useEffect() {},
+        useLayoutEffect() {},
+        useMemo: (fn) => fn(),
+        useRef: (v) => ({ current: v }),
+        useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+      },
+      "react-native": {
+        Platform: { OS: "web" },
+        Pressable: (p) => el("Pressable", p),
+        Text: (p) => el("Text", p),
+        View: (p) => el("View", p),
+      },
+      "react/jsx-runtime": {
+        jsx: (type, props) => el(type, props, props?.children),
+        jsxs: (type, props) => el(type, props, ...(Array.isArray(props?.children) ? props.children : [props?.children])),
+      },
+    });
+    const collectTestIds = (node, out = []) => {
+      if (!node || typeof node !== "object") return out;
+      if (Array.isArray(node)) {
+        for (const item of node) collectTestIds(item, out);
+        return out;
+      }
+      if (node.props?.testID) out.push(node);
+      collectTestIds(node.props?.children, out);
+      return out;
+    };
+    const renderPanel = (snap) => {
+      currentMockStatus = snap;
+      return panelMod.ComputerUsePanel({
+        theme: {
+          colors: {
+            surface0: "#000",
+            surface1: "#111",
+            surface2: "#222",
+            border: "#333",
+            foreground: "#fff",
+            foregroundMuted: "#999",
+            accent: "#09f",
+            accentForeground: "#fff",
+            statusSuccess: "#0f0",
+            statusWarning: "#fa0",
+            statusDanger: "#f00",
+          },
+        },
+        layout: { compact: false },
+        host: { id: "h1" },
+        params: { agentId: "a1" },
+      });
+    };
+
+    const baseSnap = {
+      platform: "darwin",
+      supported: true,
+      runtimeDir: rtDir,
+      runtimeFound: true,
+      brokerRunning: true,
+      webPort: 61234,
+      liveViewUrl: `http://127.0.0.1:61234/?token=${secretToken}&scope=paseo%3Aa1`,
+      previewScope: "paseo:a1",
+      activeApp: "com.apple.TextEdit",
+      windowTitle: "Doc",
+      paused: false,
+      pauseEpoch: 0,
+      takeoverMode: "enhanced",
+      permissions: {
+        accessibility: true,
+        screenRecording: true,
+        helperAccessibility: true,
+        helperScreenRecording: true,
+        helperInputMonitoring: true,
+        hostAppName: "Paseo.app",
+      },
+      error: null,
+    };
+
+    const okTree = renderPanel({ ...baseSnap, drift: { code: "OK", message: null } });
+    assert.equal(
+      collectTestIds(okTree).some((n) => n.props.testID === "cua-drift-notice"),
+      false,
+    );
+
+    const offlineTree = renderPanel({
+      ...baseSnap,
+      brokerRunning: false,
+      liveViewUrl: null,
+      drift: { code: "BROKER_OFFLINE", message: "Local Computer Use broker is offline." },
+    });
+    assert.equal(
+      collectTestIds(offlineTree).some((n) => n.props.testID === "cua-drift-notice"),
+      false,
+    );
+
+    const driftTree = renderPanel({
+      ...baseSnap,
+      drift: { code: "BROKER_RESTART_REQUIRED", message: "Runtime changed; restart broker." },
+    });
+    const driftNodes = collectTestIds(driftTree).filter((n) => n.props.testID === "cua-drift-notice");
+    assert.equal(driftNodes.length, 1);
+    assert.equal(JSON.stringify(driftNodes[0]).includes(secretToken), false);
+
+    const cardDriftTree = renderPanel({
+      ...baseSnap,
+      liveViewUrl: null,
+      drift: { code: "LEGACY_BROKER", message: "Legacy broker; restart to upgrade." },
+    });
+    const cardDriftNodes = collectTestIds(cardDriftTree).filter((n) => n.props.testID === "cua-drift-notice");
+    assert.equal(cardDriftNodes.length, 1);
+    assert.equal(cardDriftNodes[0].props.numberOfLines, 1);
+    assert.equal(JSON.stringify(cardDriftNodes[0]).includes(secretToken), false);
+  } finally {
+    process.env.HOME = prevHome;
+    globalThis.fetch = prevFetch;
+    rmSync(work, { recursive: true, force: true });
   }
 });

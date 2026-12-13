@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
-import { DESKTOP_HELPER_BIN_PATH, PROJECT_ROOT } from "../src/constants.mjs";
+import {
+  DESKTOP_HELPER_BIN_PATH,
+  PROJECT_ROOT,
+  RUNTIME_FINGERPRINT_FILES,
+  computeRuntimeFingerprint,
+} from "../src/constants.mjs";
 import {
   MACOS_PERMISSION_KINDS,
   collectMissingPermissions,
@@ -21,7 +33,7 @@ import {
   resolveCodesignIdentity,
   verifyNativeAppBundle,
 } from "../src/native-distribution.mjs";
-import { runPermissionGuide } from "../scripts/open-permissions.mjs";
+import { parseCliArgs, runDoctor, runPermissionGuide } from "../scripts/open-permissions.mjs";
 import {
   generateLocalCodesignArtifacts,
   setupLocalCodesignCertificate,
@@ -660,4 +672,291 @@ test("CUADesktopHelper --check-permissions emits structured JSON without prompti
   assert.equal(typeof parsed.inputMonitoring, "boolean");
   assert.equal(Array.isArray(parsed.missing), true);
   assert.equal(readFileSync(path.join(PROJECT_ROOT, "src", "ui", "index.html"), "utf8").includes(".innerHTML"), false);
+});
+
+function createFakeRuntimeTree(rootDir, { version = "1.1.6", marker = "v1" } = {}) {
+  mkdirSync(path.join(rootDir, "src", "ui"), { recursive: true });
+  mkdirSync(path.join(rootDir, "native-runtime", "CUADesktopHelper.app", "Contents", "MacOS"), {
+    recursive: true,
+  });
+  writeFileSync(path.join(rootDir, "package.json"), JSON.stringify({ name: "cua-test", version }, null, 2));
+  for (const rel of RUNTIME_FINGERPRINT_FILES) {
+    writeFileSync(path.join(rootDir, rel), `// ${rel} :: ${marker}\n`);
+  }
+  writeFileSync(
+    path.join(rootDir, "native-runtime", "CUADesktopHelper.app", "Contents", "MacOS", "CUADesktopHelper"),
+    "#!/bin/sh\nexit 0\n",
+    { mode: 0o755 }
+  );
+  return rootDir;
+}
+
+test("P1-3: parseCodesignOutput reports unknown on empty/unparseable metadata and runDoctor checks all drift/signing states without side effects", async () => {
+  // 1. Unknown codesign classification must NEVER misreport local_cert
+  const emptyParsed = parseCodesignOutput("");
+  assert.equal(emptyParsed.signingMode, "unknown");
+  assert.equal(emptyParsed.adhoc, false);
+  assert.deepEqual(emptyParsed.authorities, []);
+
+  const garbageParsed = parseCodesignOutput("Executable=/tmp/foo\nFormat=app bundle\n");
+  assert.equal(garbageParsed.signingMode, "unknown");
+
+  // 2. CLI arg parsing keeps --check-only intact and routes --doctor separately
+  assert.deepEqual(parseCliArgs(["--check-only"]), {
+    kind: "all",
+    register: false,
+    open: false,
+    doctor: false,
+  });
+  assert.deepEqual(parseCliArgs(["--doctor"]), {
+    kind: "all",
+    register: true,
+    open: true,
+    doctor: true,
+  });
+
+  const work = mkdtempSync(path.join("/tmp", "cua-p13-doc-"));
+  try {
+    const sourceDir = createFakeRuntimeTree(path.join(work, "source"), { version: "1.1.6", marker: "same" });
+    const installDir = createFakeRuntimeTree(path.join(work, "install"), { version: "1.1.6", marker: "same" });
+    const thirdDir = createFakeRuntimeTree(path.join(work, "third"), { version: "1.1.6", marker: "third" });
+    const linkSource = path.join(work, "link-source");
+    const linkInstall = path.join(work, "link-install");
+    symlinkSync(sourceDir, linkSource);
+    symlinkSync(installDir, linkInstall);
+
+    const expectedFp = computeRuntimeFingerprint(installDir);
+    assert.ok(expectedFp);
+    const secretToken = "SECRET_UI_TOKEN_P13_DO_NOT_LEAK";
+    const validSign = async () => ({
+      valid: true,
+      adhoc: false,
+      signingMode: "local_cert",
+      identifier: "io.codexstyle.cua.desktop-helper.dev",
+      teamId: null,
+      authorities: [DEFAULT_LOCAL_CODESIGN_IDENTITY],
+      cdhash: "abcd1234",
+    });
+
+    // 3. Symlinked paths with matching content & identity -> OK (no false mismatch/drift)
+    const okLogs = [];
+    const okRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: linkSource,
+      installDir: linkInstall,
+      socketPath: path.join(work, "unused.sock"),
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: secretToken,
+        brokerPid: 4242,
+        brokerBootId: "boot-ok",
+        runtimeDir: linkInstall,
+        packageVersion: "1.1.6",
+        runtimeFingerprint: expectedFp,
+        helperPath: path.join(linkInstall, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: validSign,
+      log: (line) => okLogs.push(String(line)),
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, "OK");
+    assert.deepEqual(okRes.codes, ["OK"]);
+    assert.equal(okLogs.join("\n").includes(secretToken), false);
+    assert.equal(JSON.stringify(okRes).includes(secretToken), false);
+
+    // 4. Same version + different core file content -> SOURCE_INSTALL_DRIFT
+    writeFileSync(path.join(sourceDir, "src", "constants.mjs"), "// modified same version\n");
+    const sameVerDrift = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir,
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: secretToken,
+        brokerPid: 4242,
+        brokerBootId: "boot-1",
+        runtimeDir: installDir,
+        packageVersion: "1.1.6",
+        runtimeFingerprint: expectedFp,
+        helperPath: path.join(installDir, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: validSign,
+      log: () => {},
+    });
+    assert.equal(sameVerDrift.status, "SOURCE_INSTALL_DRIFT");
+
+    // 5. Different version + 3 distinct paths + multi-issue printing
+    writeFileSync(path.join(sourceDir, "package.json"), JSON.stringify({ name: "cua-test", version: "1.2.0" }));
+    const multiLogs = [];
+    const multiRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir,
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: secretToken,
+        brokerPid: 4242,
+        brokerBootId: "boot-3path",
+        runtimeDir: thirdDir,
+        packageVersion: "1.1.6",
+        runtimeFingerprint: computeRuntimeFingerprint(thirdDir),
+        helperPath: path.join(thirdDir, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: validSign,
+      log: (line) => multiLogs.push(String(line)),
+    });
+    assert.equal(multiRes.codes.includes("RUNTIME_DIR_MISMATCH"), true);
+    assert.equal(multiRes.codes.includes("SOURCE_INSTALL_DRIFT"), true);
+    assert.match(multiLogs.join("\n"), /RUNTIME_DIR_MISMATCH/);
+    assert.match(multiLogs.join("\n"), /SOURCE_INSTALL_DRIFT/);
+    assert.equal(multiLogs.join("\n").includes(secretToken), false);
+
+    // 6. Post-start file replacement on broker runtimeDir -> BROKER_RESTART_REQUIRED
+    writeFileSync(path.join(thirdDir, "src", "state-verifier.mjs"), "// replaced after startup\n");
+    const staleRestartRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir: sourceDir,
+      expectedRuntimeDir: thirdDir,
+      querySidecarInfoFn: async () => ({
+        webPort: 61234,
+        uiToken: secretToken,
+        brokerPid: 4242,
+        brokerBootId: "boot-stale",
+        runtimeDir: thirdDir,
+        packageVersion: "1.1.6",
+        runtimeFingerprint: "0".repeat(64),
+        helperPath: path.join(thirdDir, "native-runtime", "CUADesktopHelper.app"),
+        helperConnected: true,
+      }),
+      inspectCodesignFn: validSign,
+      log: () => {},
+    });
+    assert.equal(staleRestartRes.status, "BROKER_RESTART_REQUIRED");
+
+    // 7. Legacy broker missing runtime identity fields -> LEGACY_BROKER
+    const legacyRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir: sourceDir,
+      querySidecarInfoFn: async () => ({ webPort: 61234, uiToken: secretToken, brokerBootId: "old" }),
+      inspectCodesignFn: validSign,
+      log: () => {},
+    });
+    assert.equal(legacyRes.status, "LEGACY_BROKER");
+
+    // 8. Signing modes: adhoc, developer_id, unknown, and invalid
+    for (const [mode, signPayload, expectedStatus] of [
+      ["adhoc", { valid: true, adhoc: true, signingMode: "adhoc", authorities: [], teamId: null }, "OK"],
+      ["developer_id", { valid: true, adhoc: false, signingMode: "developer_id", teamId: "TEAM123", authorities: ["Developer ID Application: Test"] }, "OK"],
+      ["unknown", { valid: true, adhoc: false, authorities: [], teamId: null }, "UNKNOWN"],
+      ["invalid", { valid: false, error: `bad sig ${secretToken}` }, "HELPER_SIGNATURE_INVALID"],
+    ]) {
+      const signRes = await runDoctor({
+        platform: "darwin",
+        repoRoot: sourceDir,
+        installDir: sourceDir,
+        querySidecarInfoFn: async () => ({
+          webPort: 61234,
+          uiToken: secretToken,
+          brokerPid: 4242,
+          brokerBootId: "boot-sign",
+          runtimeDir: sourceDir,
+          packageVersion: "1.2.0",
+          runtimeFingerprint: computeRuntimeFingerprint(sourceDir),
+          helperPath: path.join(sourceDir, "native-runtime", "CUADesktopHelper.app"),
+          helperConnected: true,
+        }),
+        inspectCodesignFn: async () => signPayload,
+        log: () => {},
+      });
+      assert.equal(signRes.status, expectedStatus, `Expected ${expectedStatus} for mode ${mode}`);
+      assert.equal(JSON.stringify(signRes).includes(secretToken), false);
+      if (mode === "unknown") {
+        assert.equal(signRes.helper.signingMode, "unknown");
+      }
+    }
+
+    // 9. Broker offline via real BrokerRpcClient (autoSpawn: false, enableFallback: false) & CLI --doctor subprocess
+    const offlineSock = path.join(work, "missing-broker.sock");
+    const offlineLogs = [];
+    const offlineRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir: sourceDir,
+      socketPath: offlineSock,
+      inspectCodesignFn: validSign,
+      log: (line) => offlineLogs.push(String(line)),
+    });
+    assert.equal(offlineRes.status, "BROKER_OFFLINE");
+    assert.equal(offlineRes.broker.online, false);
+
+    const { stdout: cliOut } = await execFileAsync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "scripts", "open-permissions.mjs"), "--doctor"],
+      {
+        env: {
+          ...process.env,
+          HOME: path.join(work, "isolated-home"),
+          AGY_CUA_BROKER_SOCK: offlineSock,
+        },
+        timeout: 8000,
+      }
+    );
+    assert.match(cliOut, /BROKER_OFFLINE/);
+    assert.equal(cliOut.includes("uiToken"), false);
+
+    // 10. RPC exception path containing token=DEMO_FAKE_TOKEN must never leak secret in logs or returned issues
+    const leakLogs = [];
+    const leakRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir: sourceDir,
+      socketPath: offlineSock,
+      querySidecarInfoFn: async () => {
+        const err = new Error("RPC failed at http://127.0.0.1:9999/?token=DEMO_FAKE_TOKEN&x=1");
+        err.code = "EPROTO";
+        throw err;
+      },
+      inspectCodesignFn: async () => ({
+        valid: false,
+        adhoc: false,
+        signingMode: "unknown",
+        error: "codesign failed uiToken=DEMO_FAKE_TOKEN_2",
+      }),
+      log: (line) => leakLogs.push(String(line)),
+    });
+    assert.equal(leakLogs.join("\n").includes("DEMO_FAKE_TOKEN"), false);
+    assert.equal(JSON.stringify(leakRes).includes("DEMO_FAKE_TOKEN"), false);
+    assert.ok(leakRes.issues.some((i) => i.code === "UNKNOWN" && i.message.includes("EPROTO")));
+
+    // 10b. Token embedded in dynamic broker fields (e.g. runtimeFingerprint / helperPath) is redacted before log truncation & in return object
+    const fieldLeakLogs = [];
+    const fieldSecret = "SUPERSECRETTOKEN9999";
+    const fieldLeakRes = await runDoctor({
+      platform: "darwin",
+      repoRoot: sourceDir,
+      installDir: sourceDir,
+      socketPath: offlineSock,
+      querySidecarInfoFn: async () => ({
+        brokerPid: 999,
+        brokerBootId: `boot-${fieldSecret}`,
+        uiToken: fieldSecret,
+        runtimeDir: sourceDir,
+        packageVersion: "1.1.6",
+        runtimeFingerprint: `${fieldSecret}abcdef`,
+        helperPath: `/tmp/${fieldSecret}/CUADesktopHelper.app`,
+        helperConnected: true,
+      }),
+      inspectCodesignFn: validSign,
+      log: (line) => fieldLeakLogs.push(String(line)),
+    });
+    assert.equal(fieldLeakLogs.join("\n").includes("SUPERSECRET"), false);
+    assert.equal(JSON.stringify(fieldLeakRes).includes(fieldSecret), false);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });

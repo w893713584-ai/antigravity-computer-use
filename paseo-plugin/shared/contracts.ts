@@ -20,6 +20,17 @@ export const permissionKindSchema = z.enum([
   "inputMonitoring",
 ]);
 
+export const cuaDriftCodeSchema = z.enum([
+  "OK",
+  "SOURCE_INSTALL_DRIFT",
+  "RUNTIME_DIR_MISMATCH",
+  "BROKER_RESTART_REQUIRED",
+  "LEGACY_BROKER",
+  "BROKER_OFFLINE",
+  "HELPER_SIGNATURE_INVALID",
+  "UNKNOWN",
+]);
+
 export const cuaStatusRpc = defineRpc({
   name: "cua.status",
   input: z.object({
@@ -46,6 +57,10 @@ export const cuaStatusRpc = defineRpc({
       helperScreenRecording: z.boolean().nullable(),
       helperInputMonitoring: z.boolean().nullable(),
       hostAppName: z.string().nullable(),
+    }),
+    drift: z.object({
+      code: cuaDriftCodeSchema,
+      message: z.string().nullable(),
     }),
     error: z.string().nullable(),
   }),

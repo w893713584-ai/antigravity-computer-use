@@ -2120,7 +2120,7 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
         previewPixelSize: { width: 800, height: 600 },
         jxaTrusted: true,
       });
-      await broker.previewStreamManager.subscribe({ viewId: "v-p02", targetKey: liveGeom.targetKey });
+      const liveSub = await broker.previewStreamManager.subscribe({ viewId: "v-p02", targetKey: liveGeom.targetKey });
       assert.equal(
         broker.previewStreamManager.hasLiveStreamForTarget({
           pid: process.pid,
@@ -2169,6 +2169,7 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
         brokerBootId: broker.brokerBootId,
         action: "rendered",
         streamId: 88,
+        subscriptionId: liveSub.subscriptionId,
         generation: 1,
         seq: 1,
       });

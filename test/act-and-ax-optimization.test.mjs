@@ -2520,5 +2520,233 @@ test("P1-2 act failure summary passthrough, 5 verifyReason categories, post-clic
   }
 });
 
+test("act fallback window_title_contains verification returns unknown/observation_unavailable when title cannot be observed", async () => {
+  const { AtomicActExecutor } = await import("../src/act-executor.mjs");
+  const { AppSnapshotRegistry } = await import("../src/app-snapshot-registry.mjs");
+  const { TakeoverController } = await import("../src/takeover-controller.mjs");
+
+  const registry = new AppSnapshotRegistry();
+  registry.recordMeta(
+    "com.example.TitleTest",
+    {
+      bundleId: "com.example.TitleTest",
+      pid: 6200,
+      windowId: 100, // default window is 100; act targets pinned window 202
+      windowTitle: "Default Window",
+    },
+    { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: "6200:t1" }
+  );
+
+  const makeExec = (axBridge) =>
+    new AtomicActExecutor({
+      registry,
+      takeoverController: new TakeoverController(),
+      getActionPeer: () => ({
+        async callTool(name) {
+          if (name === "query") {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    window_id: 202,
+                    matches: [
+                      {
+                        index: 1,
+                        role: "AXButton",
+                        title: "Go",
+                        window_id: 202,
+                        frame: { x: 10, y: 10, width: 40, height: 24 },
+                      },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          return { isError: false, content: [{ type: "text", text: "ok" }] };
+        },
+      }),
+      getAxBridge: () => axBridge,
+      checkAppRunning: async () => ({ running: true, apps: [] }),
+      processQueryResult: (_app, res) => ({
+        parsed: JSON.parse(res.content[0].text),
+        merged: {
+          windowId: 202,
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          snapshotId: "snap-title-test",
+          snapshot: {
+            processToken: "6200:t1",
+            elements: new Map([["1", { origin: "ax" }]]),
+          },
+        },
+      }),
+      safeGetAppState: async () => ({ isError: true, content: [] }),
+      actionExecutor: {
+        async executeActClick() {
+          return {
+            delivered: true,
+            clicksSent: 1,
+            routeKey: "click:window_post",
+            routeScope: { pid: 6200, processToken: "6200:t1", windowId: 202 },
+          };
+        },
+      },
+    });
+  const parsePayload = (res) => {
+    const txt = res.content[0].text;
+    return JSON.parse(txt.slice(txt.indexOf("{")));
+  };
+
+  // 1. resolveActionTarget unavailable on pinned window 202 -> unknown/observation_unavailable (NOT unsatisfied)
+  const execNoResolve = makeExec({ enabled: false });
+  const res1 = await execNoResolve.execute({
+    app: "com.example.TitleTest",
+    window_id: 202,
+    target: { text: "Go" },
+    reveal: { max_scroll_steps: 0 },
+    expect: { window_title_contains: "Settings" },
+    timeout_ms: 40,
+  });
+  assert.equal(res1.isError, true);
+  const p1 = parsePayload(res1);
+  assert.equal(p1.verifyStatus, "unknown");
+  assert.equal(p1.verifyReason, "observation_unavailable");
+  assert.equal(p1.checks[0].reason, "observation_unavailable");
+
+  // 2. resolveActionTarget returns matching wid without windowTitle -> unknown/observation_unavailable
+  const execNoTitle = makeExec({
+    enabled: false,
+    async resolveActionTarget() {
+      return { wid: 202 };
+    },
+  });
+  const res2 = await execNoTitle.execute({
+    app: "com.example.TitleTest",
+    window_id: 202,
+    target: { text: "Go" },
+    reveal: { max_scroll_steps: 0 },
+    expect: { window_title_contains: "Settings" },
+    timeout_ms: 40,
+  });
+  assert.equal(res2.isError, true);
+  const p2 = parsePayload(res2);
+  assert.equal(p2.verifyStatus, "unknown");
+  assert.equal(p2.verifyReason, "observation_unavailable");
+  assert.equal(p2.checks[0].reason, "observation_unavailable");
+
+  // 3. resolveActionTarget returns actual different title -> unsatisfied/window_title_mismatch
+  const execWrongTitle = makeExec({
+    enabled: false,
+    async resolveActionTarget() {
+      return { wid: 202, windowTitle: "About" };
+    },
+  });
+  const res3 = await execWrongTitle.execute({
+    app: "com.example.TitleTest",
+    window_id: 202,
+    target: { text: "Go" },
+    reveal: { max_scroll_steps: 0 },
+    expect: { window_title_contains: "Settings" },
+    timeout_ms: 40,
+  });
+  assert.equal(res3.isError, true);
+  const p3 = parsePayload(res3);
+  assert.equal(p3.verifyStatus, "unsatisfied");
+  assert.equal(p3.verifyReason, "predicate_unsatisfied");
+  assert.equal(p3.checks[0].reason, "window_title_mismatch");
+
+  // 4. Native AX path returning title: null without ax_read_error -> unknown/observation_unavailable (NOT unsatisfied)
+  const nativeNullTitleExec = new AtomicActExecutor({
+    registry,
+    takeoverController: new TakeoverController(),
+    getActionPeer: () => ({
+      async callTool() {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                window_id: 202,
+                matches: [
+                  {
+                    index: 1,
+                    role: "AXButton",
+                    title: "Go",
+                    window_id: 202,
+                    frame: { x: 10, y: 10, width: 40, height: 24 },
+                  },
+                ],
+              }),
+            },
+          ],
+        };
+      },
+    }),
+    getAxBridge: () => ({
+      enabled: true,
+      async resolveActionTarget() {
+        return {
+          resolved: true,
+          wid: 202,
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          centerLocalPoint: { x: 30, y: 22 },
+        };
+      },
+      async observeWindow() {
+        return {};
+      },
+    }),
+    checkAppRunning: async () => ({ running: true, apps: [] }),
+    processQueryResult: (_app, res) => ({
+      parsed: JSON.parse(res.content[0].text),
+      merged: {
+        windowId: 202,
+        windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+        snapshotId: "snap-native-null-title",
+        snapshot: { processToken: "6200:t1", elements: new Map([["1", { origin: "ax" }]]) },
+      },
+    }),
+    safeGetAppState: async () => ({ isError: true, content: [] }),
+    readWindowObservation: async () => ({
+      target: { bundleId: "com.example.TitleTest", pid: 6200, processToken: "6200:t1", windowId: 202 },
+      title: null,
+      source: "native_ax",
+      sourceTrusted: true,
+      walk_complete: true,
+      elements_complete: true,
+      observations_truncated: false,
+      observations: [],
+      elements: [],
+      incompleteReasons: [],
+    }),
+    actionExecutor: {
+      async executeActClick() {
+        return {
+          delivered: true,
+          clicksSent: 1,
+          routeKey: "click:window_post",
+          routeScope: { pid: 6200, processToken: "6200:t1", windowId: 202 },
+        };
+      },
+    },
+  });
+  const res4 = await nativeNullTitleExec.execute({
+    app: "com.example.TitleTest",
+    window_id: 202,
+    target: { text: "Go" },
+    reveal: { max_scroll_steps: 0 },
+    expect: { window_title_contains: "Settings" },
+    timeout_ms: 40,
+  });
+  assert.equal(res4.isError, true);
+  const p4 = parsePayload(res4);
+  assert.equal(p4.verifyStatus, "unknown");
+  assert.equal(p4.verifyReason, "observation_unavailable");
+  assert.equal(p4.checks[0].reason, "observation_unavailable");
+});
+
 
 

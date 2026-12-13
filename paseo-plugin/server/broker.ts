@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import crypto from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -11,6 +12,111 @@ export { buildPreviewScope };
 const HOME = process.env.HOME || homedir();
 const DEFAULT_SOCKET_PATH =
   process.env.AGY_CUA_BROKER_SOCK || path.join(HOME, ".config", "ocu", "agy-cua.sock");
+
+const RUNTIME_FINGERPRINT_FILES = [
+  "src/broker-sidecar.mjs",
+  "src/action-executor.mjs",
+  "src/act-executor.mjs",
+  "src/state-verifier.mjs",
+  "src/action-metrics.mjs",
+  "src/constants.mjs",
+  "src/sidecar-web-adapter.mjs",
+  "src/ui/index.html",
+] as const;
+
+export type RuntimeDriftCode =
+  | "OK"
+  | "SOURCE_INSTALL_DRIFT"
+  | "RUNTIME_DIR_MISMATCH"
+  | "BROKER_RESTART_REQUIRED"
+  | "LEGACY_BROKER"
+  | "BROKER_OFFLINE"
+  | "HELPER_SIGNATURE_INVALID"
+  | "UNKNOWN";
+
+export interface RuntimeDriftInfo {
+  code: RuntimeDriftCode;
+  message: string | null;
+}
+
+interface CachedRuntimeIdentity {
+  dir: string;
+  version: string | null;
+  fingerprint: string | null;
+}
+
+let cachedExpectedIdentity: CachedRuntimeIdentity | null = null;
+
+export function invalidateExpectedRuntimeIdentityCache(): void {
+  cachedExpectedIdentity = null;
+}
+
+function getExpectedRuntimeIdentity(runtimeDir: string | null): CachedRuntimeIdentity | null {
+  const canon = canonicalizeDir(runtimeDir);
+  if (!canon) return null;
+  if (cachedExpectedIdentity && cachedExpectedIdentity.dir === canon) {
+    return cachedExpectedIdentity;
+  }
+  const next: CachedRuntimeIdentity = {
+    dir: canon,
+    version: readPackageVersion(canon),
+    fingerprint: computeRuntimeFingerprint(canon),
+  };
+  cachedExpectedIdentity = next;
+  return next;
+}
+
+function canonicalizeDir(dirPath: string | null | undefined): string | null {
+  if (typeof dirPath !== "string" || !dirPath.trim()) return null;
+  const trimmed = dirPath.trim();
+  try {
+    return realpathSync(trimmed);
+  } catch {
+    return path.resolve(trimmed);
+  }
+}
+
+function readPackageVersion(runtimeDir: string | null): string | null {
+  const base = canonicalizeDir(runtimeDir);
+  if (!base) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(path.join(base, "package.json"), "utf8")) as {
+      version?: unknown;
+    };
+    return typeof parsed?.version === "string" && parsed.version.trim()
+      ? parsed.version.trim()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function computeRuntimeFingerprint(runtimeDir: string | null): string | null {
+  const base = canonicalizeDir(runtimeDir);
+  if (!base) return null;
+  try {
+    const hash = crypto.createHash("sha256");
+    for (const relPath of RUNTIME_FINGERPRINT_FILES) {
+      const content = readFileSync(path.join(base, relPath));
+      hash.update(relPath);
+      hash.update("\0");
+      hash.update(String(content.length));
+      hash.update("\0");
+      hash.update(content);
+      hash.update("\0");
+    }
+    return hash.digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (secret.length >= 4 && text.includes(secret)) {
+    return text.split(secret).join("[REDACTED]");
+  }
+  return text;
+}
 
 const PERMISSION_URLS = {
   accessibility:
@@ -60,21 +166,185 @@ function getPluginCandidateParentDirs(): string[] {
   return dirs;
 }
 
+function hasRuntimeEntryFiles(dir: string): boolean {
+  if (!dir) return false;
+  const brokerEntry = path.join(dir, "src", "broker-sidecar.mjs");
+  const mcpEntry = path.join(dir, "src", "mcp-server.mjs");
+  return existsSync(brokerEntry) && existsSync(mcpEntry);
+}
+
 export function resolveRuntimeDir(configuredDir = ""): string | null {
+  const currentHome = process.env.HOME || homedir();
   const candidates = [
     configuredDir.trim(),
-    path.join(HOME, ".gemini", "codex-style-computer-use"),
+    path.join(currentHome, ".gemini", "codex-style-computer-use"),
     ...getPluginCandidateParentDirs(),
   ].filter(Boolean);
 
   for (const dir of candidates) {
-    const brokerEntry = path.join(dir, "src", "broker-sidecar.mjs");
-    const mcpEntry = path.join(dir, "src", "mcp-server.mjs");
-    if (existsSync(brokerEntry) && existsSync(mcpEntry)) {
+    if (hasRuntimeEntryFiles(dir)) {
       return dir;
     }
   }
   return null;
+}
+
+interface ResolvedRuntimeDirDetails {
+  configuredDir: string;
+  configuredCanon: string | null;
+  configuredInvalid: boolean;
+  resolvedDir: string | null;
+}
+
+function resolveRuntimeDirDetails(configuredDir = ""): ResolvedRuntimeDirDetails {
+  const trimmed = configuredDir.trim();
+  const configuredValid = trimmed ? hasRuntimeEntryFiles(trimmed) : false;
+  const configuredInvalid = Boolean(trimmed && !configuredValid);
+  const resolvedDir = configuredValid ? trimmed : resolveRuntimeDir("");
+  return {
+    configuredDir: trimmed,
+    configuredCanon: trimmed ? canonicalizeDir(trimmed) : null,
+    configuredInvalid,
+    resolvedDir,
+  };
+}
+
+function isDefiniteBrokerOfflineError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ENOTSOCK") {
+    return true;
+  }
+  if (code !== undefined) return false;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /^(?:ENOENT|ECONNREFUSED|ENOTSOCK)\b/u.test(msg.trim()) ||
+    /connect\s+(?:ENOENT|ECONNREFUSED)\b/u.test(msg)
+  );
+}
+
+interface SidecarInfoPayload {
+  webPort?: number;
+  uiToken?: string;
+  previewScope?: string;
+  brokerPid?: number;
+  brokerBootId?: string;
+  runtimeDir?: string | null;
+  packageVersion?: string | null;
+  runtimeFingerprint?: string | null;
+  helperPath?: string | null;
+  helperConnected?: boolean;
+}
+
+function evaluateBrokerDrift(params: {
+  runtimeDetails: ResolvedRuntimeDirDetails;
+  info?: SidecarInfoPayload | null;
+  rpcError?: unknown;
+  uiToken?: string;
+}): RuntimeDriftInfo {
+  const token = String(params.uiToken || "");
+  const clean = (msg: string): string => redactSecret(msg, token);
+
+  if (params.rpcError) {
+    const rpcCode = (params.rpcError as { rpcCode?: unknown })?.rpcCode;
+    const errCode = (params.rpcError as { code?: unknown })?.code;
+    const errText =
+      params.rpcError instanceof Error ? params.rpcError.message : String(params.rpcError);
+    if (rpcCode === -32601 || /Unknown broker method|Method not found/iu.test(errText)) {
+      return {
+        code: "LEGACY_BROKER",
+        message: clean("Running broker is an older build; restart the broker to upgrade."),
+      };
+    }
+    if (isDefiniteBrokerOfflineError(params.rpcError)) {
+      return {
+        code: "BROKER_OFFLINE",
+        message: "Local Computer Use broker is offline.",
+      };
+    }
+    if (errCode === "BROKER_RPC_TIMEOUT") {
+      return {
+        code: "UNKNOWN",
+        message: "Local Computer Use broker probe timed out; it may be busy or unresponsive.",
+      };
+    }
+    return {
+      code: "UNKNOWN",
+      message: "Unable to verify local Computer Use broker status.",
+    };
+  }
+
+  const info = params.info;
+  if (!info || typeof info !== "object") {
+    return {
+      code: "UNKNOWN",
+      message: "Unable to read broker runtime identity.",
+    };
+  }
+
+  const hasRuntimeDir = typeof info.runtimeDir === "string" && info.runtimeDir.trim().length > 0;
+  const hasPkgVer = Object.prototype.hasOwnProperty.call(info, "packageVersion");
+  const hasFingerprint = Object.prototype.hasOwnProperty.call(info, "runtimeFingerprint");
+  if (!hasRuntimeDir || !hasPkgVer || !hasFingerprint) {
+    return {
+      code: "LEGACY_BROKER",
+      message: "Running broker lacks runtime identity; restart the broker to upgrade.",
+    };
+  }
+
+  const brokerCanon = canonicalizeDir(info.runtimeDir);
+  const { configuredDir, configuredCanon, configuredInvalid, resolvedDir } = params.runtimeDetails;
+  if (configuredInvalid) {
+    if (configuredCanon && brokerCanon && configuredCanon !== brokerCanon) {
+      return {
+        code: "RUNTIME_DIR_MISMATCH",
+        message: clean(
+          `Configured runtimeDir (${configuredCanon}) is missing required runtime files; broker is running from (${brokerCanon}).`,
+        ),
+      };
+    }
+    return {
+      code: "UNKNOWN",
+      message: clean(
+        `Configured runtimeDir (${configuredCanon || configuredDir}) is missing required runtime files.`,
+      ),
+    };
+  }
+
+  const expectedCanon = canonicalizeDir(resolvedDir);
+  if (expectedCanon && brokerCanon && expectedCanon !== brokerCanon) {
+    return {
+      code: "RUNTIME_DIR_MISMATCH",
+      message: clean(
+        `Broker runtimeDir (${brokerCanon}) differs from expected (${expectedCanon}); restart the broker.`,
+      ),
+    };
+  }
+
+  const targetDir = expectedCanon || brokerCanon;
+  const expectedIdentity = getExpectedRuntimeIdentity(targetDir);
+  if (
+    typeof info.runtimeFingerprint !== "string" ||
+    !info.runtimeFingerprint ||
+    !expectedIdentity ||
+    expectedIdentity.fingerprint === null
+  ) {
+    return {
+      code: "UNKNOWN",
+      message: "Unable to verify broker runtime fingerprint against expected runtime identity.",
+    };
+  }
+  if (
+    info.runtimeFingerprint !== expectedIdentity.fingerprint ||
+    (info.packageVersion ?? null) !== expectedIdentity.version
+  ) {
+    return {
+      code: "BROKER_RESTART_REQUIRED",
+      message: "Runtime files or version differ from running broker; restart the broker.",
+    };
+  }
+
+  return { code: "OK", message: null };
 }
 
 export function buildLiveViewUrl(
@@ -124,12 +394,20 @@ export async function queryBrokerRpc<T = Record<string, unknown>>(
     };
 
     const timer = setTimeout(() => {
-      finish(new Error(`Broker RPC ${method} timed out after ${timeoutMs}ms`));
+      const timeoutErr = new Error(
+        `Broker RPC ${method} timed out after ${timeoutMs}ms`,
+      ) as Error & { code?: string };
+      timeoutErr.code = "BROKER_RPC_TIMEOUT";
+      finish(timeoutErr);
     }, timeoutMs);
     timer.unref?.();
 
     sock.once("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
-    sock.once("close", () => finish(new Error("Broker socket closed")));
+    sock.once("close", () => {
+      const closeErr = new Error("Broker socket closed") as Error & { code?: string };
+      closeErr.code = "BROKER_SOCKET_CLOSED";
+      finish(closeErr);
+    });
     sock.once("connect", () => {
       try {
         sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })}\n`);
@@ -144,14 +422,29 @@ export async function queryBrokerRpc<T = Record<string, unknown>>(
       const line = buf.slice(0, nl).trim();
       if (!line) return;
       try {
-        const msg = JSON.parse(line) as { result?: T; error?: { message?: string } };
+        const msg = JSON.parse(line) as {
+          result?: T;
+          error?: { code?: number; message?: string };
+        };
         if (msg.error) {
-          finish(new Error(msg.error.message || JSON.stringify(msg.error)));
+          const rpcErr = new Error(msg.error.message || JSON.stringify(msg.error)) as Error & {
+            code?: string;
+            rpcCode?: number;
+          };
+          rpcErr.code = "BROKER_RPC_ERROR";
+          if (typeof msg.error.code === "number") {
+            rpcErr.rpcCode = msg.error.code;
+          }
+          finish(rpcErr);
         } else {
           finish(null, msg.result as T);
         }
       } catch (err) {
-        finish(err instanceof Error ? err : new Error(String(err)));
+        const parseErr = (err instanceof Error ? err : new Error(String(err))) as Error & {
+          code?: string;
+        };
+        parseErr.code = "BROKER_BAD_RESPONSE";
+        finish(parseErr);
       }
     });
   });
@@ -201,7 +494,8 @@ export async function getBrokerStatusSnapshot(options: {
 }) {
   const platform = process.platform;
   const supported = platform === "darwin";
-  const runtimeDir = resolveRuntimeDir(options.configuredRuntimeDir || "");
+  const runtimeDetails = resolveRuntimeDirDetails(options.configuredRuntimeDir || "");
+  const runtimeDir = runtimeDetails.resolvedDir;
   const previewScope = buildPreviewScope(options.agentId);
   const emptyPermissions = {
     accessibility: null,
@@ -228,19 +522,25 @@ export async function getBrokerStatusSnapshot(options: {
       pauseEpoch: 0,
       takeoverMode: "unsupported",
       permissions: emptyPermissions,
+      drift: { code: "UNKNOWN" as const, message: null },
       error: "Background Computer Use requires macOS 14 or later on the daemon host.",
     };
   }
 
   try {
-    const info = await queryBrokerRpc<{
-      webPort?: number;
-      uiToken?: string;
-      previewScope?: string;
-    }>("sidecar/info", previewScope ? { previewScope } : {}, 2000);
+    const info = await queryBrokerRpc<SidecarInfoPayload>(
+      "sidecar/info",
+      previewScope ? { previewScope } : {},
+      2000,
+    );
     const webPort = Number(info?.webPort || 0);
     const uiToken = String(info?.uiToken || "");
     const returnedScope = typeof info?.previewScope === "string" ? info.previewScope : "";
+    const drift = evaluateBrokerDrift({
+      runtimeDetails,
+      info,
+      uiToken,
+    });
 
     let scopeError: string | null = null;
     if (!previewScope) {
@@ -320,9 +620,14 @@ export async function getBrokerStatusSnapshot(options: {
             : null,
         hostAppName: typeof jxa.hostAppName === "string" ? jxa.hostAppName : null,
       },
+      drift,
       error: scopeError,
     };
-  } catch {
+  } catch (err) {
+    const drift = evaluateBrokerDrift({
+      runtimeDetails,
+      rpcError: err,
+    });
     return {
       platform,
       supported: true,
@@ -338,6 +643,7 @@ export async function getBrokerStatusSnapshot(options: {
       pauseEpoch: 0,
       takeoverMode: "stopped",
       permissions: emptyPermissions,
+      drift,
       error: !runtimeDir
         ? "Could not locate codex-style-computer-use runtime directory. Set Runtime Directory in plugin settings."
         : !previewScope
@@ -384,8 +690,26 @@ export async function startBrokerIfNeeded(options: {
         existing.error || "Broker is already running, but scoped live preview verification failed.",
     };
   }
+  if (existing.drift.code !== "BROKER_OFFLINE") {
+    return {
+      ok: false,
+      liveViewUrl: null,
+      message:
+        existing.drift.message ||
+        existing.error ||
+        "Broker probe did not confirm offline status; refusing to start a duplicate broker.",
+    };
+  }
 
-  const runtimeDir = resolveRuntimeDir(options.configuredRuntimeDir || "");
+  const runtimeDetails = resolveRuntimeDirDetails(options.configuredRuntimeDir || "");
+  if (runtimeDetails.configuredInvalid) {
+    return {
+      ok: false,
+      liveViewUrl: null,
+      message: `Configured runtime directory (${runtimeDetails.configuredCanon || runtimeDetails.configuredDir}) is missing required runtime files.`,
+    };
+  }
+  const runtimeDir = runtimeDetails.resolvedDir;
   if (!runtimeDir) {
     return {
       ok: false,
@@ -393,6 +717,8 @@ export async function startBrokerIfNeeded(options: {
       message: "Runtime directory not found. Configure Runtime Directory in plugin settings.",
     };
   }
+
+  invalidateExpectedRuntimeIdentityCache();
 
   const brokerScript = path.join(runtimeDir, "src", "broker-sidecar.mjs");
   const nodeBin = resolveStableNodeExecPath();

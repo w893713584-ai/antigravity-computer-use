@@ -7,17 +7,39 @@ import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { detectBrokerHostContext, isMainModule } from "../src/constants.mjs";
+import { BrokerRpcClient } from "../src/broker-client.mjs";
+import {
+  BROKER_SOCKET_PATH,
+  PROJECT_ROOT,
+  RUNTIME_FINGERPRINT_FILES,
+  canonicalizeRuntimePath,
+  computeRuntimeFingerprint,
+  detectBrokerHostContext,
+  isMainModule,
+  readPackageVersion,
+} from "../src/constants.mjs";
 import { DesktopHelperClient } from "../src/desktop-helper-client.mjs";
 import {
   MACOS_PERMISSION_KINDS,
   MACOS_PERMISSION_SPECS,
   openMacOsPermissionSettings,
 } from "../src/macos-permissions.mjs";
+import { inspectCodesign } from "../src/native-distribution.mjs";
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const defaultRepoRoot = path.resolve(__dirname, "..");
+const defaultRepoRoot = PROJECT_ROOT || path.resolve(__dirname, "..");
+
+export const DOCTOR_CODE_PRIORITY = Object.freeze([
+  "HELPER_SIGNATURE_INVALID",
+  "LEGACY_BROKER",
+  "RUNTIME_DIR_MISMATCH",
+  "BROKER_RESTART_REQUIRED",
+  "SOURCE_INSTALL_DRIFT",
+  "BROKER_OFFLINE",
+  "UNKNOWN",
+  "OK",
+]);
 
 const CLI_LABELS_ZH = Object.freeze({
   accessibility: "辅助功能 / 设备控制和数据访问 (Accessibility)",
@@ -212,13 +234,406 @@ export async function runPermissionGuide({
   };
 }
 
-function parseCliArgs(argv) {
+function redactToken(text, token) {
+  let str = String(text ?? "");
+  if (typeof token === "string" && token.length >= 4 && str.includes(token)) {
+    str = str.split(token).join("[REDACTED]");
+  }
+  str = str
+    .replace(/([?&]token=)[^&\s'"}\]]+/giu, "$1[REDACTED]")
+    .replace(
+      /(\b(?:uiToken|ui_token|sidecar[_-]?token|x-sidecar-token|token)\s*[:=]\s*["']?)[^\s&'",;}\]]+/giu,
+      "$1[REDACTED]"
+    )
+    .replace(/(\bAuthorization\s*:\s*Bearer\s+)[^\s'",;}\]]+/giu, "$1[REDACTED]");
+  return str;
+}
+
+function redactDiagnosticValue(val, token) {
+  if (typeof val === "string") return redactToken(val, token);
+  if (Array.isArray(val)) return val.map((item) => redactDiagnosticValue(item, token));
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = redactDiagnosticValue(v, token);
+    }
+    return out;
+  }
+  return val;
+}
+
+function classifySafeRpcErrorCode(err) {
+  const code = typeof err?.code === "string" ? err.code.trim() : "";
+  if (code && /^[A-Z0-9_]{1,40}$/u.test(code)) {
+    return code;
+  }
+  if (Number.isInteger(err?.rpcCode)) {
+    return `RPC_${err.rpcCode}`;
+  }
+  return "RPC_ERROR";
+}
+
+function inspectRuntimeDirectory(dirPath) {
+  const dir = canonicalizeRuntimePath(dirPath);
+  if (!dir || !existsSync(dir)) {
+    return { dir, exists: false, version: null, fingerprint: null, missingCoreFiles: [] };
+  }
+  const missingCoreFiles = RUNTIME_FINGERPRINT_FILES.filter(
+    (relPath) => !existsSync(path.join(dir, relPath))
+  );
+  return {
+    dir,
+    exists: true,
+    version: readPackageVersion(dir),
+    fingerprint: computeRuntimeFingerprint(dir),
+    missingCoreFiles,
+  };
+}
+
+export async function runDoctor({
+  homeDir = process.env.HOME || homedir(),
+  repoRoot = defaultRepoRoot,
+  installDir = path.join(homeDir, ".gemini", "codex-style-computer-use"),
+  expectedRuntimeDir = null,
+  socketPath = BROKER_SOCKET_PATH,
+  platform = process.platform,
+  helperAppPath = null,
+  querySidecarInfoFn = null,
+  inspectCodesignFn = inspectCodesign,
+  log = console.log,
+} = {}) {
+  const issues = [];
+  const sourceState = inspectRuntimeDirectory(repoRoot);
+  const installState = inspectRuntimeDirectory(installDir);
+  const resolvedExpectedRuntimeDir = expectedRuntimeDir
+    ? canonicalizeRuntimePath(expectedRuntimeDir)
+    : installState.exists
+      ? installState.dir
+      : sourceState.dir;
+
+  if (
+    installState.exists &&
+    sourceState.dir &&
+    installState.dir &&
+    sourceState.dir !== installState.dir
+  ) {
+    if (
+      installState.missingCoreFiles.length > 0 ||
+      !existsSync(path.join(installState.dir, "package.json"))
+    ) {
+      issues.push({
+        code: "SOURCE_INSTALL_DRIFT",
+        message: `安装目录 (${installState.dir}) 缺少核心运行文件，与源码目录 (${sourceState.dir}) 不一致。`,
+      });
+    } else if (!sourceState.fingerprint || !installState.fingerprint) {
+      issues.push({
+        code: "UNKNOWN",
+        message: "无法读取源码或安装目录核心文件以计算运行时指纹。",
+      });
+    } else if (sourceState.version !== installState.version) {
+      issues.push({
+        code: "SOURCE_INSTALL_DRIFT",
+        message: `源码版本 (${sourceState.version || "unknown"}) 与安装目录版本 (${installState.version || "unknown"}) 不一致。`,
+      });
+    } else if (sourceState.fingerprint !== installState.fingerprint) {
+      issues.push({
+        code: "SOURCE_INSTALL_DRIFT",
+        message: `源码与安装目录同版本 (${sourceState.version || "unknown"}) 但核心文件内容已漂移。`,
+      });
+    }
+  }
+
+  let rawInfo = null;
+  let queryError = null;
+  if (typeof querySidecarInfoFn === "function") {
+    try {
+      rawInfo = await querySidecarInfoFn({ socketPath });
+    } catch (err) {
+      queryError = err;
+    }
+  } else {
+    const client = new BrokerRpcClient({
+      socketPath,
+      autoSpawn: false,
+      enableFallback: false,
+      previewScope: "doctor-probe",
+    });
+    try {
+      rawInfo = await client.request("sidecar/info", {}, 2000);
+    } catch (err) {
+      queryError = err;
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
+  const secretToken = typeof rawInfo?.uiToken === "string" ? rawInfo.uiToken : "";
+  const brokerState = {
+    online: false,
+    socketPath,
+    pid: null,
+    bootId: null,
+    runtimeDir: null,
+    packageVersion: null,
+    runtimeFingerprint: null,
+    helperPath: null,
+    helperConnected: false,
+    legacy: false,
+  };
+
+  if (queryError) {
+    const rawErrMsg = queryError instanceof Error ? queryError.message : String(queryError);
+    const errSig = `${queryError?.code || ""} ${rawErrMsg}`;
+    if (
+      queryError?.code === "BROKER_UNAVAILABLE" ||
+      queryError?.code === "ENOENT" ||
+      queryError?.code === "ECONNREFUSED" ||
+      queryError?.code === "ENOTSOCK" ||
+      /ENOENT|ECONNREFUSED|ENOTSOCK|BROKER_UNAVAILABLE/iu.test(errSig)
+    ) {
+      issues.push({
+        code: "BROKER_OFFLINE",
+        message: `Broker 未运行 (${redactToken(socketPath, secretToken)})。`,
+      });
+    } else if (
+      queryError?.rpcCode === -32601 ||
+      /Unknown broker method|Method not found/iu.test(rawErrMsg)
+    ) {
+      brokerState.online = true;
+      brokerState.legacy = true;
+      issues.push({
+        code: "LEGACY_BROKER",
+        message: "运行中的 Broker 为旧版本（不支持 sidecar/info），需要重启 Broker。",
+      });
+    } else if (
+      queryError?.code === "ETIMEDOUT" ||
+      queryError?.code === "BROKER_RPC_TIMEOUT" ||
+      /timed out|timeout/iu.test(rawErrMsg)
+    ) {
+      issues.push({
+        code: "UNKNOWN",
+        message: "探测 Broker sidecar/info 超时（可能正忙或无响应）。",
+      });
+    } else if (queryError?.code === "EACCES" || queryError?.code === "EPERM") {
+      issues.push({
+        code: "UNKNOWN",
+        message: `访问 Broker socket 权限不足 (${queryError.code})。`,
+      });
+    } else {
+      issues.push({
+        code: "UNKNOWN",
+        message: `探测 Broker sidecar/info 失败（代码: ${classifySafeRpcErrorCode(queryError)}）。`,
+      });
+    }
+  } else if (!rawInfo || typeof rawInfo !== "object" || Array.isArray(rawInfo)) {
+    issues.push({
+      code: "UNKNOWN",
+      message: "Broker 返回了无效的 sidecar/info 响应。",
+    });
+  } else {
+    brokerState.online = true;
+    brokerState.pid =
+      Number.isInteger(rawInfo.brokerPid) && rawInfo.brokerPid > 0 ? rawInfo.brokerPid : null;
+    brokerState.bootId = typeof rawInfo.brokerBootId === "string" ? rawInfo.brokerBootId : null;
+    brokerState.helperPath =
+      typeof rawInfo.helperPath === "string" && rawInfo.helperPath.trim()
+        ? rawInfo.helperPath.trim()
+        : null;
+    brokerState.helperConnected = Boolean(rawInfo.helperConnected);
+
+    const hasRuntimeDir = typeof rawInfo.runtimeDir === "string" && rawInfo.runtimeDir.trim().length > 0;
+    const hasPkgVersion = Object.prototype.hasOwnProperty.call(rawInfo, "packageVersion");
+    const hasFingerprint = Object.prototype.hasOwnProperty.call(rawInfo, "runtimeFingerprint");
+
+    if (!hasRuntimeDir || !hasPkgVersion || !hasFingerprint) {
+      brokerState.legacy = true;
+      issues.push({
+        code: "LEGACY_BROKER",
+        message: "运行中的 Broker 缺少 runtimeDir / packageVersion / runtimeFingerprint 字段，需要重启 Broker。",
+      });
+    } else {
+      const brokerRuntimeCanon = canonicalizeRuntimePath(rawInfo.runtimeDir);
+      brokerState.runtimeDir = brokerRuntimeCanon;
+      brokerState.packageVersion =
+        typeof rawInfo.packageVersion === "string" ? rawInfo.packageVersion : null;
+      brokerState.runtimeFingerprint =
+        typeof rawInfo.runtimeFingerprint === "string" ? rawInfo.runtimeFingerprint : null;
+
+      if (resolvedExpectedRuntimeDir && brokerRuntimeCanon !== resolvedExpectedRuntimeDir) {
+        issues.push({
+          code: "RUNTIME_DIR_MISMATCH",
+          message: `运行中的 Broker 目录 (${brokerRuntimeCanon}) 与期望运行目录 (${resolvedExpectedRuntimeDir}) 不一致。`,
+        });
+      }
+
+      const brokerDisk = inspectRuntimeDirectory(brokerRuntimeCanon);
+      if (brokerState.runtimeFingerprint === null || brokerDisk.fingerprint === null) {
+        issues.push({
+          code: "UNKNOWN",
+          message: `无法核对运行中 Broker (${brokerRuntimeCanon}) 的核心源码指纹。`,
+        });
+      } else if (
+        brokerState.runtimeFingerprint !== brokerDisk.fingerprint ||
+        brokerState.packageVersion !== brokerDisk.version
+      ) {
+        issues.push({
+          code: "BROKER_RESTART_REQUIRED",
+          message: `运行中 Broker 所在目录 (${brokerRuntimeCanon}) 的源码或版本在启动后已变更，需要重启 Broker。`,
+        });
+      }
+    }
+  }
+
+  const targetHelperAppPath =
+    helperAppPath ||
+    brokerState.helperPath ||
+    resolveDesktopHelperAppPath({ homeDir, repoRoot: sourceState.dir || repoRoot });
+
+  let helperSignature;
+  if (platform === "darwin") {
+    const targetHelperBinPath = targetHelperAppPath
+      ? path.join(targetHelperAppPath, "Contents", "MacOS", "CUADesktopHelper")
+      : null;
+    if (
+      !targetHelperAppPath ||
+      !existsSync(targetHelperAppPath) ||
+      !targetHelperBinPath ||
+      !existsSync(targetHelperBinPath)
+    ) {
+      helperSignature = {
+        checked: true,
+        appPath: targetHelperAppPath || null,
+        valid: false,
+        signingMode: "unknown",
+        identifier: null,
+        teamId: null,
+        authorities: [],
+        cdhash: null,
+        error: "helper_bundle_missing",
+      };
+      issues.push({
+        code: "HELPER_SIGNATURE_INVALID",
+        message: `未找到 CUADesktopHelper.app (${targetHelperAppPath || "empty"})。`,
+      });
+    } else {
+      const signInfo = await inspectCodesignFn(targetHelperAppPath);
+      let signingMode = signInfo?.signingMode;
+      if (!["adhoc", "local_cert", "developer_id", "unknown"].includes(signingMode)) {
+        if (signInfo?.adhoc) {
+          signingMode = "adhoc";
+        } else if (signInfo?.teamId) {
+          signingMode = "developer_id";
+        } else if (Array.isArray(signInfo?.authorities) && signInfo.authorities.length > 0) {
+          signingMode = "local_cert";
+        } else {
+          signingMode = "unknown";
+        }
+      }
+      helperSignature = {
+        checked: true,
+        appPath: canonicalizeRuntimePath(targetHelperAppPath) || targetHelperAppPath,
+        valid: Boolean(signInfo?.valid),
+        signingMode,
+        identifier: signInfo?.identifier || null,
+        teamId: signInfo?.teamId || null,
+        authorities: Array.isArray(signInfo?.authorities) ? [...signInfo.authorities] : [],
+        cdhash: signInfo?.cdhash || null,
+        error: signInfo?.valid
+          ? null
+          : redactToken(signInfo?.error || "codesign_verify_failed", secretToken),
+      };
+      if (!helperSignature.valid) {
+        issues.push({
+          code: "HELPER_SIGNATURE_INVALID",
+          message: `CUADesktopHelper.app 签名校验失败 (${helperSignature.error})。`,
+        });
+      } else if (signingMode === "unknown") {
+        issues.push({
+          code: "UNKNOWN",
+          message: "CUADesktopHelper.app 签名校验通过但签名类型无法识别 (unknown)。",
+        });
+      }
+    }
+  } else {
+    helperSignature = {
+      checked: false,
+      appPath: targetHelperAppPath || null,
+      valid: null,
+      signingMode: "unknown",
+      identifier: null,
+      teamId: null,
+      authorities: [],
+      cdhash: null,
+      error: "non_darwin",
+    };
+  }
+
+  const sanitizedIssues = issues
+    .map((issue) => ({
+      code: DOCTOR_CODE_PRIORITY.includes(issue.code) ? issue.code : "UNKNOWN",
+      message: redactToken(issue.message, secretToken),
+    }))
+    .sort((a, b) => DOCTOR_CODE_PRIORITY.indexOf(a.code) - DOCTOR_CODE_PRIORITY.indexOf(b.code));
+
+  const codes =
+    sanitizedIssues.length > 0
+      ? Array.from(new Set(sanitizedIssues.map((item) => item.code)))
+      : ["OK"];
+  const status = codes[0];
+
+  const safeSource = redactDiagnosticValue(sourceState, secretToken);
+  const safeInstall = redactDiagnosticValue(installState, secretToken);
+  const safeExpectedDir = redactDiagnosticValue(resolvedExpectedRuntimeDir, secretToken);
+  const safeBroker = redactDiagnosticValue(brokerState, secretToken);
+  const safeHelper = redactDiagnosticValue(helperSignature, secretToken);
+
+  const fmtFp = (fp) => (typeof fp === "string" && fp ? fp.slice(0, 12) : "null");
+
+  log("[doctor] 只读运行态与源码漂移体检（零启动、零注册、零弹窗）");
+  log(`  总状态: ${status}`);
+  log(
+    `  源码目录: ${safeSource.dir || "(missing)"} · v${safeSource.version || "unknown"} · fp=${fmtFp(safeSource.fingerprint)}`
+  );
+  log(
+    `  安装目录: ${safeInstall.exists ? `${safeInstall.dir} · v${safeInstall.version || "unknown"} · fp=${fmtFp(safeInstall.fingerprint)}` : `${safeInstall.dir || "(unset)"} (未安装)`}`
+  );
+  log(
+    `  运行 Broker: ${safeBroker.online ? `在线 (pid=${safeBroker.pid ?? "unknown"}, dir=${safeBroker.runtimeDir || "unknown"}, v=${safeBroker.packageVersion || "unknown"}, fp=${fmtFp(safeBroker.runtimeFingerprint)}, helperConnected=${safeBroker.helperConnected})` : `离线 (${safeBroker.socketPath})`}`
+  );
+  log(
+    `  Helper 签名: ${safeHelper.checked ? `${safeHelper.valid ? "有效" : "无效"} · mode=${safeHelper.signingMode} · ${safeHelper.appPath || "unknown"}` : "非 macOS 已跳过"}`
+  );
+  if (sanitizedIssues.length === 0) {
+    log("  - [OK] 源码、安装副本、运行态 Broker 与 Helper 签名全部一致。");
+  } else {
+    for (const issue of sanitizedIssues) {
+      log(`  - [${issue.code}] ${issue.message}`);
+    }
+  }
+
+  return {
+    ok: status === "OK",
+    status,
+    codes,
+    issues: sanitizedIssues,
+    source: safeSource,
+    install: safeInstall,
+    expectedRuntimeDir: safeExpectedDir,
+    broker: safeBroker,
+    helper: safeHelper,
+  };
+}
+
+export function parseCliArgs(argv) {
   let kind = "all";
   let register = true;
   let open = true;
+  let doctor = false;
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--check-only") {
+    if (arg === "--doctor") {
+      doctor = true;
+    } else if (arg === "--check-only") {
       register = false;
       open = false;
     } else if (arg === "--no-register") {
@@ -229,32 +644,39 @@ function parseCliArgs(argv) {
       kind = argv[++i];
     }
   }
-  return { kind, register, open };
+  return { kind, register, open, doctor };
 }
 
 if (isMainModule(import.meta.url)) {
-  const { kind, register, open } = parseCliArgs(process.argv.slice(2));
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-  const promptNextFn = interactive
-    ? async (_nextKind, label) => {
-        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-        try {
-          const answer = await rl.question(`\n勾选完成后按 Enter 跳转下一项「${label}」（输入 q 退出）: `);
-          return answer.trim().toLowerCase() !== "q";
-        } finally {
-          rl.close();
+  const { kind, register, open, doctor } = parseCliArgs(process.argv.slice(2));
+  if (doctor) {
+    runDoctor().catch((err) => {
+      console.error(`[doctor] 失败（代码: ${classifySafeRpcErrorCode(err)}）`);
+      process.exit(1);
+    });
+  } else {
+    const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    const promptNextFn = interactive
+      ? async (_nextKind, label) => {
+          const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+          try {
+            const answer = await rl.question(`\n勾选完成后按 Enter 跳转下一项「${label}」（输入 q 退出）: `);
+            return answer.trim().toLowerCase() !== "q";
+          } finally {
+            rl.close();
+          }
         }
-      }
-    : null;
+      : null;
 
-  runPermissionGuide({
-    kind,
-    register,
-    open,
-    isTty: interactive,
-    promptNextFn,
-  }).catch((err) => {
-    console.error(`[permissions] 失败: ${err instanceof Error ? err.message : String(err)}`);
-    process.exit(1);
-  });
+    runPermissionGuide({
+      kind,
+      register,
+      open,
+      isTty: interactive,
+      promptNextFn,
+    }).catch((err) => {
+      console.error(`[permissions] 失败: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    });
+  }
 }

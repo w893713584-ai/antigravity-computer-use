@@ -1,5 +1,5 @@
 import { Platform } from "react-native";
-import { parseLiveViewUrl, VALID_SCOPE_RE } from "../shared/link-parser";
+import { parseScopedLiveViewUrl } from "../shared/link-parser";
 
 // This plugin typechecks without the DOM library. Declare only what this module uses.
 interface IframeElement {
@@ -58,12 +58,8 @@ export function mountLivePreviewIframe(
   callbacks: LivePreviewCallbacks,
 ): LivePreviewHandle | null {
   if (Platform.OS !== "web" || !parent) return null;
-  const cleanExpected = typeof expectedScope === "string" ? expectedScope : "";
-  const parsed =
-    cleanExpected && cleanExpected !== "default" && VALID_SCOPE_RE.test(cleanExpected)
-      ? parseLiveViewUrl(url)
-      : { valid: false as const };
-  if (!parsed.valid || parsed.scope !== cleanExpected) {
+  const parsed = parseScopedLiveViewUrl(url, expectedScope);
+  if (!parsed.valid) {
     callbacks.onError("Invalid or cross-session local Computer Use mini-window URL.");
     return null;
   }

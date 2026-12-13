@@ -155,7 +155,13 @@ export function parseCodesignOutput(raw) {
     Boolean(sigMatch && sigMatch[1].trim() === "adhoc") ||
     Boolean(flagsMatch && flagsMatch[1].includes("adhoc")) ||
     (authorities.length === 0 && (teamMatch ? teamMatch[1].trim() === "not set" : false));
-  const signingMode = adhoc ? "adhoc" : teamId ? "developer_id" : "local_cert";
+  const signingMode = adhoc
+    ? "adhoc"
+    : teamId
+      ? "developer_id"
+      : authorities.length > 0
+        ? "local_cert"
+        : "unknown";
 
   return {
     adhoc,
@@ -197,7 +203,15 @@ export async function inspectInfoPlist(appPath) {
 
 export async function inspectCodesign(appPath) {
   if (process.platform !== "darwin") {
-    return { valid: true, adhoc: false, identifier: null, teamId: null, flags: [] };
+    return {
+      valid: true,
+      adhoc: false,
+      signingMode: "unknown",
+      identifier: null,
+      teamId: null,
+      authorities: [],
+      flags: [],
+    };
   }
   try {
     await execFileAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath], {

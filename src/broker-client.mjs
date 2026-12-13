@@ -518,15 +518,12 @@ export class BrokerRpcClient {
         Object.prototype.hasOwnProperty.call(effectiveInputParams, "previewScope") &&
         effectiveInputParams.previewScope !== undefined;
       const needsSessionId = !effectiveInputParams.clientSessionId;
-      const needsPreviewScope = !hasRawScopeProp && effectiveMethod !== "state/get";
-      if (needsSessionId || needsPreviewScope || (effectiveMethod === "state/get" && !hasRawScopeProp)) {
+      const needsPreviewScope = !hasRawScopeProp;
+      if (needsSessionId || needsPreviewScope) {
         effectiveParams = {
           ...effectiveInputParams,
           ...(needsSessionId ? { clientSessionId: this.clientSessionId } : {}),
           ...(needsPreviewScope ? { previewScope: this.previewScope } : {}),
-          ...(effectiveMethod === "state/get" && !hasRawScopeProp
-            ? { previewScope: this.previewScope, previewScopeImplicit: true }
-            : {}),
         };
       }
       if (

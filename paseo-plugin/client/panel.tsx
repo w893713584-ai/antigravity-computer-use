@@ -262,6 +262,14 @@ export function ComputerUsePanel({
     );
   }
 
+  const driftNotice =
+    data?.drift &&
+    data.drift.code !== "OK" &&
+    data.drift.code !== "BROKER_OFFLINE" &&
+    data.drift.message
+      ? data.drift.message
+      : null;
+
   // Keep the sandboxed iframe mounted during soft diagnostics so late ready/state/frame signals recover automatically.
   if (
     Platform.OS === "web" &&
@@ -277,6 +285,25 @@ export function ComputerUsePanel({
         : "screenRecording";
     return (
       <View style={styles.root}>
+        {driftNotice ? (
+          <View
+            testID="cua-drift-notice"
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.statusWarning, fontSize: 11 }}
+            >
+              {driftNotice}
+            </Text>
+          </View>
+        ) : null}
         {frameDiagnostic ? (
           <View
             testID="cua-live-diagnostic"
@@ -396,6 +423,16 @@ export function ComputerUsePanel({
         </View>
 
         <Text style={styles.body}>{detail}</Text>
+
+        {driftNotice ? (
+          <Text
+            testID="cua-drift-notice"
+            numberOfLines={1}
+            style={{ color: theme.colors.statusWarning, fontSize: 12 }}
+          >
+            {driftNotice}
+          </Text>
+        ) : null}
 
         <View style={styles.buttonGroup}>
           {data?.supported && !data.brokerRunning ? (
