@@ -789,9 +789,15 @@ function handleFindRunningApp(params) {
   pumpRunLoop();
   var rawQuery = String(params.appQuery || "").trim();
   if (!rawQuery) return null;
+  var requireUnique = Boolean(params.requireUnique);
   var want = rawQuery.replace(/\.app$/i, "").toLowerCase();
+  var isCanonicalBundle =
+    requireUnique &&
+    !/\.app$/i.test(rawQuery) &&
+    /^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+){2,}$/.test(rawQuery);
   var running = $.NSWorkspace.sharedWorkspace.runningApplications;
   var count = running && running.count ? Number(running.count) : 0;
+  var matched = null;
   for (var i = 0; i < count; i++) {
     var app = running.objectAtIndex(i);
     if (!app || app.isNil() || Boolean(app.terminated)) continue;
@@ -801,18 +807,33 @@ function handleFindRunningApp(params) {
     var name = app.localizedName && !app.localizedName.isNil() ? String(ObjC.unwrap(app.localizedName)) : "";
     var bidNorm = bid.toLowerCase();
     var nameNorm = name.replace(/\.app$/i, "").toLowerCase();
-    if ((bidNorm && bidNorm === want) || (nameNorm && nameNorm === want)) {
+    var isMatch = isCanonicalBundle
+      ? Boolean(bidNorm && bidNorm === want)
+      : Boolean((bidNorm && bidNorm === want) || (nameNorm && nameNorm === want));
+    if (isMatch) {
       var launchTs = app.launchDate && !app.launchDate.isNil() ? Number(app.launchDate.timeIntervalSince1970) : null;
-      return {
+      var candidate = {
         alive: true,
         pid: pid,
         bundleId: bid || null,
         displayName: name || null,
         processToken: launchTs !== null ? (pid + ":" + launchTs.toFixed(6)) : null
       };
+      if (!requireUnique) return candidate;
+      if (matched && matched.pid !== candidate.pid) {
+        return {
+          alive: false,
+          ambiguous: true,
+          pid: null,
+          bundleId: null,
+          displayName: null,
+          processToken: null
+        };
+      }
+      matched = candidate;
     }
   }
-  return null;
+  return matched;
 }
 
 function handleEnsureManualAx(params) {
@@ -2193,6 +2214,7 @@ function handleObserveWindow(params) {
   var pid = Number(params.pid || 0);
   var reqWid = Number(params.wid || params.windowId || 0);
   var expectedToken = params.processToken ? String(params.processToken) : null;
+  var expectedBundle = params.bundleId ? String(params.bundleId).trim().toLowerCase() : null;
   var maxNodes = Math.max(1, Math.min(2000, Number(params.maxNodes) || 800));
   var maxObservations = Math.max(1, Math.min(1000, Number(params.maxObservations) || 500));
   var budgetSec = Math.max(0.05, Math.min(2.0, (Number(params.budgetMs) || 450) / 1000));
@@ -2219,10 +2241,10 @@ function handleObserveWindow(params) {
 
   var preIdent = pid > 0 ? resolveJxaPidIdentity(pid) : { alive: false, bundleId: null, processToken: null };
   var outTarget = {
-    bundleId: (params.bundleId ? String(params.bundleId) : null) || preIdent.bundleId || null,
-    pid: pid > 0 ? pid : null,
-    processToken: preIdent.processToken || expectedToken || null,
-    windowId: reqWid > 0 ? reqWid : null,
+    bundleId: preIdent.bundleId || null,
+    pid: preIdent.alive && pid > 0 ? pid : null,
+    processToken: preIdent.processToken || null,
+    windowId: null,
   };
 
   if (typeof $.AXIsProcessTrusted === "function" && !$.AXIsProcessTrusted()) {
@@ -2259,7 +2281,12 @@ function handleObserveWindow(params) {
     };
   }
 
-  if (!(reqWid > 0)) {
+  var preBundle =
+    preIdent.alive && preIdent.bundleId ? String(preIdent.bundleId).trim().toLowerCase() : "";
+  if (
+    !(reqWid > 0) ||
+    (expectedBundle && (!preBundle || preBundle !== expectedBundle))
+  ) {
     reasonMap.window_mismatch = true;
     return {
       target: outTarget,
@@ -2477,6 +2504,18 @@ function handleObserveWindow(params) {
 
   var postIdent = resolveJxaPidIdentity(pid);
   var postWid = getAxWindowId(winEl);
+  var postBundle =
+    postIdent.alive && postIdent.bundleId ? String(postIdent.bundleId).trim() : null;
+  var postToken =
+    postIdent.alive && postIdent.processToken ? String(postIdent.processToken).trim() : null;
+  outTarget = {
+    bundleId:
+      postBundle || (!expectedBundle && postIdent.alive ? preIdent.bundleId || null : null),
+    pid: postIdent.alive && pid > 0 ? pid : null,
+    processToken:
+      postToken || (!expectedToken && postIdent.alive ? preIdent.processToken || null : null),
+    windowId: postWid > 0 ? postWid : null,
+  };
   if (
     !postIdent.alive ||
     (expectedToken && !sameProcessTokenLoose(expectedToken, postIdent.processToken, pid)) ||
@@ -2484,7 +2523,11 @@ function handleObserveWindow(params) {
   ) {
     reasonMap.process_changed = true;
   }
-  if (!(postWid > 0) || postWid !== reqWid) {
+  if (
+    !(postWid > 0) ||
+    postWid !== reqWid ||
+    (expectedBundle && (!postBundle || postBundle.toLowerCase() !== expectedBundle))
+  ) {
     reasonMap.window_mismatch = true;
   }
 
@@ -5333,8 +5376,13 @@ export class PersistentAxBridge {
     return this.#ensureProcessToken(res);
   }
 
-  async findRunningApp(appQuery) {
-    const res = await this.request("find_running_app", { appQuery }, { timeoutMs: 1200 });
+  async findRunningApp(appQuery, { requireUnique = false } = {}) {
+    const res = await this.request(
+      "find_running_app",
+      requireUnique ? { appQuery, requireUnique: true } : { appQuery },
+      { timeoutMs: 1200 }
+    );
+    if (res?.ambiguous) return res;
     return this.#ensureProcessToken(res);
   }
 
@@ -5699,14 +5747,19 @@ export class PersistentAxBridge {
     maxObservations = 500,
     budgetMs = 450,
   } = {}) {
-    const reqWid = Number(wid || windowId || 0);
-    if (!Number.isInteger(pid) || pid <= 0 || !this.enabled) {
+    const rawWid = wid ?? windowId ?? 0;
+    const numWid = typeof rawWid === "boolean" || rawWid === "" ? 0 : Number(rawWid);
+    const reqWid =
+      Number.isSafeInteger(numWid) && numWid > 0 && numWid <= 4_294_967_295 ? numWid : 0;
+    const validPid =
+      typeof pid === "number" && Number.isSafeInteger(pid) && pid >= 1 && pid <= 2_147_483_647;
+    if (!validPid || !this.enabled) {
       return {
         target: {
-          bundleId: bundleId || null,
-          pid: Number.isInteger(pid) && pid > 0 ? pid : null,
-          processToken: processToken || null,
-          windowId: reqWid > 0 ? reqWid : null,
+          bundleId: null,
+          pid: null,
+          processToken: null,
+          windowId: null,
         },
         title: null,
         source: "native_ax",

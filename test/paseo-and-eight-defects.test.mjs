@@ -21,6 +21,7 @@ import {
   resolvePreviewScope,
 } from "../src/constants.mjs";
 import { getServerInstructions, getStaticFallbackTools } from "../src/mcp-server.mjs";
+import { VERIFY_STATE_MCP_TOOL } from "../src/state-verifier.mjs";
 import {
   getReplServerInstructions,
   getReplToolDefinitions,
@@ -1455,6 +1456,159 @@ test("P0-1: Scoped fail-closed isolation rejects invalid/conflicting scopes, blo
   } finally {
     await clientA.close();
     await clientB.close();
+    await broker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("P1-1 Paseo MCP verify_state: keeps content[0].text pure JSON and places Paseo live-view hint in separate content[1]", async () => {
+  const dir = makeShortTmpDir("cua-p11-paseo-");
+  const sock = path.join(dir, "b.sock");
+  let observeCalls = 0;
+  let observeWrongApp = false;
+  const target = {
+    bundleId: "com.example.PaseoVerify",
+    pid: process.pid,
+    processToken: `${process.pid}:pv1`,
+    windowId: 616,
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "p11-paseo-tok",
+    socketPath: sock,
+    infoPath: null,
+    launchHelperOnStart: false,
+    runningAppIdentityFn: async (q) => {
+      if (q === target.bundleId) {
+        return { alive: true, pid: target.pid, bundleId: target.bundleId, processToken: target.processToken };
+      }
+      return null;
+    },
+    actionPeer: {
+      async listTools() {
+        return {
+          tools: [
+            { name: "list_apps" },
+            { name: "get_app_state" },
+            { name: "verify_state", description: "stale duplicate" },
+          ],
+        };
+      },
+      async callTool() {
+        throw new Error("NativePeer must never be called by verify_state");
+      },
+      close() {},
+    },
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async getFocusedWindowInfo() {
+        return { wid: 616, title: "Paseo App", windowIds: [616] };
+      },
+      async observeWindow() {
+        observeCalls += 1;
+        return {
+          target: observeWrongApp ? { ...target, bundleId: "com.example.WrongPaseo" } : target,
+          title: "Paseo App",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: "Done" }],
+          elements: [],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    },
+  });
+  await broker.start();
+  const mcp = startStdioMcpProcess("src/mcp-server.mjs", {
+    AGY_CUA_BROKER_SOCK: sock,
+    AGY_CUA_HOST: "paseo",
+    AGY_CUA_PREVIEW_SCOPE: "paseo:agent-p11",
+    PASEO_AGENT_ID: "agent-p11",
+  });
+  try {
+    await mcp.call("initialize", { protocolVersion: "2025-06-18" });
+    const listRes = await mcp.call("tools/list", {});
+    const verifyDefs = (listRes.result?.tools || []).filter((t) => t?.name === "verify_state");
+    assert.equal(verifyDefs.length, 1);
+    assert.deepEqual(verifyDefs[0], VERIFY_STATE_MCP_TOOL);
+    function assertNoSchemaUnions(value) {
+      if (!value || typeof value !== "object") return;
+      assert.equal(Object.hasOwn(value, "oneOf"), false);
+      assert.equal(Object.hasOwn(value, "anyOf"), false);
+      for (const child of Object.values(value)) {
+        assertNoSchemaUnions(child);
+      }
+    }
+    assertNoSchemaUnions(verifyDefs[0].inputSchema);
+
+    // Error response never attaches Paseo live-view hint (and does not consume one-time hint)
+    const invalidRes = await mcp.call("tools/call", {
+      name: "verify_state",
+      arguments: { predicates: [{ kind: "text", match: "equals", text: "Done", present: true }] },
+    });
+    assert.equal(invalidRes.result?.isError, true);
+    assert.equal(invalidRes.result?.code, "INVALID_ARGS");
+    assert.equal(invalidRes.result?.content?.length, 1);
+
+    // First successful result keeps pure JSON in content[0] and Paseo live-view hint in content[1]
+    const res = await mcp.call("tools/call", {
+      name: "verify_state",
+      arguments: {
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(res.result?.isError, false);
+    assert.equal(res.result?.content?.length, 2);
+    const parsed = JSON.parse(res.result.content[0].text);
+    assert.equal(parsed.status, "satisfied");
+    assert.deepEqual(parsed.target, target);
+    assert.match(res.result.content[1].text, /http:\/\/127\.0\.0\.1:\d+\/\?token=p11-paseo-tok&scope=paseo%3Aagent-p11/);
+    assert.equal(res.result.content[1].text.includes("sidecar://"), false);
+
+    // App-only verification against wrong AX bundle returns unknown with pure JSON content[0]
+    observeWrongApp = true;
+    const wrongAppRes = await mcp.call("tools/call", {
+      name: "verify_state",
+      arguments: {
+        app: target.bundleId,
+        predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(wrongAppRes.result?.isError, false);
+    const wrongParsed = JSON.parse(wrongAppRes.result.content[0].text);
+    assert.equal(wrongParsed.status, "unknown");
+    assert.equal(wrongParsed.target, undefined);
+    assert.equal(wrongParsed.checks[0].reason, "window_mismatch");
+    observeWrongApp = false;
+
+    const unprovRes = await mcp.call("tools/call", {
+      name: "verify_state",
+      arguments: {
+        app: "UnprovablePaseoApp",
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(unprovRes.result?.isError, false);
+    const unprovParsed = JSON.parse(unprovRes.result.content[0].text);
+    assert.equal(unprovParsed.status, "unknown");
+    assert.equal(unprovParsed.samples, 0);
+    assert.equal(unprovParsed.target, undefined);
+    assert.equal(unprovParsed.checks[0].reason, "observation_unavailable");
+    assert.equal(observeCalls, 2);
+  } finally {
+    await mcp.close();
     await broker.close();
     rmSync(dir, { recursive: true, force: true });
   }

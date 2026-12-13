@@ -315,7 +315,9 @@ export class BrokerRpcClient {
       this.pending.delete(String(msg.id));
       if (entry.timer) clearTimeout(entry.timer);
       if (msg.error) {
-        entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        const rpcErr = new Error(msg.error.message || JSON.stringify(msg.error));
+        if (msg.error.code !== undefined) rpcErr.rpcCode = msg.error.code;
+        entry.reject(rpcErr);
       } else {
         entry.resolve(msg.result);
       }
@@ -484,41 +486,77 @@ export class BrokerRpcClient {
       throw createAbortError();
     }
 
+    let effectiveMethod = method;
+    let effectiveInputParams = params;
+    if (
+      method === "tools/call" &&
+      params &&
+      typeof params === "object" &&
+      !Array.isArray(params) &&
+      params.name === "verify_state"
+    ) {
+      effectiveMethod = "state/verify";
+      const { name: _ignoredName, ...restParams } = params;
+      effectiveInputParams = restParams;
+    }
+
     const isSessionScopedMethod =
-      method === "repl/run" ||
-      method === "repl/reset" ||
-      method === "tools/call" ||
-      method === "sidecar/info" ||
-      method === "state/get";
-    let effectiveParams = params;
-    if (isSessionScopedMethod && params && typeof params === "object" && !Array.isArray(params)) {
+      effectiveMethod === "repl/run" ||
+      effectiveMethod === "repl/reset" ||
+      effectiveMethod === "tools/call" ||
+      effectiveMethod === "state/verify" ||
+      effectiveMethod === "sidecar/info" ||
+      effectiveMethod === "state/get";
+    let effectiveParams = effectiveInputParams;
+    if (
+      isSessionScopedMethod &&
+      effectiveInputParams &&
+      typeof effectiveInputParams === "object" &&
+      !Array.isArray(effectiveInputParams)
+    ) {
       const hasRawScopeProp =
-        Object.prototype.hasOwnProperty.call(params, "previewScope") &&
-        params.previewScope !== undefined;
-      const needsSessionId = !params.clientSessionId;
-      const needsPreviewScope = !hasRawScopeProp && method !== "state/get";
-      if (needsSessionId || needsPreviewScope || (method === "state/get" && !hasRawScopeProp)) {
+        Object.prototype.hasOwnProperty.call(effectiveInputParams, "previewScope") &&
+        effectiveInputParams.previewScope !== undefined;
+      const needsSessionId = !effectiveInputParams.clientSessionId;
+      const needsPreviewScope = !hasRawScopeProp && effectiveMethod !== "state/get";
+      if (needsSessionId || needsPreviewScope || (effectiveMethod === "state/get" && !hasRawScopeProp)) {
         effectiveParams = {
-          ...params,
+          ...effectiveInputParams,
           ...(needsSessionId ? { clientSessionId: this.clientSessionId } : {}),
           ...(needsPreviewScope ? { previewScope: this.previewScope } : {}),
-          ...(method === "state/get" && !hasRawScopeProp
+          ...(effectiveMethod === "state/get" && !hasRawScopeProp
             ? { previewScope: this.previewScope, previewScopeImplicit: true }
             : {}),
         };
       }
+      if (
+        effectiveMethod === "state/verify" &&
+        Object.prototype.hasOwnProperty.call(effectiveParams, "previewScope") &&
+        effectiveParams.previewScope !== undefined &&
+        !sanitizePreviewScope(effectiveParams.previewScope)
+      ) {
+        const scopeErr = new Error("Invalid previewScope");
+        scopeErr.rpcCode = -32602;
+        throw scopeErr;
+      }
     }
 
-    const mutating = isMutatingRpc(method, effectiveParams);
+    const mutating = isMutatingRpc(effectiveMethod, effectiveParams);
     try {
-      return await this.#sendOnce(method, effectiveParams, timeoutMs, signal, { mutating });
+      return await this.#sendOnce(effectiveMethod, effectiveParams, timeoutMs, signal, { mutating });
     } catch (err) {
       if (err?.aborted || signal?.aborted) {
         throw err?.aborted ? err : createAbortError();
       }
       // Never replay a mutating action if it was already written to the socket before disconnect!
       if (mutating && err?.dispatched) {
-        throw createWriteOutcomeUnknownError(err, { method, params: effectiveParams });
+        throw createWriteOutcomeUnknownError(err, {
+          method: effectiveMethod,
+          params: effectiveParams,
+        });
+      }
+      if (err?.rpcCode !== undefined) {
+        throw err;
       }
 
       const errSig = String(err?.code || err?.message || "");
@@ -533,13 +571,19 @@ export class BrokerRpcClient {
       }
 
       try {
-        return await this.#sendOnce(method, effectiveParams, timeoutMs, signal, { mutating });
+        return await this.#sendOnce(effectiveMethod, effectiveParams, timeoutMs, signal, { mutating });
       } catch (retryErr) {
         if (retryErr?.aborted || signal?.aborted) {
           throw retryErr?.aborted ? retryErr : createAbortError();
         }
         if (mutating && retryErr?.dispatched) {
-          throw createWriteOutcomeUnknownError(retryErr, { method, params: effectiveParams });
+          throw createWriteOutcomeUnknownError(retryErr, {
+            method: effectiveMethod,
+            params: effectiveParams,
+          });
+        }
+        if (retryErr?.rpcCode !== undefined) {
+          throw retryErr;
         }
         if (
           this.enableFallback &&
@@ -548,8 +592,17 @@ export class BrokerRpcClient {
           if (signal?.aborted) throw createAbortError();
           const fb = await this.#ensureFallbackBroker();
           if (signal?.aborted) throw createAbortError();
-          if (method === "tools/list") return fb.getToolsList();
-          if (method === "tools/call") {
+          if (effectiveMethod === "tools/list") return fb.getToolsList();
+          if (effectiveMethod === "state/verify") {
+            return fb.executeVerifyState(
+              effectiveParams?.arguments !== undefined ? effectiveParams.arguments : {},
+              {
+                source: effectiveParams?.source === "ai-repl" ? "ai-repl" : "ai",
+                signal,
+              }
+            );
+          }
+          if (effectiveMethod === "tools/call") {
             return fb.executeToolCall(effectiveParams?.name, effectiveParams?.arguments || {}, {
               source: effectiveParams?.source === "ai-repl" ? "ai-repl" : "ai",
               signal,

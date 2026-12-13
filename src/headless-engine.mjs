@@ -768,13 +768,22 @@ export async function ensureRendererAccessibility(pid, { axBridge = null } = {})
  * Resolve a running GUI app's live PID, bundleId, and launch generation token via `NSWorkspace`
  * (used when `query` runs on a cold cache before `get_app_state`).
  */
-export async function resolveRunningAppIdentity(appQuery, { axBridge = null } = {}) {
+export async function resolveRunningAppIdentity(
+  appQuery,
+  { axBridge = null, requireUnique = false } = {}
+) {
   if (process.platform !== "darwin" || typeof appQuery !== "string" || !appQuery.trim()) {
     return null;
   }
   if (axBridge && axBridge.enabled !== false && typeof axBridge.findRunningApp === "function") {
     try {
-      const info = await axBridge.findRunningApp(appQuery.trim());
+      const info = await axBridge.findRunningApp(
+        appQuery.trim(),
+        requireUnique ? { requireUnique: true } : undefined
+      );
+      if (requireUnique && info?.ambiguous) {
+        return { alive: false, ambiguous: true, pid: null, bundleId: null, processToken: null };
+      }
       if (info?.pid > 0) return info;
     } catch {}
   }

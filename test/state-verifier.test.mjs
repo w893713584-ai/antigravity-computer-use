@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 
-import { BRIDGE_JXA_SOURCE } from "../src/ax-bridge.mjs";
+import { BRIDGE_JXA_SOURCE, PersistentAxBridge } from "../src/ax-bridge.mjs";
 import { AtomicActExecutor } from "../src/act-executor.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
@@ -15,9 +15,12 @@ import {
 } from "../src/action-metrics.mjs";
 import { TakeoverAbortedError, TakeoverController } from "../src/takeover-controller.mjs";
 import {
+  buildVerifyInternalError,
   evaluateObservationPredicates,
   extractVerificationDecisionSummary,
+  isCanonicalVerifyBundleId,
   legacyExpectToPredicates,
+  validateMcpVerifyStateArgs,
   verifyWindowState,
 } from "../src/state-verifier.mjs";
 
@@ -28,6 +31,8 @@ function makeObserveWindowJxaHarness({
   launchTs = 100.0,
   windows = [],
   failWindowsReadCode = 0,
+  getRunningIdent = null,
+  runningApplications = [],
 } = {}) {
   const jxaSrc = BRIDGE_JXA_SOURCE.slice(0, BRIDGE_JXA_SOURCE.indexOf("var stdin = $.NSFileHandle"));
   const cfStrToken = { __cfType: "string" };
@@ -152,8 +157,28 @@ function makeObserveWindowJxaHarness({
       },
     },
     NSRunningApplication: {
-      runningApplicationWithProcessIdentifier: (reqPid) =>
-        reqPid === pid
+      runningApplicationWithProcessIdentifier: (reqPid) => {
+        if (typeof getRunningIdent === "function") {
+          const custom = getRunningIdent(reqPid);
+          if (custom === null) return null;
+          if (custom && typeof custom === "object") {
+            return {
+              isNil: () => false,
+              terminated: Boolean(custom.terminated),
+              processIdentifier: custom.pid ?? reqPid,
+              bundleIdentifier:
+                custom.bundleId === null
+                  ? { isNil: () => true }
+                  : { isNil: () => false, __val: custom.bundleId },
+              launchDate:
+                custom.launchTs === null
+                  ? { isNil: () => true }
+                  : { isNil: () => false, timeIntervalSince1970: custom.launchTs },
+              executableURL: { isNil: () => false, lastPathComponent: "Example" },
+            };
+          }
+        }
+        return reqPid === pid
           ? {
               isNil: () => false,
               terminated: false,
@@ -162,9 +187,34 @@ function makeObserveWindowJxaHarness({
               launchDate: { isNil: () => false, timeIntervalSince1970: launchTs },
               executableURL: { isNil: () => false, lastPathComponent: "Example" },
             }
-          : null,
+          : null;
+      },
     },
-    NSWorkspace: { sharedWorkspace: { runningApplications: [] } },
+    NSWorkspace: {
+      sharedWorkspace: {
+        get runningApplications() {
+          return wrapArray(
+            runningApplications.map((item) => ({
+              isNil: () => false,
+              terminated: Boolean(item.terminated),
+              processIdentifier: item.pid,
+              bundleIdentifier:
+                item.bundleId === null
+                  ? { isNil: () => true }
+                  : { isNil: () => false, __val: item.bundleId },
+              localizedName:
+                item.displayName === null
+                  ? { isNil: () => true }
+                  : { isNil: () => false, __val: item.displayName },
+              launchDate:
+                item.launchTs === null
+                  ? { isNil: () => true }
+                  : { isNil: () => false, timeIntervalSince1970: item.launchTs },
+            }))
+          );
+        },
+      },
+    },
     NSMutableArray: { array: { addObject() {} } },
     NSArray: { arrayWithArray: (a) => a },
     CGWindowListCopyWindowInfo: () => [],
@@ -227,13 +277,17 @@ function makeObserveWindowJxaHarness({
   return {
     ctx,
     callObserve: (params) => ctx.handleObserveWindow(params),
+    callFindRunningApp: (params) => ctx.handleFindRunningApp(params),
+    setRunningApplications: (nextList) => {
+      runningApplications = Array.isArray(nextList) ? nextList : [];
+    },
     advanceUptime: (sec) => {
       uptime += sec;
     },
   };
 }
 
-test("M3 observe_window: WID lock, secure redaction, AXWebArea/AXReadError/node_limit, and empty complete observation", () => {
+test("M3 observe_window: WID lock, secure redaction, AXWebArea/AXReadError/node_limit, and empty complete observation", async () => {
   let secureValueReadCount = 0;
   const h = makeObserveWindowJxaHarness({
     pid: 5150,
@@ -331,10 +385,32 @@ test("M3 observe_window: WID lock, secure redaction, AXWebArea/AXReadError/node_
   assert.equal(resMismatch.observations, undefined);
   assert.ok(resMismatch.incompleteReasons.includes("window_mismatch"));
 
-  // 6. Process token drift -> process_changed
-  const resTokenDrift = h.callObserve({ pid: 5150, processToken: "5150:555.000000", wid: 801 });
+  // 6. Process token drift -> process_changed (and outTarget keeps REAL identity, never caller expectedToken/bundleId)
+  const resTokenDrift = h.callObserve({
+    pid: 5150,
+    bundleId: "com.spoofed.Bundle",
+    processToken: "5150:555.000000",
+    wid: 801,
+  });
   assert.equal(resTokenDrift.walk_complete, false);
   assert.ok(resTokenDrift.incompleteReasons.includes("process_changed"));
+  assert.equal(resTokenDrift.target.bundleId, "com.example.Notes");
+  assert.equal(resTokenDrift.target.processToken, "5150:1234.500000");
+  assert.equal(resTokenDrift.target.windowId, null);
+
+  // Dead PID never backfills caller expectedToken/bundleId
+  const resDeadPid = h.callObserve({
+    pid: 999999,
+    bundleId: "com.spoofed.Bundle",
+    processToken: "999999:1.0",
+    wid: 801,
+  });
+  assert.equal(resDeadPid.walk_complete, false);
+  assert.ok(resDeadPid.incompleteReasons.includes("process_changed"));
+  assert.equal(resDeadPid.target.pid, null);
+  assert.equal(resDeadPid.target.processToken, null);
+  assert.equal(resDeadPid.target.bundleId, null);
+  assert.equal(resDeadPid.target.windowId, null);
 
   // 7. node_limit truncation
   const resNodeCap = h.callObserve({ pid: 5150, wid: 801, maxNodes: 2 });
@@ -347,6 +423,42 @@ test("M3 observe_window: WID lock, secure redaction, AXWebArea/AXReadError/node_
   assert.equal(resUntrusted.sourceTrusted, false);
   assert.equal(resUntrusted.observations, undefined);
   assert.deepEqual([...resUntrusted.incompleteReasons], ["untrusted_source"]);
+
+  // 9. S7: PersistentAxBridge.observeWindow fail-closed branches never leak caller identity
+  const disabledBridge = new PersistentAxBridge({ enabled: false });
+  const disabledObs = await disabledBridge.observeWindow({
+    pid: 5150,
+    bundleId: "com.spoofed.Bundle",
+    processToken: "5150:1",
+    wid: 801,
+  });
+  assert.equal(disabledObs.sourceTrusted, false);
+  assert.deepEqual(disabledObs.incompleteReasons, ["untrusted_source"]);
+  assert.deepEqual(disabledObs.target, {
+    bundleId: null,
+    pid: null,
+    processToken: null,
+    windowId: null,
+  });
+  assert.equal(disabledObs.observations, undefined);
+
+  const enabledBridge = new PersistentAxBridge({ enabled: true });
+  for (const badPid of [0, -1, 1.5, Infinity]) {
+    const badPidObs = await enabledBridge.observeWindow({
+      pid: badPid,
+      bundleId: "com.spoofed.Bundle",
+      processToken: "5150:1",
+      wid: 801,
+    });
+    assert.equal(badPidObs.sourceTrusted, false);
+    assert.deepEqual(badPidObs.incompleteReasons, ["process_changed"]);
+    assert.deepEqual(badPidObs.target, {
+      bundleId: null,
+      pid: null,
+      processToken: null,
+      windowId: null,
+    });
+  }
 });
 
 test("M3 StateVerifier: shared observation, incomplete negative -> unknown, stableSamples, and invalid args", async () => {
@@ -531,6 +643,7 @@ test("M3 CUAScriptRunner REPL app.verifyState runs in-sandbox and releases Broke
     },
     close() {},
   };
+  let forceShiftOnSecond = false;
   const bridge = {
     enabled: true,
     async checkPermissions() {
@@ -547,8 +660,9 @@ test("M3 CUAScriptRunner REPL app.verifyState runs in-sandbox and releases Broke
     },
     async observeWindow({ pid, wid }) {
       observeCalls += 1;
+      const effectiveWid = forceShiftOnSecond && observeCalls >= 2 ? 404 : wid;
       return {
-        target: { ...target, pid, windowId: wid },
+        target: { ...target, pid, windowId: effectiveWid },
         title: "Doc - Exported",
         source: "native_ax",
         sourceTrusted: true,
@@ -579,12 +693,28 @@ test("M3 CUAScriptRunner REPL app.verifyState runs in-sandbox and releases Broke
     launchHelperOnStart: false,
     scriptRunnerBinPath: SCRIPT_RUNNER_BIN_PATH,
     permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
-    runningAppIdentityFn: async () => ({
-      alive: true,
-      pid: target.pid,
-      bundleId: target.bundleId,
-      processToken: target.processToken,
-    }),
+    runningAppIdentityFn: async (appQuery) => {
+      if (appQuery === "Safari") {
+        return {
+          alive: true,
+          pid: process.pid + 5,
+          bundleId: "com.apple.Safari",
+          processToken: `${process.pid + 5}:safari`,
+        };
+      }
+      if (appQuery === "UnresolvableApp") {
+        return null;
+      }
+      if (appQuery === "EditorAlias" || appQuery === target.bundleId) {
+        return {
+          alive: true,
+          pid: target.pid,
+          bundleId: target.bundleId,
+          processToken: target.processToken,
+        };
+      }
+      return null;
+    },
   });
   await broker.start();
   const client = new BrokerRpcClient({ socketPath: sock, enableFallback: false });
@@ -620,6 +750,69 @@ test("M3 CUAScriptRunner REPL app.verifyState runs in-sandbox and releases Broke
     assert.equal(snap.verifyBySource.repl.calls, 1);
     assert.equal(snap.verifyBySource.repl.firstSampleHit, 0);
     assert.equal(snap.verifyBySource.repl.unknown, 0);
+
+    // P1-1: REPL app.verifyState without expectedTarget locks pinnedTarget on sample 1 and catches window shift
+    observeCalls = 0;
+    forceShiftOnSecond = true;
+    const shiftOut = await client.request("repl/run", {
+      code: `
+        var stShift = await app.verifyState({
+          predicates: [{ kind: "text", match: "contains", text: "Missing", present: false }],
+          timeoutMs: 600,
+          stableSamples: 2
+        });
+        nodeRepl.write(JSON.stringify(stShift));
+      `,
+    });
+    assert.equal(shiftOut.isError, false, `REPL shift verify failed: ${shiftOut.content?.[0]?.text}`);
+    const parsedShift = JSON.parse(shiftOut.content.find((c) => c.text.startsWith("{")).text);
+    assert.equal(parsedShift.status, "unknown");
+    assert.equal(parsedShift.checks[0].reason, "window_mismatch");
+    assert.deepEqual(parsedShift.target, target);
+
+    // S6: REPL ownership check with initialState: false covers alias, conflict, and unprovable app
+    forceShiftOnSecond = false;
+    observeCalls = 0;
+    const aliasOut = await client.request("repl/run", {
+      code: `
+        var aliasApp = await cua.getApp("EditorAlias", { initialState: false });
+        var aliasOk = await aliasApp.verifyState({
+          expectedTarget: ${JSON.stringify(target)},
+          predicates: [{ kind: "text", match: "contains", text: "Export Finished", present: true }],
+          timeoutMs: 300
+        });
+        var unprovableApp = await cua.getApp("UnresolvableApp", { initialState: false });
+        var unprovableOut = await unprovableApp.verifyState({
+          expectedTarget: ${JSON.stringify(target)},
+          predicates: [{ kind: "text", match: "contains", text: "Export Finished", present: true }],
+          timeoutMs: 0
+        });
+        nodeRepl.write(JSON.stringify({ aliasOk, unprovableOut }));
+      `,
+    });
+    assert.equal(aliasOut.isError, false, `REPL alias check failed: ${aliasOut.content?.[0]?.text}`);
+    const parsedAlias = JSON.parse(aliasOut.content.find((c) => c.text.startsWith("{")).text);
+    assert.equal(parsedAlias.aliasOk.status, "satisfied");
+    assert.deepEqual(parsedAlias.aliasOk.target, target);
+    assert.equal(parsedAlias.unprovableOut.status, "unknown");
+    assert.equal(parsedAlias.unprovableOut.samples, 0);
+    assert.equal(parsedAlias.unprovableOut.target, undefined);
+    assert.equal(parsedAlias.unprovableOut.checks[0].reason, "observation_unavailable");
+
+    const callsBeforeConflict = observeCalls;
+    const conflictOut = await client.request("repl/run", {
+      code: `
+        var safariApp = await cua.getApp("Safari", { initialState: false });
+        await safariApp.verifyState({
+          expectedTarget: ${JSON.stringify(target)},
+          predicates: [{ kind: "text", match: "contains", text: "Export Finished", present: true }],
+          timeoutMs: 0
+        });
+      `,
+    });
+    assert.equal(conflictOut.isError, true);
+    assert.match(conflictOut.content.map((c) => c.text).join("\n"), /INVALID_ARGS/);
+    assert.equal(observeCalls, callsBeforeConflict);
   } finally {
     await client.close();
     await broker.close();
@@ -845,4 +1038,760 @@ test("P0-2 decision metrics: firstSampleHit, verifyBySource, unknownReasons fixe
   const json = JSON.stringify(snap);
   assert.equal(json.includes(secretNeedle), false);
   assert.equal(json.includes(secretTitle), false);
+});
+
+test("S5 mid-verify abort priority: valid sample abort, unsatisfied wait abort, and partial stable wait abort record once as unknown/aborted", async () => {
+  const baseTarget = {
+    bundleId: "com.example.App",
+    pid: 311,
+    processToken: "311:1",
+    windowId: 78,
+  };
+  const completeObs = {
+    sourceTrusted: true,
+    target: baseTarget,
+    title: "Main",
+    walk_complete: true,
+    elements_complete: true,
+    observations_truncated: false,
+    observations: [{ kind: "text", role: "AXStaticText", text: "Done" }],
+    elements: [],
+    incompleteReasons: [],
+  };
+  const metrics = new ActionMetricsRegistry();
+
+  // 1. Valid satisfied sample returned when signal already aborted during readObservation
+  const acValid = new AbortController();
+  const rValid = await verifyWindowState({
+    expectedTarget: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+    timeoutMs: 200,
+    signal: acValid.signal,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => {
+      acValid.abort();
+      return completeObs;
+    },
+  });
+  assert.equal(rValid.status, "unknown");
+  assert.equal(rValid.checks[0].reason, "aborted");
+  assert.equal(rValid.target, undefined);
+  assert.equal(rValid.samples, 1);
+
+  // 2. Unsatisfied sample followed by abort during sleepFn -> aborted, not unsatisfied
+  const acUnsat = new AbortController();
+  let clock = 0;
+  const rUnsat = await verifyWindowState({
+    predicates: [{ kind: "text", match: "equals", text: "Missing", present: true }],
+    timeoutMs: 500,
+    pollGapsMs: [100],
+    nowFn: () => clock,
+    sleepFn: async (ms) => {
+      clock += ms;
+      acUnsat.abort();
+    },
+    signal: acUnsat.signal,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => completeObs,
+  });
+  assert.equal(rUnsat.status, "unknown");
+  assert.equal(rUnsat.checks[0].reason, "aborted");
+  assert.deepEqual(rUnsat.target, baseTarget);
+
+  // 3. Partial stable_samples=2 satisfied once, then abort during sleepFn -> aborted, not insufficient_stable_samples
+  const acPartial = new AbortController();
+  let clock2 = 0;
+  const rPartial = await verifyWindowState({
+    predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+    timeoutMs: 500,
+    stableSamples: 2,
+    pollGapsMs: [100],
+    nowFn: () => clock2,
+    sleepFn: async (ms) => {
+      clock2 += ms;
+      acPartial.abort();
+    },
+    signal: acPartial.signal,
+    source: "verify_state",
+    actionMetrics: metrics,
+    readObservation: async () => completeObs,
+  });
+  assert.equal(rPartial.status, "unknown");
+  assert.equal(rPartial.checks[0].reason, "aborted");
+  assert.deepEqual(rPartial.target, baseTarget);
+
+  const snap = metrics.snapshot();
+  assert.equal(snap.verifyOutcomeCounts.unknown, 3);
+  assert.equal(snap.verifyOutcomeCounts.satisfied, 0);
+  assert.equal(snap.verifyOutcomeCounts.unsatisfied, 0);
+  assert.equal(snap.unknownReasons.aborted, 3);
+  assert.equal(snap.unknownReasons.insufficient_stable_samples, 0);
+  assert.equal(snap.rendererCoverageCounts.complete, 2);
+});
+
+test("P1-1 StateVerifier: strict boundaries, explicit windowId first-frame constraint, no identity backfill, and cross-sample pinnedTarget locking", async () => {
+  const baseTarget = {
+    bundleId: "com.example.App",
+    pid: 410,
+    processToken: "410:1",
+    windowId: 88,
+  };
+  const makeObs = (overrides = {}) => ({
+    target: { ...baseTarget, ...(overrides.target || {}) },
+    title: "Main",
+    source: "native_ax",
+    sourceTrusted: true,
+    walk_complete: true,
+    elements_complete: true,
+    observations_truncated: false,
+    observations: [{ kind: "text", role: "AXStaticText", text: "Ready" }],
+    elements: [],
+    incompleteReasons: [],
+    ...overrides,
+  });
+
+  // 1. Missing observed processToken/bundleId/windowId must NOT pass via expectedTarget backfill
+  for (const partialTarget of [
+    { bundleId: "com.example.App", pid: 410, windowId: 88 },
+    { pid: 410, processToken: "410:1", windowId: 88 },
+    { bundleId: "com.example.App", processToken: "410:1", windowId: 88 },
+    { bundleId: "com.example.App", pid: 410, processToken: "410:1" },
+  ]) {
+    const res = evaluateObservationPredicates(
+      { ...makeObs(), target: partialTarget },
+      [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      { expectedTarget: baseTarget }
+    );
+    assert.equal(res.status, "unknown", `Expected unknown for partial target ${JSON.stringify(partialTarget)}`);
+  }
+
+  // 1b. S1: app-only verifyWindowState without expectedTarget requires full 4-tuple on sample
+  for (const [partialTarget, expectedReason] of [
+    [{ bundleId: "com.example.App", pid: 410, windowId: 88 }, "process_changed"],
+    [{ pid: 410, processToken: "410:1", windowId: 88 }, "window_mismatch"],
+    [{ bundleId: "com.example.App", processToken: "410:1", windowId: 88 }, "process_changed"],
+    [{ bundleId: "com.example.App", pid: 410, processToken: "410:1" }, "window_mismatch"],
+  ]) {
+    const partialRes = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 0,
+      readObservation: async () => ({ ...makeObs(), target: partialTarget }),
+    });
+    assert.equal(partialRes.status, "unknown");
+    assert.equal(partialRes.checks[0].reason, expectedReason);
+    assert.equal(partialRes.target, undefined);
+  }
+
+  // 1c. S2: incomplete identity (missing processToken) must not pin; subsequent complete frames lock & satisfy stableSamples=2
+  let s2Idx = 0;
+  let s2Now = 0;
+  const s2PinnedSeen = [];
+  const s2Res = await verifyWindowState({
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 500,
+    stableSamples: 2,
+    pollGapsMs: [50],
+    nowFn: () => s2Now,
+    sleepFn: async (ms) => {
+      s2Now += ms;
+    },
+    readObservation: async ({ pinnedTarget }) => {
+      s2PinnedSeen.push(pinnedTarget);
+      s2Idx += 1;
+      if (s2Idx === 1) {
+        return {
+          ...makeObs(),
+          target: { bundleId: "com.example.App", pid: 410, windowId: 88 },
+        };
+      }
+      return makeObs();
+    },
+  });
+  assert.equal(s2Res.status, "satisfied");
+  assert.equal(s2Res.samples, 3);
+  assert.deepEqual(s2Res.target, baseTarget);
+  assert.deepEqual(s2PinnedSeen, [null, null, baseTarget]);
+
+  // 2. Explicit windowId (without expectedTarget) enforces WID on very first frame
+  const wrongFirstFrame = await verifyWindowState({
+    windowId: 88,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeoutMs: 0,
+    readObservation: async () => makeObs({ target: { ...baseTarget, windowId: 99 } }),
+  });
+  assert.equal(wrongFirstFrame.status, "unknown");
+  assert.equal(wrongFirstFrame.checks[0].reason, "window_mismatch");
+  assert.equal(wrongFirstFrame.target, undefined);
+
+  // 3. Cross-sample pinnedTarget locking (without initial expectedTarget):
+  // (a) Window switches between sample 1 and sample 2 -> unknown(window_mismatch), keeps original pinnedTarget
+  let sIdx = 0;
+  let now = 0;
+  const seenPinned = [];
+  const winShift = await verifyWindowState({
+    predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+    timeoutMs: 500,
+    stableSamples: 2,
+    pollGapsMs: [50],
+    nowFn: () => now,
+    sleepFn: async (ms) => {
+      now += ms;
+    },
+    readObservation: async ({ pinnedTarget }) => {
+      seenPinned.push(pinnedTarget);
+      sIdx += 1;
+      return sIdx === 1
+        ? makeObs({ observations: [] })
+        : makeObs({ target: { ...baseTarget, windowId: 89 }, observations: [] });
+    },
+  });
+  assert.equal(seenPinned[0], null);
+  assert.deepEqual(seenPinned[1], baseTarget);
+  assert.equal(winShift.status, "unknown");
+  assert.equal(winShift.samples, 2);
+  assert.equal(winShift.checks[0].reason, "window_mismatch");
+  assert.deepEqual(winShift.target, baseTarget);
+
+  // (b) Process restarts (processToken changes) between sample 1 and sample 2 -> unknown(process_changed), keeps original pinnedTarget
+  sIdx = 0;
+  now = 0;
+  const procRestart = await verifyWindowState({
+    predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+    timeoutMs: 500,
+    stableSamples: 2,
+    pollGapsMs: [50],
+    nowFn: () => now,
+    sleepFn: async (ms) => {
+      now += ms;
+    },
+    readObservation: async () => {
+      sIdx += 1;
+      return sIdx === 1
+        ? makeObs({ observations: [] })
+        : makeObs({ target: { ...baseTarget, processToken: "410:999" }, observations: [] });
+    },
+  });
+  assert.equal(procRestart.status, "unknown");
+  assert.equal(procRestart.samples, 2);
+  assert.equal(procRestart.checks[0].reason, "process_changed");
+  assert.deepEqual(procRestart.target, baseTarget);
+
+  // 4. validateMcpVerifyStateArgs strict boundaries & conflicts
+  assert.throws(
+    () => validateMcpVerifyStateArgs({ predicates: [{ kind: "text", match: "contains", text: "a", present: true }] }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "com.example.A",
+        expected_target: { ...baseTarget, bundleId: "com.example.B" },
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        window_id: 99,
+        expected_target: baseTarget,
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "Notes",
+        window_id: "88",
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        expected_target: { ...baseTarget, pid: "410" },
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "Notes",
+        timeout_ms: 100.5,
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "Notes",
+        timeout_ms: 0,
+        stable_samples: 2,
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "Notes",
+        predicates: [{ kind: "window_title", match: "contains", text: "Doc", present: false }],
+      }),
+    /INVALID_ARGS/
+  );
+  assert.throws(
+    () =>
+      validateMcpVerifyStateArgs({
+        app: "Notes",
+        extraFlag: true,
+        predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+      }),
+    /INVALID_ARGS/
+  );
+  const validMcp = validateMcpVerifyStateArgs({
+    expected_target: baseTarget,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    timeout_ms: 0,
+  });
+  assert.deepEqual(validMcp.expectedTarget, baseTarget);
+  assert.equal(validMcp.windowId, 88);
+  assert.equal(validMcp.stableSamples, 1);
+
+  // S4: MCP rejects explicit null on every field while internal verifyWindowState preserves null defaults
+  for (const [nullKey, baseInput] of [
+    ["app", { app: null, expected_target: baseTarget }],
+    ["window_id", { app: "Notes", window_id: null }],
+    ["expected_target", { app: "Notes", expected_target: null }],
+    ["timeout_ms", { app: "Notes", timeout_ms: null }],
+    ["stable_samples", { app: "Notes", stable_samples: null }],
+    ["predicates", { app: "Notes", predicates: null }],
+  ]) {
+    assert.throws(
+      () =>
+        validateMcpVerifyStateArgs({
+          predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+          ...baseInput,
+        }),
+      /INVALID_ARGS/,
+      `Expected INVALID_ARGS for explicit ${nullKey}: null`
+    );
+  }
+  const dottedAppAllowedSync = validateMcpVerifyStateArgs({
+    app: "Node.js",
+    expected_target: baseTarget,
+    predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+  });
+  assert.equal(dottedAppAllowedSync.app, "Node.js");
+  const dotAppAllowedSync = validateMcpVerifyStateArgs({
+    app: "Safari.app",
+    expected_target: baseTarget,
+    predicates: [{ kind: "text", match: "contains", text: "a", present: true }],
+  });
+  assert.equal(dotAppAllowedSync.app, "Safari.app");
+  const internalNullCompat = await verifyWindowState({
+    windowId: null,
+    expectedTarget: null,
+    timeoutMs: null,
+    stableSamples: null,
+    predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+    readObservation: async () => makeObs(),
+  });
+  assert.equal(internalNullCompat.status, "satisfied");
+});
+
+test("P1-1: B1 incomplete AX traversal pins proven identity and B2 appIdentity enforces first-frame ownership", async () => {
+  const baseTarget = {
+    bundleId: "com.example.App",
+    pid: 410,
+    processToken: "410:1",
+    windowId: 88,
+  };
+  const makeObs = (overrides = {}) => ({
+    target: { ...baseTarget, ...(overrides.target || {}) },
+    title: "Main",
+    source: "native_ax",
+    sourceTrusted: true,
+    walk_complete: true,
+    elements_complete: true,
+    observations_truncated: false,
+    observations: [{ kind: "text", role: "AXStaticText", text: "Ready" }],
+    elements: [],
+    incompleteReasons: [],
+    ...overrides,
+  });
+
+  // 1. P1-1: trusted incomplete AX positive hits pin and satisfy (node_limit / time_limit / unrealized_content)
+  for (const incompleteReason of ["node_limit", "time_limit", "unrealized_content"]) {
+    const res = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 0,
+      readObservation: async () =>
+        makeObs({
+          walk_complete: incompleteReason === "unrealized_content",
+          elements_complete: false,
+          incompleteReasons: [incompleteReason],
+        }),
+    });
+    assert.equal(res.status, "satisfied", `Expected satisfied for ${incompleteReason}`);
+    assert.equal(res.samples, 1);
+    assert.deepEqual(res.target, baseTarget);
+  }
+
+  // 2. P1-1: incomplete AX misses pin identity and return unknown (positive miss & negative absent)
+  for (const incompleteReason of ["node_limit", "time_limit", "unrealized_content"]) {
+    const posMiss = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Missing", present: true }],
+      timeoutMs: 0,
+      readObservation: async () =>
+        makeObs({
+          walk_complete: incompleteReason === "unrealized_content",
+          elements_complete: false,
+          incompleteReasons: [incompleteReason],
+        }),
+    });
+    assert.equal(posMiss.status, "unknown");
+    assert.equal(posMiss.checks[0].reason, incompleteReason);
+    assert.deepEqual(posMiss.target, baseTarget);
+
+    const negMiss = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Spinner", present: false }],
+      timeoutMs: 0,
+      readObservation: async () =>
+        makeObs({
+          walk_complete: incompleteReason === "unrealized_content",
+          elements_complete: false,
+          incompleteReasons: [incompleteReason],
+        }),
+    });
+    assert.equal(negMiss.status, "unknown");
+    assert.equal(negMiss.checks[0].reason, incompleteReason);
+    assert.deepEqual(negMiss.target, baseTarget);
+  }
+
+  // 3. P1-1: incomplete AX first frame pins before retry
+  {
+    let idx = 0;
+    let now = 0;
+    const seenPinned = [];
+    const res = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 500,
+      pollGapsMs: [50],
+      nowFn: () => now,
+      sleepFn: async (ms) => {
+        now += ms;
+      },
+      readObservation: async ({ pinnedTarget }) => {
+        seenPinned.push(pinnedTarget);
+        idx += 1;
+        return idx === 1
+          ? makeObs({
+              walk_complete: false,
+              elements_complete: false,
+              observations: [],
+              incompleteReasons: ["node_limit"],
+            })
+          : makeObs();
+      },
+    });
+    assert.equal(res.status, "satisfied");
+    assert.equal(res.samples, 2);
+    assert.deepEqual(res.target, baseTarget);
+    assert.deepEqual(seenPinned, [null, baseTarget]);
+  }
+
+  // 4. P1-1: incomplete AX cannot drift to another window or process
+  for (const [driftTarget, expectedReason] of [
+    [{ ...baseTarget, windowId: 99 }, "window_mismatch"],
+    [{ ...baseTarget, processToken: "410:999" }, "process_changed"],
+  ]) {
+    let idx = 0;
+    let now = 0;
+    const res = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 500,
+      pollGapsMs: [50],
+      nowFn: () => now,
+      sleepFn: async (ms) => {
+        now += ms;
+      },
+      readObservation: async () => {
+        idx += 1;
+        return idx === 1
+          ? makeObs({
+              walk_complete: false,
+              elements_complete: false,
+              observations: [],
+              incompleteReasons: ["node_limit"],
+            })
+          : makeObs({ target: driftTarget });
+      },
+    });
+    assert.equal(res.status, "unknown");
+    assert.equal(res.checks[0].reason, expectedReason);
+    assert.deepEqual(res.target, baseTarget);
+  }
+
+  // 5. P1-1: app identity blocks wrong first-frame bundle, PID, and processToken
+  const appIdentity = { bundleId: baseTarget.bundleId, pid: baseTarget.pid, processToken: baseTarget.processToken };
+  for (const [wrongTarget, expectedReason] of [
+    [{ ...baseTarget, bundleId: "com.test.Other" }, "window_mismatch"],
+    [{ ...baseTarget, pid: 999 }, "process_changed"],
+    [{ ...baseTarget, processToken: "410:wrong" }, "process_changed"],
+  ]) {
+    const res = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 0,
+      checkOwnership: async () => ({ ok: true, appIdentity }),
+      readObservation: async () => makeObs({ target: wrongTarget }),
+    });
+    assert.equal(res.status, "unknown");
+    assert.equal(res.checks[0].reason, expectedReason);
+    assert.equal(res.target, undefined);
+  }
+
+  // 6. P1-1: app identity cannot backfill missing observed fields
+  for (const [partialTarget, expectedReason] of [
+    [{ pid: baseTarget.pid, processToken: baseTarget.processToken, windowId: baseTarget.windowId }, "window_mismatch"],
+    [{ bundleId: baseTarget.bundleId, processToken: baseTarget.processToken, windowId: baseTarget.windowId }, "process_changed"],
+    [{ bundleId: baseTarget.bundleId, pid: baseTarget.pid, windowId: baseTarget.windowId }, "process_changed"],
+    [{ bundleId: baseTarget.bundleId, pid: baseTarget.pid, processToken: baseTarget.processToken }, "window_mismatch"],
+  ]) {
+    const res = await verifyWindowState({
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeoutMs: 0,
+      checkOwnership: async () => ({ ok: true, appIdentity }),
+      readObservation: async () => makeObs({ target: partialTarget }),
+    });
+    assert.equal(res.status, "unknown");
+    assert.equal(res.checks[0].reason, expectedReason);
+    assert.equal(res.target, undefined);
+  }
+
+  // 7. P1-1: canonical verify bundle classification + sanitized internal error shape
+  for (const [appInput, expected] of [
+    ["com.apple.Notes", true],
+    ["com.example.My_App", true],
+    ["Notes", false],
+    ["Notes.app", false],
+    ["Node.js", false],
+    ["other.short", false],
+    ["Foo.Bar.app", false],
+    ["-com.example.App", false],
+  ]) {
+    assert.equal(isCanonicalVerifyBundleId(appInput), expected, `Expected ${appInput} -> ${expected}`);
+  }
+  const intErr = buildVerifyInternalError();
+  assert.equal(intErr.isError, true);
+  assert.equal(intErr.code, "INTERNAL_ERROR");
+  assert.equal(intErr.structuredContent, undefined);
+});
+
+test("P1-1 JXA VM: observe_window bundle guards and strict running app uniqueness", () => {
+  let childReads = 0;
+  let identState = { pid: 5150, bundleId: "com.example.Notes", launchTs: 1234.5, terminated: false };
+  const h = makeObserveWindowJxaHarness({
+    pid: 5150,
+    bundleId: "com.example.Notes",
+    launchTs: 1234.5,
+    getRunningIdent: () => identState,
+    windows: [
+      {
+        wid: 801,
+        role: "AXWindow",
+        title: "Main",
+        children: [
+          {
+            role: "AXStaticText",
+            title: "Body",
+            value: "Secret",
+            onReadValue: () => {
+              childReads += 1;
+              identState = { ...identState, bundleId: null };
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  // 1. Wrong expected bundle rejected BEFORE AX walk and never backfills target
+  const preReject = h.callObserve({
+    pid: 5150,
+    processToken: "5150:1234.500000",
+    bundleId: "com.spoofed.Wrong",
+    wid: 801,
+  });
+  assert.equal(childReads, 0);
+  assert.equal(preReject.walk_complete, false);
+  assert.equal(preReject.observations, undefined);
+  assert.ok(preReject.incompleteReasons.includes("window_mismatch"));
+  assert.equal(preReject.target.bundleId, "com.example.Notes");
+
+  // Token + bundle conflict together preserves process_changed
+  const bothConflict = h.callObserve({
+    pid: 5150,
+    processToken: "5150:999.000000",
+    bundleId: "com.spoofed.Wrong",
+    wid: 801,
+  });
+  assert.equal(childReads, 0);
+  assert.ok(bothConflict.incompleteReasons.includes("process_changed"));
+
+  // 2. Post-walk bundle drift (bundle disappears mid-walk) -> window_mismatch without preIdent backfill
+  const postDrift = h.callObserve({
+    pid: 5150,
+    processToken: "5150:1234.500000",
+    bundleId: "com.example.Notes",
+    wid: 801,
+  });
+  assert.equal(childReads, 1);
+  assert.equal(postDrift.walk_complete, false);
+  assert.ok(postDrift.incompleteReasons.includes("window_mismatch"));
+  assert.equal(postDrift.target.bundleId, null);
+
+  // 3. Strict running app lookup rejects ambiguous matches regardless of enumeration order
+  const appA = { pid: 101, bundleId: "com.apple.Notes", displayName: "Notes", launchTs: 10 };
+  const appB = { pid: 102, bundleId: "com.other.Notes", displayName: "Notes", launchTs: 20 };
+  for (const list of [
+    [appA, appB],
+    [appB, appA],
+  ]) {
+    h.setRunningApplications(list);
+    const nonStrict = h.callFindRunningApp({ appQuery: "Notes" });
+    assert.equal(nonStrict.pid, list[0].pid);
+    const strict = h.callFindRunningApp({ appQuery: "Notes", requireUnique: true });
+    assert.ok(!strict || strict.alive === false || strict.ambiguous === true);
+    assert.equal(strict?.pid ?? null, null);
+  }
+
+  // Same bundleId with multiple PIDs & canonical bundle spoofing via localizedName
+  const sameBid1 = { pid: 201, bundleId: "com.apple.Notes", displayName: "Notes", launchTs: 10 };
+  const sameBid2 = { pid: 202, bundleId: "com.apple.Notes", displayName: "Notes", launchTs: 20 };
+  h.setRunningApplications([sameBid1, sameBid2]);
+  const strictSameBid = h.callFindRunningApp({ appQuery: "com.apple.Notes", requireUnique: true });
+  assert.equal(strictSameBid?.pid ?? null, null);
+
+  const spoofApp = { pid: 301, bundleId: "com.evil.Spoof", displayName: "com.apple.Notes", launchTs: 30 };
+  h.setRunningApplications([spoofApp]);
+  const strictSpoof = h.callFindRunningApp({ appQuery: "com.apple.Notes", requireUnique: true });
+  assert.equal(strictSpoof, null);
+});
+
+test("P1-1 REPL app-only verifyState rejects wrong application", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("CUAScriptRunner sandbox test requires macOS");
+    return;
+  }
+  const sock = path.join(tmpdir(), `cua-p11-repl-own-${process.pid}-${Date.now()}.sock`);
+  const peerCalls = [];
+  const target = {
+    bundleId: "com.example.Editor",
+    pid: process.pid,
+    processToken: `${process.pid}:10.000000`,
+    windowId: 303,
+  };
+  const peer = {
+    async listTools() {
+      return { tools: [{ name: "list_apps" }, { name: "get_app_state" }, { name: "query" }] };
+    },
+    async callTool(name) {
+      peerCalls.push(name);
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+  const bridge = {
+    enabled: true,
+    async checkPermissions() {
+      return { accessibility: true, screenRecording: true };
+    },
+    async findRunningApp(q) {
+      if (q === target.bundleId || q === "EditorAlias" || q === "Editor.app") {
+        return { alive: true, pid: target.pid, bundleId: target.bundleId, processToken: target.processToken };
+      }
+      return null;
+    },
+    async getFocusedWindowInfo() {
+      return { wid: 303, title: "Wrong App Window", windowIds: [303] };
+    },
+    async observeWindow({ pid, wid }) {
+      return {
+        target: {
+          bundleId: "com.example.WrongApp",
+          pid,
+          processToken: target.processToken,
+          windowId: wid || 303,
+        },
+        title: "Wrong App Window",
+        source: "native_ax",
+        sourceTrusted: true,
+        walk_complete: true,
+        elements_complete: true,
+        observations_truncated: false,
+        observations: [{ kind: "text", role: "AXStaticText", text: "Export Finished" }],
+        elements: [{ role: "AXButton", title: "Close" }],
+        incompleteReasons: [],
+      };
+    },
+    async dropSnapshots() {
+      return { ok: true };
+    },
+    async close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    socketPath: sock,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    axBridge: bridge,
+    launchHelperOnStart: false,
+    scriptRunnerBinPath: SCRIPT_RUNNER_BIN_PATH,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    runningAppIdentityFn: async (appQuery) => {
+      if (appQuery === target.bundleId || appQuery === "EditorAlias" || appQuery === "Editor.app") {
+        return { alive: true, pid: target.pid, bundleId: target.bundleId, processToken: target.processToken };
+      }
+      return null;
+    },
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, enableFallback: false });
+  try {
+    const beforeMetrics = broker.actionMetrics.snapshot();
+    const out = await client.request("repl/run", {
+      code: `
+        var out = {};
+        for (const q of ["com.example.Editor", "EditorAlias", "Editor.app"]) {
+          var app = await cua.getApp(q, { initialState: false });
+          out[q] = await app.verifyState({
+            predicates: [{ kind: "text", match: "equals", text: "Export Finished", present: true }],
+            timeoutMs: 0
+          });
+        }
+        nodeRepl.write(JSON.stringify(out));
+      `,
+    });
+    assert.equal(out.isError, false, `REPL app-only verifyState failed: ${out.content?.[0]?.text}`);
+    const parsed = JSON.parse(out.content.find((c) => c.text.startsWith("{")).text);
+    for (const q of ["com.example.Editor", "EditorAlias", "Editor.app"]) {
+      assert.equal(parsed[q].status, "unknown", `Expected unknown for ${q}`);
+      assert.equal(parsed[q].target, undefined, `Expected no target for ${q}`);
+      assert.equal(parsed[q].checks[0].reason, "window_mismatch");
+    }
+    const afterMetrics = broker.actionMetrics.snapshot();
+    assert.equal(afterMetrics.verifyBySource.repl.calls, beforeMetrics.verifyBySource.repl.calls + 3);
+    assert.equal(afterMetrics.verifyBySource.repl.unknown, beforeMetrics.verifyBySource.repl.unknown + 3);
+    assert.deepEqual(peerCalls, []);
+  } finally {
+    await client.close();
+    await broker.close();
+  }
 });

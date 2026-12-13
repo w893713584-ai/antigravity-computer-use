@@ -14,6 +14,7 @@ import {
 import { BrokerRpcClient } from "./broker-client.mjs";
 import { SNAPSHOT_REF_DOC } from "./headless-engine.mjs";
 import { createLiveViewHintController, runJsonRpcStdioServer } from "./jsonrpc-stdio.mjs";
+import { VERIFY_STATE_MCP_TOOL, buildVerifyInternalError } from "./state-verifier.mjs";
 
 const SHARED_OPERATING_RULES = `Operating rules:
 - Begin by calling \`get_app_state\` to observe the target app before acting in a new turn.
@@ -301,6 +302,7 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
         },
       },
     },
+    VERIFY_STATE_MCP_TOOL,
   ];
 }
 
@@ -323,35 +325,82 @@ export async function runMcpServer() {
       return { tools: getStaticFallbackTools({ host }) };
     },
     onCallTool: async (params, _req, { signal, clientInfo }) => {
+      const host = detectMcpHost(process.env, clientInfo);
+      const isVerifyState = params.name === "verify_state";
       if (signal?.aborted) {
+        const isPaused = signal.reason?.code === "PAUSED";
         return {
           isError: true,
-          content: [{ type: "text", text: "[CANCELLED] 请求已取消。" }],
+          ...(isVerifyState ? { code: isPaused ? "PAUSED" : "CANCELLED" } : {}),
+          content: [
+            {
+              type: "text",
+              text: isVerifyState && isPaused ? "[PAUSED] Computer Use 已被暂停。" : "[CANCELLED] 请求已取消。",
+            },
+          ],
         };
       }
-      const host = detectMcpHost(process.env, clientInfo);
       let rawResult;
       try {
         rawResult = await broker.request(
-          "tools/call",
-          {
-            name: params.name,
-            arguments: params.arguments || {},
-            source: "ai",
-          },
+          isVerifyState ? "state/verify" : "tools/call",
+          isVerifyState
+            ? { arguments: params.arguments ?? {}, source: "ai" }
+            : { name: params.name, arguments: params.arguments || {}, source: "ai" },
           { signal }
         );
       } catch (err) {
-        if (signal?.aborted || err?.aborted) {
+        const isAbortErr = isVerifyState
+          ? Boolean(
+              signal?.aborted ||
+                err?.code === "PAUSED" ||
+                err?.code === "CANCELLED" ||
+                (err?.aborted && !isWriteOutcomeUnknown(err))
+            )
+          : Boolean(signal?.aborted || err?.aborted);
+        if (isAbortErr) {
+          const isPaused = err?.code === "PAUSED" || signal?.reason?.code === "PAUSED";
           return {
             isError: true,
-            ...(err?.deliveryState === "sent_unknown"
+            ...(isVerifyState ? { code: isPaused ? "PAUSED" : "CANCELLED" } : {}),
+            ...(!isVerifyState && err?.deliveryState === "sent_unknown"
               ? { deliveryState: "sent_unknown", safeToRetry: false }
               : {}),
-            content: [{ type: "text", text: "[CANCELLED] 请求已取消。" }],
+            content: [
+              {
+                type: "text",
+                text: isVerifyState && isPaused ? "[PAUSED] Computer Use 已被暂停。" : "[CANCELLED] 请求已取消。",
+              },
+            ],
           };
         }
-        if (isWriteOutcomeUnknown(err)) {
+        if (
+          isVerifyState &&
+          (err?.rpcCode === -32601 ||
+            /Unknown broker method:\s*state\/verify/iu.test(String(err?.message || "")))
+        ) {
+          return {
+            isError: true,
+            code: "LEGACY_BROKER",
+            content: [
+              {
+                type: "text",
+                text: "[LEGACY_BROKER] 当前运行的后台 Broker 版本过旧，不支持只读 `state/verify`；请重启或同步更新本地 Broker 后重试（已拒绝降级到旧 tools/call，防止误启动应用）。",
+              },
+            ],
+          };
+        }
+        if (isVerifyState && err?.code === "INVALID_ARGS") {
+          return {
+            isError: true,
+            code: "INVALID_ARGS",
+            content: [{ type: "text", text: "[INVALID_ARGS] verify_state 参数无效。" }],
+          };
+        }
+        if (isVerifyState) {
+          return buildVerifyInternalError();
+        }
+        if (!isVerifyState && isWriteOutcomeUnknown(err)) {
           const msg = err instanceof Error ? err.message : String(err);
           const v1 = buildActionReceipt({
             dispatch: "sent_unknown",
@@ -378,7 +427,10 @@ export async function runMcpServer() {
         throw err;
       }
 
-      if (!rawResult || rawResult.isError) {
+      if (!rawResult || (isVerifyState && !rawResult.isError && !Array.isArray(rawResult.content))) {
+        return isVerifyState ? buildVerifyInternalError() : rawResult;
+      }
+      if (rawResult.isError) {
         return rawResult;
       }
       const info = isLocalHttpPreviewHost(host)

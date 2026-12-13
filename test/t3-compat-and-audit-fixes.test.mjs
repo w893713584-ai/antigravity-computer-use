@@ -113,8 +113,9 @@ test("T2 & T7 & T1 static fallback: safe short TMPDIR, sanitized host env, host 
 
   const t3Tools = getStaticFallbackTools({ host: "t3" });
   const agyTools = getStaticFallbackTools({ host: "antigravity" });
-  assert.equal(t3Tools.length, 13);
+  assert.equal(t3Tools.length, 14);
   assert.equal(t3Tools.some((t) => t.name === "invoke_menu"), true);
+  assert.equal(t3Tools.some((t) => t.name === "verify_state"), true);
   assert.equal(t3Tools.some((t) => t.description.includes("sidecar://")), false);
   assert.equal(agyTools.some((t) => t.description.includes(SIDECAR_PILL_MARKDOWN)), true);
 });

@@ -63,7 +63,7 @@ test("M4 Corpus: production parser/router/menu/receipt/verifier boundary fixture
 
   for (const oc of FIXTURE.observationCases) {
     const evalOut = evaluateObservationPredicates(oc.obs, oc.predicates, {
-      expectedTarget: { pid: oc.obs.pid, windowId: oc.obs.windowId },
+      expectedTarget: oc.expectedTarget || { pid: oc.obs.pid, windowId: oc.obs.windowId },
     });
     assert.equal(evalOut.status, oc.expectStatus, `status mismatch for ${oc.label}`);
     assert.equal(

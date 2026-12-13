@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -8,6 +9,7 @@ import test from "node:test";
 import { BROKER_INFO_PATH, OPEN_COMPUTER_USE_BIN, PROJECT_ROOT, SIDECAR_PILL_MARKDOWN, UI_HTML_PATH } from "../src/constants.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
+import { getStaticFallbackTools } from "../src/mcp-server.mjs";
 import { NativeComputerUsePeer } from "../src/native-peer.mjs";
 import { parseAppsList, extractResultText } from "../src/background-policy.mjs";
 
@@ -3161,5 +3163,1270 @@ test("M4 Electron/Chromium boundary: allow_renderer_wake=false skips all side ef
     await client.close();
     await broker.close();
     rmSync(sock, { force: true });
+  }
+});
+
+test("P1-1 verify_state: strict read-only UDS state/verify, non-blocking polling, paused reads, no identity backfill, legacy broker guard, and reconnect safety", async () => {
+  const sock = path.join(tmpdir(), `cua-p11-verify-${process.pid}-${Date.now()}.sock`);
+  const legacySock = path.join(tmpdir(), `cua-p11-legacy-${process.pid}-${Date.now()}.sock`);
+  const peerCalls = [];
+  let wakeCalls = 0;
+  let observeCalls = 0;
+  let observeMode = "normal";
+  const seqEvents = [];
+  let seqListPromise = null;
+  let brokerRef = null;
+  const target = {
+    bundleId: "com.example.VerifyApp",
+    pid: process.pid,
+    processToken: `${process.pid}:p11`,
+    windowId: 505,
+  };
+  const peer = {
+    async listTools() {
+      return {
+        tools: [
+          { name: "list_apps" },
+          { name: "get_app_state" },
+          { name: "query" },
+          {
+            name: "verify_state",
+            description: "stale upstream duplicate",
+            inputSchema: { type: "object", properties: {} },
+          },
+          { name: "verify_state" },
+        ],
+      };
+    },
+    async callTool(name, args = {}) {
+      peerCalls.push({ name, args });
+      if (name === "list_apps") {
+        if (observeMode === "slow_multi_sample") {
+          seqEvents.push("list-apps");
+        }
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: `VerifyApp — ${target.bundleId} (pid ${target.pid}) [running]`,
+            },
+          ],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "p11-tok",
+    socketPath: sock,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    rendererAccessibilityFn: async () => {
+      wakeCalls += 1;
+      return { supported: true, changed: false, enabled: true, definitive: true };
+    },
+    runningAppIdentityFn: async (appQuery) => {
+      if (
+        appQuery === target.bundleId ||
+        appQuery === "VerifyApp" ||
+        appQuery === "VerifyApp.app" ||
+        appQuery === "ConflictCacheAlias"
+      ) {
+        return {
+          alive: true,
+          pid: target.pid,
+          bundleId: target.bundleId,
+          processToken: target.processToken,
+        };
+      }
+      if (
+        appQuery === "OtherApp" ||
+        appQuery === "other.short" ||
+        appQuery === "com.example.OtherApp"
+      ) {
+        return {
+          alive: true,
+          pid: process.pid + 1,
+          bundleId: "com.example.OtherApp",
+          processToken: `${process.pid + 1}:other`,
+        };
+      }
+      if (appQuery === "RestartedAlias") {
+        return {
+          alive: true,
+          pid: target.pid + 10,
+          bundleId: target.bundleId,
+          processToken: `${target.pid + 10}:new`,
+        };
+      }
+      return null;
+    },
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async getFocusedWindowInfo() {
+        return { wid: 505, title: "Verify Title", windowIds: [505] };
+      },
+      async observeWindow(opts) {
+        observeCalls += 1;
+        if (observeMode === "slow_multi_sample") {
+          if (observeCalls === 1) {
+            seqEvents.push("sample-1-start");
+            seqListPromise = brokerRef.executeToolCall("list_apps", {}, { source: "ai" });
+            seqEvents.push("sample-1-end");
+          } else if (observeCalls === 2) {
+            seqEvents.push("sample-2-start");
+          }
+        }
+        if (observeMode === "missing_token") {
+          return {
+            target: { bundleId: target.bundleId, pid: target.pid, windowId: opts?.wid || 505 },
+            title: "Secret AX Window Title",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: true,
+            observations_truncated: false,
+            observations: [{ kind: "text", role: "AXStaticText", text: "SECRET_AX_BODY_TEXT" }],
+            elements: [],
+            incompleteReasons: [],
+          };
+        }
+        if (observeMode === "window_shift_sample2" && observeCalls >= 2) {
+          return {
+            target: { ...target, windowId: 999 },
+            title: "Other Window",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: true,
+            observations_truncated: false,
+            observations: [],
+            elements: [],
+            incompleteReasons: [],
+          };
+        }
+        return {
+          target: { ...target, windowId: opts?.wid || 505 },
+          title: "Secret AX Window Title",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: "SECRET_AX_BODY_TEXT" }],
+          elements: [{ role: "AXButton", title: "Confirm" }],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    },
+  });
+  brokerRef = broker;
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, autoSpawn: false, enableFallback: false });
+
+  try {
+    // 1. Dynamic & static schema parity (B2: upstream duplicates/stale definitions overwritten cleanly)
+    const dynTools = await client.request("tools/list", {});
+    const dynVerifyList = dynTools.tools.filter((t) => t.name === "verify_state");
+    assert.equal(dynVerifyList.length, 1);
+    const dynVerify = dynVerifyList[0];
+    const staticVerify = getStaticFallbackTools().find((t) => t.name === "verify_state");
+    assert.ok(dynVerify && staticVerify);
+    assert.deepEqual(dynVerify, staticVerify);
+
+    // 2. Satisfied & unsatisfied return isError: false, pure JSON without raw AX text/title/snapshots/wake
+    const resSat = await client.request("state/verify", {
+      arguments: {
+        app: target.bundleId,
+        predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(resSat.isError, false);
+    const jsonSat = JSON.parse(resSat.content[0].text);
+    assert.equal(jsonSat.status, "satisfied");
+    assert.deepEqual(jsonSat.target, target);
+    assert.equal(resSat.content[0].text.includes("SECRET_AX_BODY_TEXT"), false);
+    assert.equal(resSat.content[0].text.includes("Secret AX Window Title"), false);
+    assert.equal(peerCalls.length, 0);
+    assert.equal(wakeCalls, 0);
+    assert.equal(broker.registry.getLatestSnapshot(target.bundleId), null);
+
+    const resUnsat = await client.request("state/verify", {
+      arguments: {
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "Nonexistent", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(resUnsat.isError, false);
+    const jsonUnsat = JSON.parse(resUnsat.content[0].text);
+    assert.equal(jsonUnsat.status, "unsatisfied");
+    assert.deepEqual(jsonUnsat.target, target);
+
+    // 3. Missing observed processToken is NEVER backfilled from expected_target and target is omitted (B3)
+    observeMode = "missing_token";
+    const resNoBackfill = await client.request("state/verify", {
+      arguments: {
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(resNoBackfill.isError, false);
+    const jsonNoBackfill = JSON.parse(resNoBackfill.content[0].text);
+    assert.equal(jsonNoBackfill.status, "unknown");
+    assert.equal(jsonNoBackfill.checks[0].reason, "process_changed");
+    assert.equal(jsonNoBackfill.target, undefined);
+
+    // 4. Cross-sample window shift fails closed and preserves original locked target (B3)
+    observeMode = "window_shift_sample2";
+    observeCalls = 0;
+    const resWinShift = await client.request("state/verify", {
+      arguments: {
+        app: target.bundleId,
+        predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+        timeout_ms: 600,
+        stable_samples: 2,
+      },
+    });
+    assert.equal(resWinShift.isError, false);
+    const jsonWinShift = JSON.parse(resWinShift.content[0].text);
+    assert.equal(jsonWinShift.status, "unknown");
+    assert.equal(jsonWinShift.checks[0].reason, "window_mismatch");
+    assert.deepEqual(jsonWinShift.target, target);
+
+    // 4b. B1: Shared ownership check covers display name, alias, short ID, conflict, restarted process, and unprovable app
+    observeMode = "normal";
+    broker.registry.recordMeta("VerifyAlias", {
+      bundleId: target.bundleId,
+      pid: target.pid,
+      windowId: target.windowId,
+    });
+    broker.registry.recordMeta("ConflictCacheAlias", {
+      bundleId: "com.example.OtherApp",
+      pid: process.pid + 1,
+      windowId: 777,
+    });
+    const shotsIssuedBeforeB1 = broker.state.headlessStats.snapshotsIssued;
+
+    for (const validApp of ["VerifyApp", "VerifyApp.app", "VerifyAlias"]) {
+      const okOwn = await client.request("state/verify", {
+        arguments: {
+          app: validApp,
+          expected_target: target,
+          predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      assert.equal(okOwn.isError, false);
+      assert.equal(JSON.parse(okOwn.content[0].text).status, "satisfied");
+    }
+
+    const observeBeforeRejects = observeCalls;
+    for (const conflictApp of ["OtherApp", "other.short", "com.example.OtherApp"]) {
+      const rejRes = await client.request("state/verify", {
+        arguments: {
+          app: conflictApp,
+          expected_target: target,
+          predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      assert.equal(rejRes.isError, true);
+      assert.equal(rejRes.code, "INVALID_ARGS");
+    }
+
+    const restartedRes = await client.request("state/verify", {
+      arguments: {
+        app: "RestartedAlias",
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(restartedRes.isError, false);
+    const restartedJson = JSON.parse(restartedRes.content[0].text);
+    assert.equal(restartedJson.status, "unknown");
+    assert.equal(restartedJson.samples, 0);
+    assert.equal(restartedJson.target, undefined);
+    assert.equal(restartedJson.checks[0].reason, "process_changed");
+
+    for (const unprovableApp of ["UnknownApp", "ConflictCacheAlias"]) {
+      const unprovRes = await client.request("state/verify", {
+        arguments: {
+          app: unprovableApp,
+          expected_target: target,
+          predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      assert.equal(unprovRes.isError, false);
+      const unprovJson = JSON.parse(unprovRes.content[0].text);
+      assert.equal(unprovJson.status, "unknown");
+      assert.equal(unprovJson.samples, 0);
+      assert.equal(unprovJson.target, undefined);
+      assert.equal(unprovJson.checks[0].reason, "observation_unavailable");
+    }
+    assert.equal(observeCalls, observeBeforeRejects, "Rejected/unprovable ownership must perform 0 AX observations");
+    assert.equal(peerCalls.length, 0);
+    assert.equal(wakeCalls, 0);
+    assert.equal(broker.state.headlessStats.snapshotsIssued, shotsIssuedBeforeB1);
+
+    // 5. B4: Deterministic queue order proves polling gap yields serial queue without wall-clock threshold
+    observeMode = "slow_multi_sample";
+    observeCalls = 0;
+    seqEvents.length = 0;
+    seqListPromise = null;
+    const peerCallsBeforeStep5 = peerCalls.length;
+    const slowVerifyP = client
+      .request("state/verify", {
+        arguments: {
+          app: target.bundleId,
+          predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+          timeout_ms: 900,
+          stable_samples: 3,
+        },
+      })
+      .then((res) => {
+        seqEvents.push("verify-done");
+        return res;
+      });
+    const slowVerifyRes = await slowVerifyP;
+    assert.ok(seqListPromise, "sample-1 must have initiated concurrent list_apps");
+    const listDuringVerify = await seqListPromise;
+    assert.equal(slowVerifyRes.isError, false);
+    const slowVerifyJson = JSON.parse(slowVerifyRes.content[0].text);
+    assert.equal(slowVerifyJson.status, "satisfied");
+    assert.equal(slowVerifyJson.samples, 3);
+    assert.equal(listDuringVerify.isError, false);
+    assert.equal(peerCalls.slice(peerCallsBeforeStep5).filter((c) => c.name === "list_apps").length, 1);
+    assert.deepEqual(seqEvents, [
+      "sample-1-start",
+      "sample-1-end",
+      "list-apps",
+      "sample-2-start",
+      "verify-done",
+    ]);
+
+    // 6. Paused state allows read-only verify_state; in-flight pause & B5 parent+child signal merging
+    observeMode = "normal";
+    broker.takeoverController.requestPause({ reason: "ui_button", detail: "p11-paused-read" });
+    const pausedVerify = await client.request("state/verify", {
+      arguments: {
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(pausedVerify.isError, false);
+    assert.equal(JSON.parse(pausedVerify.content[0].text).status, "satisfied");
+    await broker.takeoverController.resume({ expectedPauseEpoch: broker.takeoverController.pauseEpoch });
+
+    const abortVerifyP = broker.executeVerifyState({
+      app: target.bundleId,
+      predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+      timeout_ms: 2000,
+      stable_samples: 5,
+    });
+    setTimeout(() => {
+      broker.takeoverController.requestPause({ reason: "ui_button", detail: "p11-mid-verify" });
+    }, 30);
+    const abortedVerify = await abortVerifyP;
+    assert.equal(abortedVerify.isError, true);
+    assert.equal(abortedVerify.code, "PAUSED");
+    assert.equal(abortedVerify.structuredContent, undefined);
+    assert.equal(abortedVerify.deliveryState, undefined);
+    await broker.takeoverController.resume({ expectedPauseEpoch: broker.takeoverController.pauseEpoch });
+
+    // B5: parentOperation + independent options.signal merging (and Node 18 fallback cleanup)
+    const origAbortAny = AbortSignal.any;
+    for (const useFallbackMerge of [false, true]) {
+      if (useFallbackMerge) AbortSignal.any = undefined;
+      try {
+        const parentOp = broker.takeoverController.admit({
+          name: "parent-repl",
+          isAi: true,
+          isMutating: false,
+          allowReadWhenPaused: true,
+        });
+        const baseParentListeners = getEventListeners(parentOp.signal, "abort").length;
+
+        const okChildCtrl = new AbortController();
+        const okParentRes = await broker.executeVerifyState(
+          {
+            expected_target: target,
+            predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+            timeout_ms: 0,
+          },
+          { parentOperation: parentOp, signal: okChildCtrl.signal }
+        );
+        assert.equal(okParentRes.isError, false);
+        assert.equal(parentOp.disposed, false);
+        assert.equal(getEventListeners(parentOp.signal, "abort").length, baseParentListeners);
+        assert.equal(getEventListeners(okChildCtrl.signal, "abort").length, 0);
+
+        const cancelChildCtrl = new AbortController();
+        setTimeout(() => cancelChildCtrl.abort(new Error("child_cancel_only")), 25);
+        const childAbortedRes = await broker.executeVerifyState(
+          {
+            app: target.bundleId,
+            predicates: [{ kind: "text", match: "equals", text: "Missing", present: false }],
+            timeout_ms: 1500,
+            stable_samples: 5,
+          },
+          { parentOperation: parentOp, signal: cancelChildCtrl.signal }
+        );
+        assert.equal(childAbortedRes.isError, true);
+        assert.equal(childAbortedRes.code, "CANCELLED");
+        assert.equal(childAbortedRes.structuredContent, undefined);
+        assert.equal(parentOp.disposed, false);
+        assert.equal(parentOp.signal.aborted, false);
+        assert.equal(getEventListeners(parentOp.signal, "abort").length, baseParentListeners);
+        assert.equal(getEventListeners(cancelChildCtrl.signal, "abort").length, 0);
+
+        // Parent PAUSED wins over child CANCELLED with matching PAUSED message
+        const bothCancelCtrl = new AbortController();
+        bothCancelCtrl.abort(new Error("child cancel"));
+        const pausedParentOp = broker.takeoverController.admit({
+          name: "parent-paused",
+          isAi: true,
+          isMutating: false,
+          allowReadWhenPaused: true,
+        });
+        const pauseErr = new Error("paused by user");
+        pauseErr.code = "PAUSED";
+        pausedParentOp.controller.abort(pauseErr);
+        const pausedPriorityRes = await broker.executeVerifyState(
+          {
+            expected_target: target,
+            predicates: [{ kind: "text", match: "equals", text: "SECRET_AX_BODY_TEXT", present: true }],
+            timeout_ms: 0,
+          },
+          { parentOperation: pausedParentOp, signal: bothCancelCtrl.signal }
+        );
+        assert.equal(pausedPriorityRes.isError, true);
+        assert.equal(pausedPriorityRes.code, "PAUSED");
+        assert.match(pausedPriorityRes.content[0].text, /paused by user/);
+        assert.equal(getEventListeners(pausedParentOp.signal, "abort").length, 0);
+        assert.equal(getEventListeners(bothCancelCtrl.signal, "abort").length, 0);
+
+        broker.takeoverController.clearOperation(parentOp);
+        broker.takeoverController.clearOperation(pausedParentOp);
+      } finally {
+        AbortSignal.any = origAbortAny;
+      }
+    }
+
+    // 7. Reconnectable transient socket drop during tools/call(verify_state) normalizes and replays as state/verify (B6)
+    let dropOnce = true;
+    const reconnMethods = [];
+    const reconnectingSock = path.join(tmpdir(), `cua-p11-reconn-${process.pid}-${Date.now()}.sock`);
+    const connServer = net.createServer((c) => {
+      let b = "";
+      c.setEncoding("utf8");
+      c.on("data", (ch) => {
+        b += ch;
+        let idx;
+        while ((idx = b.indexOf("\n")) >= 0) {
+          const line = b.slice(0, idx).trim();
+          b = b.slice(idx + 1);
+          if (!line) continue;
+          const m = JSON.parse(line);
+          reconnMethods.push(m.method);
+          if (m.method === "state/verify" && dropOnce) {
+            dropOnce = false;
+            c.destroy();
+            return;
+          }
+          c.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: m.id,
+              result: { isError: false, content: [{ type: "text", text: JSON.stringify({ status: "satisfied", samples: 1, checks: [{ index: 0, status: "satisfied" }] }) }] },
+            })}\n`
+          );
+        }
+      });
+    });
+    await new Promise((r) => connServer.listen(reconnectingSock, r));
+    const reconnClient = new BrokerRpcClient({ socketPath: reconnectingSock, autoSpawn: false, enableFallback: false });
+    try {
+      const reconnOut = await reconnClient.request("tools/call", {
+        name: "verify_state",
+        arguments: { expected_target: target, predicates: [{ kind: "text", match: "equals", text: "X", present: true }], timeout_ms: 0 },
+      });
+      assert.equal(reconnOut.isError, false);
+      assert.equal(JSON.parse(reconnOut.content[0].text).status, "satisfied");
+      assert.deepEqual(reconnMethods, ["state/verify", "state/verify"]);
+    } finally {
+      await reconnClient.close();
+      await new Promise((r) => connServer.close(r));
+      rmSync(reconnectingSock, { force: true });
+    }
+
+    // 8. Legacy UDS broker rejecting state/verify (-32601) never falls back to tools/call (B7)
+    const legacyMethods = [];
+    const legacyServer = net.createServer((c) => {
+      let b = "";
+      c.setEncoding("utf8");
+      c.on("data", (ch) => {
+        b += ch;
+        let idx;
+        while ((idx = b.indexOf("\n")) >= 0) {
+          const line = b.slice(0, idx).trim();
+          b = b.slice(idx + 1);
+          if (!line) continue;
+          const m = JSON.parse(line);
+          legacyMethods.push(m.method);
+          if (m.method === "tools/list") {
+            c.write(`${JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { tools: [] } })}\n`);
+          } else {
+            c.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: m.id,
+                error: {
+                  code: -32601,
+                  message: `Unknown broker method: ${m.method} (not socket closed)`,
+                },
+              })}\n`
+            );
+          }
+        }
+      });
+    });
+    await new Promise((r) => legacyServer.listen(legacySock, r));
+    const mcpChild = spawn(process.execPath, [path.join(PROJECT_ROOT, "src/mcp-server.mjs")], {
+      env: { ...process.env, AGY_CUA_BROKER_SOCK: legacySock },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let mcpBuf = "";
+    const mcpWaiters = new Map();
+    mcpChild.stdout.setEncoding("utf8");
+    mcpChild.stdout.on("data", (chunk) => {
+      mcpBuf += chunk;
+      let nl;
+      while ((nl = mcpBuf.indexOf("\n")) >= 0) {
+        const l = mcpBuf.slice(0, nl).trim();
+        mcpBuf = mcpBuf.slice(nl + 1);
+        if (!l) continue;
+        const msg = JSON.parse(l);
+        mcpWaiters.get(String(msg.id))?.(msg);
+      }
+    });
+    const callMcp = (id, method, params = {}) =>
+      new Promise((resolve) => {
+        mcpWaiters.set(String(id), resolve);
+        mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      });
+    const directFallbackClient = new BrokerRpcClient({
+      socketPath: legacySock,
+      autoSpawn: false,
+      enableFallback: true,
+    });
+    try {
+      await callMcp(1, "initialize", { protocolVersion: "2025-06-18" });
+      const legacyCall = await callMcp(2, "tools/call", {
+        name: "verify_state",
+        arguments: { app: "com.nonexistent.NeverLaunch", predicates: [{ kind: "text", match: "equals", text: "OK", present: true }] },
+      });
+      assert.equal(legacyCall.result?.isError, true);
+      assert.equal(legacyCall.result?.code, "LEGACY_BROKER");
+
+      await assert.rejects(
+        () =>
+          directFallbackClient.request("tools/call", {
+            name: "verify_state",
+            arguments: { app: "com.nonexistent.NeverLaunch", predicates: [{ kind: "text", match: "equals", text: "OK", present: true }] },
+          }),
+        (err) => err?.rpcCode === -32601
+      );
+      await assert.rejects(
+        () =>
+          directFallbackClient.request("state/verify", {
+            previewScope: "bad scope!",
+            arguments: { app: target.bundleId, predicates: [{ kind: "text", match: "equals", text: "OK", present: true }] },
+          }),
+        (err) => err?.rpcCode === -32602
+      );
+      assert.equal(legacyMethods.includes("tools/call"), false, "Must NEVER fall back to tools/call on legacy broker");
+    } finally {
+      await directFallbackClient.close();
+      mcpChild.kill("SIGTERM");
+      await new Promise((r) => legacyServer.close(r));
+      rmSync(legacySock, { force: true });
+    }
+
+    // 9. B8: sampleWindowObservation invalid PID/WID branches return all-null target without calling observeWindow
+    const obsCountBeforeB8 = observeCalls;
+    const badWidSample = await broker.sampleWindowObservation({
+      app: target.bundleId,
+      windowId: 1.5,
+    });
+    assert.equal(badWidSample.sourceTrusted, false);
+    assert.deepEqual(badWidSample.incompleteReasons, ["window_mismatch"]);
+    assert.deepEqual(badWidSample.target, {
+      bundleId: null,
+      pid: null,
+      processToken: null,
+      windowId: null,
+    });
+
+    const missingProcSample = await broker.sampleWindowObservation({
+      app: "UnknownApp",
+      windowId: 505,
+    });
+    assert.equal(missingProcSample.sourceTrusted, false);
+    assert.deepEqual(missingProcSample.incompleteReasons, ["process_changed"]);
+    assert.deepEqual(missingProcSample.target, {
+      bundleId: null,
+      pid: null,
+      processToken: null,
+      windowId: null,
+    });
+    assert.equal(observeCalls, obsCountBeforeB8);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
+  }
+});
+
+test("P1-1 B2: app-only verify rejects wrong AX bundle, never mixes cached/live identity, supports coherent cache-only, fails closed on stopped/ambiguous, and runs lookup once", async () => {
+  const sock = path.join(tmpdir(), `cua-p11-b2-${process.pid}-${Date.now()}.sock`);
+  let observeCalls = 0;
+  let lastObserveOpts = null;
+  let lookupCalls = 0;
+  let liveMode = "normal";
+  let observeBundleMode = "wrong_bundle";
+  const target = {
+    bundleId: "com.example.VerifyApp",
+    pid: process.pid,
+    processToken: `${process.pid}:b2`,
+    windowId: 505,
+  };
+  const peer = {
+    async listTools() {
+      return { tools: [{ name: "list_apps" }, { name: "get_app_state" }] };
+    },
+    async callTool() {
+      throw new Error("NativePeer must not be called by verify_state");
+    },
+    close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    uiToken: "p11-b2-tok",
+    socketPath: sock,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    runningAppIdentityFn: async (appQuery) => {
+      lookupCalls += 1;
+      if (liveMode === "stopped") {
+        return { alive: false, pid: target.pid, bundleId: target.bundleId, processToken: target.processToken };
+      }
+      if (liveMode === "ambiguous") {
+        return { alive: false, ambiguous: true, pid: null, bundleId: null, processToken: null };
+      }
+      if (liveMode === "partial_live") {
+        return { alive: true, pid: target.pid, bundleId: target.bundleId };
+      }
+      if (liveMode === "new_gen") {
+        return {
+          alive: true,
+          pid: target.pid + 1,
+          bundleId: target.bundleId,
+          processToken: `${target.pid + 1}:newgen`,
+        };
+      }
+      if (liveMode === "live_mismatch_bundle") {
+        return {
+          alive: true,
+          pid: target.pid + 2,
+          bundleId: "com.example.OtherApp",
+          processToken: `${target.pid + 2}:other`,
+        };
+      }
+      if (appQuery === target.bundleId || appQuery === "VerifyApp" || appQuery === "VerifyApp.app") {
+        return {
+          alive: true,
+          pid: target.pid,
+          bundleId: target.bundleId,
+          processToken: target.processToken,
+        };
+      }
+      return null;
+    },
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async getFocusedWindowInfo() {
+        return { wid: 505, title: "Live Title", windowIds: [505] };
+      },
+      async observeWindow(opts) {
+        observeCalls += 1;
+        lastObserveOpts = opts;
+        const obsBundle =
+          observeBundleMode === "wrong_bundle" ? "com.example.WrongApp" : target.bundleId;
+        const obsPid = liveMode === "new_gen" ? target.pid + 1 : target.pid;
+        const obsTok =
+          liveMode === "new_gen" ? `${target.pid + 1}:newgen` : target.processToken;
+        return {
+          target: { bundleId: obsBundle, pid: obsPid, processToken: obsTok, windowId: opts?.wid || 505 },
+          title: "Live Title",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: "Ready" }],
+          elements: [],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    },
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, autoSpawn: false, enableFallback: false });
+  try {
+    // 1. P1-1 app-only verify rejects wrong AX bundle for canonical ID, short name, and .app
+    for (const appName of [target.bundleId, "VerifyApp", "VerifyApp.app"]) {
+      const res = await client.request("state/verify", {
+        arguments: {
+          app: appName,
+          predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      assert.equal(res.isError, false);
+      const body = JSON.parse(res.content[0].text);
+      assert.equal(body.status, "unknown");
+      assert.equal(body.target, undefined);
+      assert.equal(body.checks[0].reason, "window_mismatch");
+    }
+
+    // 2. P1-1 verify never mixes cached and live process identity
+    observeBundleMode = "match";
+    // (a) Partial cache (missing processToken) + full live identity (same pid/bundle) -> adopts full live identity, never reuses unverified cached WID
+    broker.registry.recordMeta("PartialCacheApp", {
+      bundleId: target.bundleId,
+      pid: target.pid,
+      windowId: 777,
+      windowTitle: "Stale Cache Title",
+    });
+    // Verify using VerifyApp (whose cache we seed without processToken)
+    broker.registry.recordMeta("VerifyApp", {
+      bundleId: target.bundleId,
+      pid: target.pid,
+      windowId: 777,
+      windowTitle: "Stale Cache Title",
+    });
+    const partialCacheRes = await client.request("state/verify", {
+      arguments: {
+        app: "VerifyApp",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(JSON.parse(partialCacheRes.content[0].text).status, "satisfied");
+    assert.equal(lastObserveOpts.pid, target.pid);
+    assert.equal(lastObserveOpts.processToken, target.processToken);
+    assert.equal(lastObserveOpts.bundleId, target.bundleId);
+    assert.equal(lastObserveOpts.wid, 505, "Unproven cache without processToken must not reuse cached WID 777");
+
+    // (b) Cache PID/token conflicts with live new generation -> unknown(process_changed), 0 samples
+    broker.registry.recordMeta(
+      "VerifyApp",
+      { bundleId: target.bundleId, pid: target.pid, windowId: 777, windowTitle: "Old" },
+      { processToken: target.processToken }
+    );
+    liveMode = "new_gen";
+    const obsBeforeConflict = observeCalls;
+    const conflictPidRes = await client.request("state/verify", {
+      arguments: {
+        app: "VerifyApp",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    const conflictPidBody = JSON.parse(conflictPidRes.content[0].text);
+    assert.equal(conflictPidBody.status, "unknown");
+    assert.equal(conflictPidBody.samples, 0);
+    assert.equal(conflictPidBody.checks[0].reason, "process_changed");
+    assert.equal(observeCalls, obsBeforeConflict);
+
+    // Cross-key check: VerifyApp.app also detects process_changed via resolved live bundle cache
+    const conflictDotAppRes = await client.request("state/verify", {
+      arguments: {
+        app: "VerifyApp.app",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    const conflictDotAppBody = JSON.parse(conflictDotAppRes.content[0].text);
+    assert.equal(conflictDotAppBody.status, "unknown");
+    assert.equal(conflictDotAppBody.samples, 0);
+    assert.equal(conflictDotAppBody.checks[0].reason, "process_changed");
+    assert.equal(observeCalls, obsBeforeConflict);
+
+    // (c) Name cache bundle conflicts with live bundle -> unknown(observation_unavailable), 0 samples
+    liveMode = "live_mismatch_bundle";
+    const bundleConflictRes = await client.request("state/verify", {
+      arguments: {
+        app: "VerifyApp",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    const bundleConflictBody = JSON.parse(bundleConflictRes.content[0].text);
+    assert.equal(bundleConflictBody.status, "unknown");
+    assert.equal(bundleConflictBody.samples, 0);
+    assert.equal(bundleConflictBody.checks[0].reason, "observation_unavailable");
+    assert.equal(observeCalls, obsBeforeConflict);
+
+    // (d) Canonical bundle ID conflicts with live bundle -> unknown(window_mismatch), 0 samples
+    const canonicalConflict = await client.request("state/verify", {
+      arguments: {
+        app: "com.example.CanonicalWant",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    const canonicalConflictBody = JSON.parse(canonicalConflict.content[0].text);
+    assert.equal(canonicalConflictBody.status, "unknown");
+    assert.equal(canonicalConflictBody.samples, 0);
+    assert.equal(canonicalConflictBody.checks[0].reason, "window_mismatch");
+    assert.equal(observeCalls, obsBeforeConflict);
+
+    // 3. P1-1 stopped, ambiguous, missing-when-live-capable, and partial-live apps fail closed without observation
+    for (const mode of ["stopped", "ambiguous", "partial_live", "missing"]) {
+      liveMode = mode;
+      const stoppedRes = await client.request("state/verify", {
+        arguments: {
+          app: mode === "missing" ? "UnknownStoppedApp" : "VerifyApp",
+          predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      const stoppedBody = JSON.parse(stoppedRes.content[0].text);
+      assert.equal(stoppedBody.status, "unknown");
+      assert.equal(stoppedBody.samples, 0);
+      assert.equal(stoppedBody.target, undefined);
+      assert.equal(stoppedBody.checks[0].reason, "observation_unavailable");
+      assert.equal(observeCalls, obsBeforeConflict);
+    }
+
+    // Also test coherent cache present, app exited (live returns null) -> must NOT fall back to stale cache
+    broker.registry.recordMeta(
+      "StoppedCachedApp",
+      { bundleId: "com.example.Stopped", pid: 9991, windowId: 111 },
+      { processToken: "9991:1" }
+    );
+    const exitedCached = await client.request("state/verify", {
+      arguments: {
+        app: "StoppedCachedApp",
+        predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+        timeout_ms: 0,
+      },
+    });
+    assert.equal(JSON.parse(exitedCached.content[0].text).samples, 0);
+    assert.equal(observeCalls, obsBeforeConflict);
+
+    // 4. P1-1 verify identity lookup runs once per verification across multi-sample polling
+    liveMode = "normal";
+    lookupCalls = 0;
+    const multiRes = await client.request("state/verify", {
+      arguments: {
+        app: target.bundleId,
+        predicates: [{ kind: "text", match: "equals", text: "NeverSeen", present: false }],
+        timeout_ms: 500,
+        stable_samples: 3,
+      },
+    });
+    const multiBody = JSON.parse(multiRes.content[0].text);
+    assert.equal(multiBody.status, "satisfied");
+    assert.equal(multiBody.samples, 3);
+    assert.equal(lookupCalls, 1);
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
+  }
+
+  // 5. P1-1 cache-only verification preserves coherent identity (default resolveRunningAppIdentity + mock bridge without findRunningApp)
+  const cacheSock = path.join(tmpdir(), `cua-p11-cacheonly-${process.pid}-${Date.now()}.sock`);
+  let cacheObsMode = "match";
+  const cacheTarget = {
+    bundleId: "com.example.CacheOnly",
+    pid: process.pid,
+    processToken: `${process.pid}:co1`,
+    windowId: 808,
+  };
+  const cacheBroker = new ComputerUseBrokerServer({
+    webPort: 0,
+    socketPath: cacheSock,
+    infoPath: null,
+    launchHelperOnStart: false,
+    actionPeer: peer,
+    streamPeer: peer,
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async observeWindow(opts) {
+        return {
+          target: {
+            bundleId: cacheObsMode === "wrong" ? "com.example.Wrong" : cacheTarget.bundleId,
+            pid: opts?.pid || cacheTarget.pid,
+            processToken: cacheTarget.processToken,
+            windowId: opts?.wid || cacheTarget.windowId,
+          },
+          title: "CacheDoc",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: "Ready" }],
+          elements: [],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    },
+  });
+  await cacheBroker.start();
+  try {
+    cacheBroker.registry.recordMeta(
+      "CacheAlias",
+      { bundleId: cacheTarget.bundleId, pid: cacheTarget.pid, windowId: cacheTarget.windowId },
+      { processToken: cacheTarget.processToken }
+    );
+    const okCache = await cacheBroker.executeVerifyState({
+      app: "CacheAlias",
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeout_ms: 0,
+    });
+    assert.equal(okCache.isError, false);
+    assert.equal(JSON.parse(okCache.content[0].text).status, "satisfied");
+
+    cacheObsMode = "wrong";
+    const badAxCache = await cacheBroker.executeVerifyState({
+      app: "CacheAlias",
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeout_ms: 0,
+    });
+    assert.equal(badAxCache.isError, false);
+    assert.equal(JSON.parse(badAxCache.content[0].text).status, "unknown");
+    assert.equal(JSON.parse(badAxCache.content[0].text).target, undefined);
+
+    // Partial cache (no processToken) with no live capability fails closed
+    cacheBroker.registry.recordMeta("PartialOnly", {
+      bundleId: "com.example.PartialOnly",
+      pid: process.pid,
+      windowId: 809,
+    });
+    const partialFail = await cacheBroker.executeVerifyState({
+      app: "PartialOnly",
+      predicates: [{ kind: "text", match: "equals", text: "Ready", present: true }],
+      timeout_ms: 0,
+    });
+    assert.equal(partialFail.isError, false);
+    assert.equal(JSON.parse(partialFail.content[0].text).samples, 0);
+    assert.equal(JSON.parse(partialFail.content[0].text).checks[0].reason, "observation_unavailable");
+  } finally {
+    await cacheBroker.close();
+    rmSync(cacheSock, { force: true });
+  }
+});
+
+test("P1-1 B3: broker and UDS state/verify sanitize internal exceptions and MCP maps broker failures to INTERNAL_ERROR", async () => {
+  const sock = path.join(tmpdir(), `cua-p11-b3-${process.pid}-${Date.now()}.sock`);
+  const target = {
+    bundleId: "com.example.ErrApp",
+    pid: process.pid,
+    processToken: `${process.pid}:err1`,
+    windowId: 901,
+  };
+  const peer = {
+    async listTools() {
+      return { tools: [{ name: "list_apps" }] };
+    },
+    async callTool() {
+      throw new Error("NativePeer must never be called");
+    },
+    close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    socketPath: sock,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async close() {},
+    },
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, autoSpawn: false, enableFallback: false });
+  try {
+    // 1. P1-1 broker verification errors are sanitized tool results (direct & UDS)
+    const origSample = broker.sampleWindowObservation;
+    try {
+      broker.sampleWindowObservation = async () => {
+        throw new Error("SECRET_INTERNAL_MARKER");
+      };
+      const before = broker.actionMetrics.snapshot();
+      const directErr = await broker.executeVerifyState({
+        expected_target: target,
+        predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+        timeout_ms: 0,
+      });
+      const udsErr = await client.request("state/verify", {
+        arguments: {
+          expected_target: target,
+          predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      for (const res of [directErr, udsErr]) {
+        assert.equal(res.isError, true);
+        assert.equal(res.code, "INTERNAL_ERROR");
+        assert.equal(res.structuredContent, undefined);
+        assert.equal(res.deliveryState, undefined);
+        assert.equal(res.safeToRetry, undefined);
+        assert.equal(res.fatal, undefined);
+        assert.doesNotMatch(
+          JSON.stringify(res),
+          /SECRET_INTERNAL_MARKER|sent_unknown|WRITE_OUTCOME_UNKNOWN/
+        );
+      }
+      const after = broker.actionMetrics.snapshot();
+      assert.equal(after.verifyOutcomeCounts.error, before.verifyOutcomeCounts.error + 2);
+      assert.equal(after.verifyBySource.verify_state.calls, before.verifyBySource.verify_state.calls + 2);
+    } finally {
+      broker.sampleWindowObservation = origSample;
+    }
+
+    // 2. P1-1 state/verify route contains escaped internal exceptions and keeps -32602 for invalid scope
+    const origExec = broker.executeVerifyState;
+    try {
+      broker.executeVerifyState = async () => {
+        throw new Error("ESCAPED_SECRET_MARKER");
+      };
+      const escapedRes = await client.request("state/verify", {
+        arguments: {
+          expected_target: target,
+          predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+          timeout_ms: 0,
+        },
+      });
+      assert.equal(escapedRes.isError, true);
+      assert.equal(escapedRes.code, "INTERNAL_ERROR");
+      assert.equal(JSON.stringify(escapedRes).includes("ESCAPED_SECRET_MARKER"), false);
+      await assert.rejects(
+        () =>
+          client.request("state/verify", {
+            previewScope: "bad scope!",
+            arguments: {
+              expected_target: target,
+              predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+            },
+          }),
+        (err) => err?.rpcCode === -32602
+      );
+    } finally {
+      broker.executeVerifyState = origExec;
+    }
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
+  }
+
+  // 3. P1-1 MCP verify_state maps broker failures to INTERNAL_ERROR over real stdio MCP
+  const mockSock = path.join(tmpdir(), `cua-p11-mcp-b3-${process.pid}-${Date.now()}.sock`);
+  let mockMode = "rpc_32000";
+  const mockMethods = [];
+  let dropRemaining = 0;
+  const mockServer = net.createServer((c) => {
+    let buf = "";
+    c.setEncoding("utf8");
+    c.on("data", (ch) => {
+      buf += ch;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        mockMethods.push(msg.method);
+        if (msg.method === "tools/list") {
+          c.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } })}\n`);
+          continue;
+        }
+        if (msg.method === "state/verify") {
+          if (dropRemaining > 0) {
+            dropRemaining -= 1;
+            c.destroy();
+            return;
+          }
+          if (mockMode === "rpc_32000") {
+            c.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32000, message: "state/verify SECRET_BROKER_MARKER" },
+              })}\n`
+            );
+            continue;
+          }
+          if (mockMode === "rpc_32601") {
+            c.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                error: { code: -32601, message: "Unknown broker method: state/verify" },
+              })}\n`
+            );
+            continue;
+          }
+          if (mockMode === "tool_invalid_args") {
+            c.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { isError: true, code: "INVALID_ARGS", content: [{ type: "text", text: "[INVALID_ARGS] bad" }] },
+              })}\n`
+            );
+            continue;
+          }
+          if (mockMode === "tool_paused" || mockMode === "tool_cancelled") {
+            const code = mockMode === "tool_paused" ? "PAUSED" : "CANCELLED";
+            c.write(
+              `${JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { isError: true, code, content: [{ type: "text", text: `[${code}] stopped` }] },
+              })}\n`
+            );
+            continue;
+          }
+          c.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                isError: false,
+                content: [{ type: "text", text: JSON.stringify({ status: "satisfied", samples: 1, checks: [{ index: 0, status: "satisfied" }] }) }],
+              },
+            })}\n`
+          );
+        }
+      }
+    });
+  });
+  await new Promise((r) => mockServer.listen(mockSock, r));
+  const mcpChild = spawn(process.execPath, [path.join(PROJECT_ROOT, "src/mcp-server.mjs")], {
+    env: { ...process.env, AGY_CUA_BROKER_SOCK: mockSock },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let mcpBuf = "";
+  const mcpWaiters = new Map();
+  mcpChild.stdout.setEncoding("utf8");
+  mcpChild.stdout.on("data", (chunk) => {
+    mcpBuf += chunk;
+    let idx;
+    while ((idx = mcpBuf.indexOf("\n")) >= 0) {
+      const l = mcpBuf.slice(0, idx).trim();
+      mcpBuf = mcpBuf.slice(idx + 1);
+      if (!l) continue;
+      const m = JSON.parse(l);
+      mcpWaiters.get(String(m.id))?.(m);
+    }
+  });
+  const callMcp = (id, method, params = {}) =>
+    new Promise((resolve) => {
+      mcpWaiters.set(String(id), resolve);
+      mcpChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  try {
+    await callMcp(1, "initialize", { protocolVersion: "2025-06-18" });
+    const reqArgs = {
+      expected_target: target,
+      predicates: [{ kind: "text", match: "equals", text: "Done", present: true }],
+      timeout_ms: 0,
+    };
+
+    // -32000 with secret marker -> INTERNAL_ERROR tool result (no JSON-RPC error, no secret leak)
+    mockMode = "rpc_32000";
+    const r32000 = await callMcp(2, "tools/call", { name: "verify_state", arguments: reqArgs });
+    assert.equal(r32000.error, undefined);
+    assert.equal(r32000.result?.isError, true);
+    assert.equal(r32000.result?.code, "INTERNAL_ERROR");
+    assert.doesNotMatch(JSON.stringify(r32000), /SECRET_BROKER_MARKER|sent_unknown|WRITE_OUTCOME_UNKNOWN/);
+    assert.equal(r32000.result?.structuredContent, undefined);
+
+    // Two consecutive drops -> reconnect exhausted -> INTERNAL_ERROR
+    mockMode = "ok";
+    dropRemaining = 2;
+    const rDrop2 = await callMcp(3, "tools/call", { name: "verify_state", arguments: reqArgs });
+    assert.equal(rDrop2.error, undefined);
+    assert.equal(rDrop2.result?.isError, true);
+    assert.equal(rDrop2.result?.code, "INTERNAL_ERROR");
+
+    // First drop, second succeeds -> normal satisfied
+    mockMode = "ok";
+    dropRemaining = 1;
+    const rDrop1 = await callMcp(4, "tools/call", { name: "verify_state", arguments: reqArgs });
+    assert.equal(rDrop1.error, undefined);
+    assert.equal(rDrop1.result?.isError, false);
+    assert.equal(JSON.parse(rDrop1.result.content[0].text).status, "satisfied");
+
+    // -32601 -> LEGACY_BROKER
+    mockMode = "rpc_32601";
+    const rLegacy = await callMcp(5, "tools/call", { name: "verify_state", arguments: reqArgs });
+    assert.equal(rLegacy.result?.isError, true);
+    assert.equal(rLegacy.result?.code, "LEGACY_BROKER");
+
+    // Preserve INVALID_ARGS, PAUSED, CANCELLED
+    for (const [idxId, mode, expectedCode] of [
+      [6, "tool_invalid_args", "INVALID_ARGS"],
+      [7, "tool_paused", "PAUSED"],
+      [8, "tool_cancelled", "CANCELLED"],
+    ]) {
+      mockMode = mode;
+      const rMode = await callMcp(idxId, "tools/call", { name: "verify_state", arguments: reqArgs });
+      assert.equal(rMode.result?.isError, true);
+      assert.equal(rMode.result?.code, expectedCode);
+    }
+
+    assert.equal(mockMethods.includes("tools/call"), false);
+  } finally {
+    mcpChild.kill("SIGTERM");
+    await new Promise((r) => mockServer.close(r));
+    rmSync(mockSock, { force: true });
   }
 });

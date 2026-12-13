@@ -67,6 +67,7 @@ import {
   AppSnapshotRegistry,
   isSecureTextRole,
   normalizeWindowObservation,
+  resolveFocusedWindowObservation,
 } from "./app-snapshot-registry.mjs";
 import { buildActionReceipt, extractReusableQueryTerm } from "./action-receipt.mjs";
 import { ActionMetricsRegistry } from "./action-metrics.mjs";
@@ -97,6 +98,14 @@ import {
   isTakeoverAbortedError,
 } from "./takeover-controller.mjs";
 import { VideoWebSocketHub } from "./video-websocket.mjs";
+import {
+  VERIFY_STATE_MCP_TOOL,
+  buildVerifyInternalError,
+  createInvalidArgsError,
+  isCanonicalVerifyBundleId,
+  validateMcpVerifyStateArgs,
+  verifyWindowState,
+} from "./state-verifier.mjs";
 
 if (process.platform === "darwin") {
   process.env.TMPDIR = resolveSafeSystemTmpDir(process.env);
@@ -113,6 +122,27 @@ const LOCKED_SESSION_MESSAGE =
   "macOS 屏幕当前处于锁屏/休眠状态（Locked Use 未启用），请先解锁屏幕后重试，或运行 `open-computer-use locked-use enable` 开启锁屏后台控制。";
 const MAX_PREVIEW_SCOPES = 32;
 const MAX_SCOPED_FRAME_HISTORY = 8;
+
+function normalizeCoherentIdentity(raw) {
+  if (!raw || typeof raw !== "object" || raw.alive === false || raw.ambiguous === true) {
+    return null;
+  }
+  const bundleId = typeof raw.bundleId === "string" ? raw.bundleId.trim() : "";
+  const processToken = typeof raw.processToken === "string" ? raw.processToken.trim() : "";
+  const pid = Number(raw.pid);
+  if (
+    !bundleId ||
+    bundleId.length > 200 ||
+    !processToken ||
+    processToken.length > 96 ||
+    !Number.isSafeInteger(pid) ||
+    pid < 1 ||
+    pid > 2_147_483_647
+  ) {
+    return null;
+  }
+  return { bundleId, pid, processToken };
+}
 
 function raceWithReadOnlyAbort(promise, signal, pauseEpoch = 0) {
   if (!signal) return promise;
@@ -2587,11 +2617,419 @@ export class ComputerUseBrokerServer {
     });
   }
 
+  #hasLiveIdentityLookup() {
+    if (typeof this.runningAppIdentityFn !== "function") return false;
+    if (this.runningAppIdentityFn === resolveRunningAppIdentity) {
+      return (
+        process.platform === "darwin" &&
+        Boolean(this.axBridge) &&
+        this.axBridge.enabled !== false &&
+        typeof this.axBridge.findRunningApp === "function"
+      );
+    }
+    return true;
+  }
+
+  #lookupVerifyCachedMeta(cleanApp) {
+    const direct = this.registry?.getMeta?.(cleanApp) || null;
+    if (direct) return direct;
+    if (/\.app$/iu.test(cleanApp)) {
+      const stripped = cleanApp.replace(/\.app$/iu, "").trim();
+      const byStripped = stripped ? this.registry?.getMeta?.(stripped) || null : null;
+      if (
+        byStripped &&
+        typeof byStripped.appDisplayName === "string" &&
+        byStripped.appDisplayName.trim().toLowerCase() === stripped.toLowerCase()
+      ) {
+        return byStripped;
+      }
+    }
+    return null;
+  }
+
+  async checkVerifyTargetOwnership(app, expectedTarget, { signal = null } = {}) {
+    const checkAborted = () => {
+      if (signal?.aborted) {
+        throw new TakeoverAbortedError("调用已取消（客户端断开或中止）。", {
+          code: signal.reason?.code === "PAUSED" ? "PAUSED" : "CANCELLED",
+          deliveryState: "not_sent",
+          pauseEpoch: this.takeoverController.pauseEpoch,
+        });
+      }
+    };
+    checkAborted();
+    const cleanApp = typeof app === "string" ? app.trim() : "";
+    if (!cleanApp) {
+      return { ok: true, appIdentity: null };
+    }
+
+    const canonicalAppBundle = isCanonicalVerifyBundleId(cleanApp);
+    const cachedMeta = this.#lookupVerifyCachedMeta(cleanApp);
+    const cachedBundle =
+      typeof cachedMeta?.bundleId === "string" && cachedMeta.bundleId.trim()
+        ? cachedMeta.bundleId.trim()
+        : null;
+    const hasLiveLookup = this.#hasLiveIdentityLookup();
+
+    const resolveLiveIdent = async (query, { requireUnique = false } = {}) => {
+      checkAborted();
+      if (!hasLiveLookup) {
+        return { error: true, ident: null };
+      }
+      try {
+        const res = await raceWithReadOnlyAbort(
+          Promise.resolve(
+            this.runningAppIdentityFn(query, {
+              axBridge: this.axBridge,
+              ...(requireUnique ? { requireUnique: true } : {}),
+            })
+          ),
+          signal,
+          this.takeoverController.pauseEpoch
+        );
+        return { error: false, ident: res || null };
+      } catch (err) {
+        if (signal?.aborted || err?.code === "PAUSED" || err?.code === "CANCELLED") {
+          throw err;
+        }
+        return { error: true, ident: null };
+      }
+    };
+
+    if (expectedTarget) {
+      const expBundle =
+        typeof expectedTarget.bundleId === "string" ? expectedTarget.bundleId.trim() : "";
+      if (!expBundle) {
+        return { ok: true, appIdentity: null };
+      }
+      const expBundleLower = expBundle.toLowerCase();
+      if (cleanApp.toLowerCase() === expBundleLower) {
+        return { ok: true, appIdentity: null };
+      }
+      if (canonicalAppBundle && cleanApp.toLowerCase() !== expBundleLower) {
+        throw createInvalidArgsError(
+          `Conflicting app (${cleanApp}) and expected_target.bundleId (${expBundle}).`
+        );
+      }
+      if (!hasLiveLookup) {
+        const coherentCache = normalizeCoherentIdentity(cachedMeta);
+        if (!coherentCache || coherentCache.bundleId.toLowerCase() !== expBundleLower) {
+          return { ok: false, reason: "observation_unavailable" };
+        }
+        if (
+          (expectedTarget.pid > 0 && coherentCache.pid !== expectedTarget.pid) ||
+          (expectedTarget.processToken &&
+            coherentCache.processToken !== expectedTarget.processToken)
+        ) {
+          return { ok: false, reason: "process_changed" };
+        }
+        return { ok: true, appIdentity: null };
+      }
+
+      const primary = await resolveLiveIdent(cleanApp, { requireUnique: false });
+      checkAborted();
+      if (primary.error || primary.ident?.ambiguous || primary.ident?.alive === false) {
+        return { ok: false, reason: "observation_unavailable" };
+      }
+
+      let liveIdent = primary.ident;
+      let liveBundle =
+        liveIdent &&
+        liveIdent.alive !== false &&
+        typeof liveIdent.bundleId === "string" &&
+        liveIdent.bundleId.trim()
+          ? liveIdent.bundleId.trim()
+          : null;
+
+      if (!liveIdent && !liveBundle && cachedBundle) {
+        const aliased = await resolveLiveIdent(cachedBundle, { requireUnique: false });
+        checkAborted();
+        if (aliased.error || aliased.ident?.ambiguous || aliased.ident?.alive === false) {
+          return { ok: false, reason: "observation_unavailable" };
+        }
+        liveIdent = aliased.ident;
+        liveBundle =
+          liveIdent &&
+          liveIdent.alive !== false &&
+          typeof liveIdent.bundleId === "string" &&
+          liveIdent.bundleId.trim()
+            ? liveIdent.bundleId.trim()
+            : null;
+      }
+
+      if (cachedBundle && liveBundle && cachedBundle.toLowerCase() !== liveBundle.toLowerCase()) {
+        return { ok: false, reason: "observation_unavailable" };
+      }
+      if (!liveIdent || liveIdent.alive === false || !liveBundle) {
+        return { ok: false, reason: "observation_unavailable" };
+      }
+      if (liveBundle.toLowerCase() !== expBundleLower) {
+        throw createInvalidArgsError(
+          `Conflicting app (${cleanApp} -> ${liveBundle}) and expected_target.bundleId (${expBundle}).`
+        );
+      }
+      const livePid = Number(liveIdent.pid || 0);
+      const liveToken =
+        typeof liveIdent.processToken === "string" ? liveIdent.processToken.trim() : "";
+      if (
+        (expectedTarget.pid > 0 && livePid > 0 && livePid !== expectedTarget.pid) ||
+        (expectedTarget.processToken && liveToken && liveToken !== expectedTarget.processToken)
+      ) {
+        return { ok: false, reason: "process_changed" };
+      }
+      return { ok: true, appIdentity: null };
+    }
+
+    const coherentCache = normalizeCoherentIdentity(cachedMeta);
+    if (!hasLiveLookup) {
+      if (
+        !coherentCache ||
+        (canonicalAppBundle && coherentCache.bundleId.toLowerCase() !== cleanApp.toLowerCase())
+      ) {
+        return { ok: false, reason: "observation_unavailable" };
+      }
+      return { ok: true, appIdentity: coherentCache };
+    }
+
+    const primary = await resolveLiveIdent(cleanApp, { requireUnique: true });
+    checkAborted();
+    if (primary.error || primary.ident?.ambiguous || primary.ident?.alive === false) {
+      return { ok: false, reason: "observation_unavailable" };
+    }
+
+    let liveIdent = primary.ident;
+    if (!liveIdent && !canonicalAppBundle && cachedBundle) {
+      const aliased = await resolveLiveIdent(cachedBundle, { requireUnique: true });
+      checkAborted();
+      if (aliased.error || aliased.ident?.ambiguous || aliased.ident?.alive === false) {
+        return { ok: false, reason: "observation_unavailable" };
+      }
+      liveIdent = aliased.ident;
+    }
+
+    if (!liveIdent || liveIdent.alive === false || liveIdent.ambiguous) {
+      return { ok: false, reason: "observation_unavailable" };
+    }
+
+    const liveBundle =
+      typeof liveIdent.bundleId === "string" && liveIdent.bundleId.trim()
+        ? liveIdent.bundleId.trim()
+        : "";
+    if (canonicalAppBundle && liveBundle && liveBundle.toLowerCase() !== cleanApp.toLowerCase()) {
+      return { ok: false, reason: "window_mismatch" };
+    }
+    if (cachedBundle && liveBundle && cachedBundle.toLowerCase() !== liveBundle.toLowerCase()) {
+      return { ok: false, reason: "observation_unavailable" };
+    }
+
+    const liveCoherent = normalizeCoherentIdentity(liveIdent);
+    if (!liveCoherent) {
+      return { ok: false, reason: "observation_unavailable" };
+    }
+
+    const effectiveCachedMeta =
+      cachedMeta || this.registry?.getMeta?.(liveCoherent.bundleId) || null;
+    const rawCachedPid = Number(effectiveCachedMeta?.pid || 0);
+    const cachedPid =
+      Number.isSafeInteger(rawCachedPid) && rawCachedPid > 0 ? rawCachedPid : 0;
+    const cachedToken =
+      typeof effectiveCachedMeta?.processToken === "string"
+        ? effectiveCachedMeta.processToken.trim()
+        : "";
+    if (
+      (cachedPid > 0 && cachedPid !== liveCoherent.pid) ||
+      (cachedToken && cachedToken !== liveCoherent.processToken)
+    ) {
+      return { ok: false, reason: "process_changed" };
+    }
+
+    return { ok: true, appIdentity: liveCoherent };
+  }
+
+  async executeVerifyState(args = {}, options = {}) {
+    const source = options?.source || "ai";
+    const isAiSource = source === "ai" || source === "ai-repl";
+    let operation = null;
+    let effectiveSignal = options?.signal || null;
+    let mergeCleanup = null;
+    const formatVerifyAborted = (errOrReason) => {
+      const candidates = [
+        errOrReason,
+        operation?.signal?.reason,
+        options?.signal?.reason,
+        effectiveSignal?.reason,
+      ];
+      const pausedCause = candidates.find((c) => c?.code === "PAUSED") || null;
+      const isWriteErr = (c) =>
+        c?.code === "WRITE_OUTCOME_UNKNOWN" || c?.code === "WRITE_LOCKED_UNKNOWN_AGENT";
+      const firstCause =
+        pausedCause ||
+        candidates.find((c) => c !== undefined && c !== null && !isWriteErr(c)) ||
+        null;
+      const code = pausedCause ? "PAUSED" : "CANCELLED";
+      const msg =
+        (typeof firstCause?.message === "string" && firstCause.message) ||
+        (code === "PAUSED" ? "Computer Use 已被暂停。" : "只读状态验证已取消。");
+      return {
+        isError: true,
+        code,
+        content: [{ type: "text", text: `[${code}] ${msg}` }],
+      };
+    };
+
+    try {
+      if (options?.parentOperation) {
+        operation = options.parentOperation;
+        this.takeoverController.assertMayDispatch(operation, { isRead: true });
+      } else {
+        operation = this.takeoverController.admit({
+          name: "verify_state",
+          isAi: isAiSource,
+          isMutating: false,
+          allowReadWhenPaused: true,
+          signal: options?.signal || null,
+        });
+        if (source === "ai-repl" || options?.isRepl) {
+          operation.isRepl = true;
+        }
+      }
+
+      const parentSig = operation?.signal || null;
+      const childSig = options?.signal || null;
+      if (options?.parentOperation && parentSig && childSig && parentSig !== childSig) {
+        if (typeof AbortSignal.any === "function") {
+          effectiveSignal = AbortSignal.any([parentSig, childSig]);
+        } else {
+          const mergedCtrl = new AbortController();
+          const onParentAbort = () => {
+            if (!mergedCtrl.signal.aborted) mergedCtrl.abort(parentSig.reason);
+          };
+          const onChildAbort = () => {
+            if (!mergedCtrl.signal.aborted) mergedCtrl.abort(childSig.reason);
+          };
+          if (parentSig.aborted) {
+            mergedCtrl.abort(parentSig.reason);
+          } else if (childSig.aborted) {
+            mergedCtrl.abort(childSig.reason);
+          } else {
+            parentSig.addEventListener("abort", onParentAbort, { once: true });
+            childSig.addEventListener("abort", onChildAbort, { once: true });
+          }
+          mergeCleanup = () => {
+            parentSig.removeEventListener("abort", onParentAbort);
+            childSig.removeEventListener("abort", onChildAbort);
+          };
+          effectiveSignal = mergedCtrl.signal;
+        }
+      } else {
+        effectiveSignal = parentSig || childSig || null;
+      }
+
+      if (effectiveSignal?.aborted) {
+        return formatVerifyAborted(effectiveSignal.reason);
+      }
+
+      let parsed;
+      try {
+        parsed = validateMcpVerifyStateArgs(args, { deferAppTargetConflictCheck: true });
+      } catch (err) {
+        if (err?.code === "INVALID_ARGS") {
+          this.actionMetrics?.recordVerify({
+            durationMs: 0,
+            samples: 0,
+            status: "invalid_args",
+            source: "verify_state",
+          });
+          return {
+            isError: true,
+            code: "INVALID_ARGS",
+            content: [{ type: "text", text: err.message }],
+          };
+        }
+        throw err;
+      }
+
+      let verifyRes;
+      try {
+        verifyRes = await verifyWindowState({
+          windowId: parsed.windowId,
+          expectedTarget: parsed.expectedTarget,
+          predicates: parsed.predicates,
+          timeoutMs: parsed.timeoutMs,
+          stableSamples: parsed.stableSamples,
+          signal: effectiveSignal,
+          actionMetrics: this.actionMetrics,
+          source: "verify_state",
+          checkOwnership: ({ expectedTarget, signal: ownSignal }) =>
+            this.checkVerifyTargetOwnership(parsed.app, expectedTarget, { signal: ownSignal }),
+          readObservation: ({ remainingBudgetMs, signal: obsSignal, pinnedTarget, appIdentity }) =>
+            raceWithReadOnlyAbort(
+              this.sampleWindowObservation({
+                app: parsed.app,
+                windowId: parsed.windowId,
+                expectedTarget: pinnedTarget || parsed.expectedTarget,
+                appIdentity,
+                budgetMs: Math.min(450, Math.max(80, remainingBudgetMs || 450)),
+                signal: obsSignal,
+                operation,
+              }),
+              obsSignal,
+              this.takeoverController.pauseEpoch
+            ),
+        });
+      } catch (err) {
+        if (err?.code === "INVALID_ARGS") {
+          return {
+            isError: true,
+            code: "INVALID_ARGS",
+            content: [{ type: "text", text: err.message }],
+          };
+        }
+        throw err;
+      }
+      if (effectiveSignal?.aborted || options?.signal?.aborted || operation?.signal?.aborted) {
+        return formatVerifyAborted(
+          effectiveSignal?.reason || options?.signal?.reason || operation?.signal?.reason
+        );
+      }
+      return {
+        isError: false,
+        content: [{ type: "text", text: JSON.stringify(verifyRes) }],
+      };
+    } catch (err) {
+      if (
+        effectiveSignal?.aborted ||
+        options?.signal?.aborted ||
+        operation?.signal?.aborted ||
+        err?.code === "PAUSED" ||
+        err?.code === "CANCELLED"
+      ) {
+        return formatVerifyAborted(err);
+      }
+      if (err?.code === "INVALID_ARGS") {
+        return {
+          isError: true,
+          code: "INVALID_ARGS",
+          content: [{ type: "text", text: err.message }],
+        };
+      }
+      return buildVerifyInternalError();
+    } finally {
+      mergeCleanup?.();
+      if (!options?.parentOperation && operation) {
+        this.takeoverController.clearOperation(operation);
+      }
+    }
+  }
+
   /**
    * Execute a Computer Use tool call (from `mcp-server`, `mcp-repl-server`, or Mini-Window UI).
    * Strictly serialized so parallel model tool calls never interleave snapshots or AX indexes.
    */
   async executeToolCall(name, args = {}, options = {}) {
+    if (name === "verify_state") {
+      return await this.executeVerifyState(args, options);
+    }
     const source = options?.source || "ai";
     const isAiSource = source === "ai" || source === "ai-repl";
     const shouldRecordActionE2e =
@@ -2614,7 +3052,7 @@ export class ComputerUseBrokerServer {
     const isExplicitLaunchRead =
       (name === "get_app_state" || name === "query") && args?.allow_launch === true;
     const isHardMutating =
-      !["list_apps", "get_app_state", "query"].includes(name) || isExplicitLaunchRead;
+      !["list_apps", "get_app_state", "query", "verify_state"].includes(name) || isExplicitLaunchRead;
     const allowReadWhenPaused = !isHardMutating;
     let operation = null;
 
@@ -2689,7 +3127,7 @@ export class ComputerUseBrokerServer {
     const isExplicitLaunchRead =
       (name === "get_app_state" || name === "query") && args?.allow_launch === true;
     const isMutating =
-      !["list_apps", "get_app_state", "query"].includes(name) || isExplicitLaunchRead;
+      !["list_apps", "get_app_state", "query", "verify_state"].includes(name) || isExplicitLaunchRead;
     const effectiveSignal = operation?.signal || signal;
     const effectivePreviewScope = sanitizePreviewScope(previewScope || "") || null;
     const scopeRec = effectivePreviewScope ? this.#getOrCreatePreviewScope(effectivePreviewScope) : null;
@@ -3565,8 +4003,19 @@ export class ComputerUseBrokerServer {
     { maxNodes = 800, maxObservations = 500, budgetMs = 450, signal = null } = {}
   ) {
     if (signal?.aborted) return null;
-    const pid = Number(target?.pid || 0);
-    const windowId = Number(target?.windowId || target?.wid || 0);
+    const rawPid = target?.pid;
+    const numPid =
+      typeof rawPid === "boolean" || rawPid === "" || rawPid === null || rawPid === undefined
+        ? 0
+        : Number(rawPid);
+    const validPid = Number.isSafeInteger(numPid) && numPid >= 1 && numPid <= 2_147_483_647;
+    const rawWid = target?.windowId ?? target?.wid;
+    const numWid =
+      typeof rawWid === "boolean" || rawWid === "" || rawWid === null || rawWid === undefined
+        ? 0
+        : Number(rawWid);
+    const validWindowId =
+      Number.isSafeInteger(numWid) && numWid >= 1 && numWid <= 4_294_967_295;
     if (
       !this.axBridge ||
       this.axBridge.enabled === false ||
@@ -3574,31 +4023,22 @@ export class ComputerUseBrokerServer {
     ) {
       return null;
     }
-    if (!(pid > 0) || !(windowId > 0)) {
-      return normalizeWindowObservation(
-        {
-          target: {
-            bundleId: target?.bundleId || null,
-            pid: pid > 0 ? pid : null,
-            processToken: target?.processToken || null,
-            windowId: windowId > 0 ? windowId : null,
-          },
-          source: "native_ax",
-          sourceTrusted: true,
-          walk_complete: false,
-          elements_complete: false,
-          observations_truncated: false,
-          elements: [],
-          incompleteReasons: [pid > 0 ? "window_mismatch" : "process_changed"],
-        },
-        target
-      );
+    if (!validPid || !validWindowId) {
+      return normalizeWindowObservation({
+        source: "native_ax",
+        sourceTrusted: false,
+        walk_complete: false,
+        elements_complete: false,
+        observations_truncated: false,
+        elements: [],
+        incompleteReasons: [validPid ? "window_mismatch" : "process_changed"],
+      });
     }
     const raw = await this.axBridge
       .observeWindow({
-        pid,
+        pid: numPid,
         processToken: target?.processToken || null,
-        wid: windowId,
+        wid: numWid,
         bundleId: target?.bundleId || null,
         maxNodes,
         maxObservations,
@@ -3606,21 +4046,17 @@ export class ComputerUseBrokerServer {
       })
       .catch(() => null);
     if (!raw || typeof raw !== "object") {
-      return normalizeWindowObservation(
-        {
-          target,
-          source: "native_ax",
-          sourceTrusted: false,
-          walk_complete: false,
-          elements_complete: false,
-          observations_truncated: false,
-          elements: [],
-          incompleteReasons: ["ax_read_error"],
-        },
-        target
-      );
+      return normalizeWindowObservation({
+        source: "native_ax",
+        sourceTrusted: false,
+        walk_complete: false,
+        elements_complete: false,
+        observations_truncated: false,
+        elements: [],
+        incompleteReasons: ["ax_read_error"],
+      });
     }
-    return normalizeWindowObservation(raw, target);
+    return normalizeWindowObservation(raw);
   }
 
   /**
@@ -3631,6 +4067,7 @@ export class ComputerUseBrokerServer {
     app,
     windowId = null,
     expectedTarget = null,
+    appIdentity = null,
     budgetMs = 450,
     signal = null,
     operation = null,
@@ -3642,38 +4079,66 @@ export class ComputerUseBrokerServer {
       if (signal?.aborted) {
         return null;
       }
-      const meta = app ? this.registry.getMeta(app) : null;
-      let pid = Number(expectedTarget?.pid || meta?.pid || 0) || null;
-      let bundleId = expectedTarget?.bundleId || meta?.bundleId || null;
-      let processToken = expectedTarget?.processToken || meta?.processToken || null;
-      if ((!pid || !processToken) && app && typeof this.runningAppIdentityFn === "function") {
-        const ident = await this.runningAppIdentityFn(app, { axBridge: this.axBridge }).catch(
-          () => null
-        );
-        if (ident?.pid > 0) {
-          pid = pid || ident.pid;
-          bundleId = bundleId || ident.bundleId || null;
-          processToken = processToken || ident.processToken || null;
+      let resolvedIdentity = null;
+      if (!expectedTarget && !appIdentity && app) {
+        const own = await this.checkVerifyTargetOwnership(app, null, { signal });
+        if (!own?.ok) {
+          return normalizeWindowObservation({
+            source: "native_ax",
+            sourceTrusted: false,
+            walk_complete: false,
+            elements_complete: false,
+            observations_truncated: false,
+            elements: [],
+            incompleteReasons: [own?.reason === "window_mismatch" ? "window_mismatch" : "process_changed"],
+          });
         }
+        resolvedIdentity = own.appIdentity || null;
       }
-      let targetWid = Number(expectedTarget?.windowId || windowId || meta?.windowId || 0) || null;
-      if (!(targetWid > 0) && pid > 0) {
-        const focusObs = await this.registry
-          .captureWindowObservation(app, {
-            pid,
-            desktopHelperClient: this.desktopHelperClient,
-            preferredTitle: meta?.windowTitle || "",
-          })
-          .catch(() => null);
+      const identity = expectedTarget || appIdentity || resolvedIdentity;
+      const meta =
+        (app ? this.#lookupVerifyCachedMeta(app) : null) ||
+        (identity?.bundleId ? this.registry?.getMeta?.(identity.bundleId) || null : null);
+      const hasExplicitWid = windowId !== null && windowId !== undefined;
+      const cacheMatchesIdentity = Boolean(
+        identity &&
+          meta &&
+          typeof meta.bundleId === "string" &&
+          meta.bundleId.trim().toLowerCase() === String(identity.bundleId || "").trim().toLowerCase() &&
+          Number(meta.pid) === Number(identity.pid) &&
+          typeof meta.processToken === "string" &&
+          meta.processToken.trim() !== "" &&
+          meta.processToken.trim() === String(identity.processToken || "").trim()
+      );
+      const rawCachedWid = Number(meta?.windowId || 0);
+      const validCachedWid =
+        Number.isSafeInteger(rawCachedWid) && rawCachedWid >= 1 && rawCachedWid <= 4_294_967_295
+          ? rawCachedWid
+          : null;
+      let targetWid = expectedTarget
+        ? expectedTarget.windowId ?? (hasExplicitWid ? windowId : null)
+        : hasExplicitWid
+          ? windowId
+          : cacheMatchesIdentity
+            ? validCachedWid
+            : null;
+      if (!expectedTarget && !hasExplicitWid && !(Number(targetWid) > 0) && identity?.pid > 0) {
+        const focusObs = await resolveFocusedWindowObservation({
+          pid: identity.pid,
+          windowTitle: cacheMatchesIdentity ? meta?.windowTitle || "" : "",
+          desktopHelperClient: this.desktopHelperClient,
+          axBridge: this.axBridge,
+          allowListWindowsFallback: false,
+        }).catch(() => null);
         if (Number(focusObs?.wid) > 0) {
           targetWid = Number(focusObs.wid);
         }
       }
       return this.#readWindowObservation(
         {
-          bundleId,
-          pid,
-          processToken,
+          bundleId: identity?.bundleId || null,
+          pid: identity?.pid || null,
+          processToken: identity?.processToken || null,
           windowId: targetWid,
         },
         { budgetMs, signal }
@@ -5011,7 +5476,9 @@ export class ComputerUseBrokerServer {
     if (!this.cachedTools) {
       const raw = await this.actionPeer.listTools();
       const tools = Array.isArray(raw?.tools)
-        ? raw.tools.map((tool) => {
+        ? raw.tools
+            .filter((tool) => tool?.name !== "verify_state")
+            .map((tool) => {
             if (!tool || typeof tool.description !== "string") return tool;
             let desc = tool.description;
             if (
@@ -5189,6 +5656,7 @@ export class ComputerUseBrokerServer {
           },
         });
       }
+      tools.push(VERIFY_STATE_MCP_TOOL);
       this.cachedTools = { ...(raw || {}), tools };
     }
     if (isLocalHttpPreviewHost(host)) {
@@ -5421,6 +5889,25 @@ export class ComputerUseBrokerServer {
         }
         return;
       }
+      if (method === "state/verify") {
+        const scoped = resolveRpcScope(params);
+        if (scoped.invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
+        const rpcSource = params?.source === "ai-repl" ? "ai-repl" : "ai";
+        const result = await this.executeVerifyState(
+          params?.arguments !== undefined ? params.arguments : {},
+          {
+            source: rpcSource,
+            signal: reqAbort.signal,
+          }
+        );
+        if (!reqAbort.signal.aborted) {
+          reply({ result });
+        }
+        return;
+      }
       if (method === "state/get") {
         const scoped = resolveRpcScope(params);
         if (scoped.invalid) {
@@ -5477,6 +5964,10 @@ export class ComputerUseBrokerServer {
       reply({ error: { code: -32601, message: `Unknown broker method: ${method}` } });
     } catch (err) {
       if (!reqAbort.signal.aborted) {
+        if (method === "state/verify") {
+          reply({ result: buildVerifyInternalError() });
+          return;
+        }
         reply({
           error: {
             code: -32000,

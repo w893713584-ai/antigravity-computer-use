@@ -775,11 +775,19 @@ export class StrictReplSessionManager {
             signal: operation.signal,
             actionMetrics: this.#broker?.actionMetrics || null,
             source: "repl",
-            readObservation: ({ remainingBudgetMs, signal: obsSignal }) =>
+            checkOwnership:
+              typeof this.#broker?.checkVerifyTargetOwnership === "function"
+                ? ({ expectedTarget, signal: ownSignal }) =>
+                    this.#broker.checkVerifyTargetOwnership(handle.app, expectedTarget, {
+                      signal: ownSignal,
+                    })
+                : null,
+            readObservation: ({ remainingBudgetMs, signal: obsSignal, pinnedTarget, appIdentity }) =>
               this.#broker.sampleWindowObservation({
                 app: handle.app,
                 windowId: args.windowId,
-                expectedTarget: args.expectedTarget,
+                expectedTarget: pinnedTarget || args.expectedTarget,
+                appIdentity,
                 budgetMs: Math.min(450, Math.max(80, remainingBudgetMs || 450)),
                 signal: obsSignal,
                 operation,

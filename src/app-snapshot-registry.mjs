@@ -126,9 +126,14 @@ function normalizeObservationTarget(rawTarget, fallbackTarget = null) {
  * Validate and normalize a read-only `WindowObservation` without touching `SnapshotLedger`
  * or minting any `@sN:index` action tokens.
  */
-export function normalizeWindowObservation(rawObs, fallbackTarget = null) {
+export function normalizeWindowObservation(rawObs) {
   const obs = rawObs && typeof rawObs === "object" ? rawObs : {};
-  const target = normalizeObservationTarget(obs.target, fallbackTarget);
+  const target = normalizeObservationTarget(obs.target, {
+    bundleId: obs.bundleId,
+    pid: obs.pid,
+    processToken: obs.processToken,
+    windowId: obs.windowId ?? obs.wid,
+  });
   const reasons = [];
   const seen = new Set();
   if (Array.isArray(obs.incompleteReasons)) {
@@ -217,7 +222,7 @@ export function normalizeWindowObservation(rawObs, fallbackTarget = null) {
  * (so an absent match can safely return satisfied/unsatisfied instead of `unknown`).
  */
 export function evaluateWindowObservationCompleteness(obs, expectedTarget = null) {
-  const norm = normalizeWindowObservation(obs, expectedTarget);
+  const norm = normalizeWindowObservation(obs);
   if (!norm.sourceTrusted) {
     return {
       complete: false,
@@ -230,13 +235,16 @@ export function evaluateWindowObservationCompleteness(obs, expectedTarget = null
     const expWid = Number(expectedTarget.windowId || expectedTarget.wid || 0);
     const expTok = typeof expectedTarget.processToken === "string" ? expectedTarget.processToken : "";
     const expBundle = typeof expectedTarget.bundleId === "string" ? expectedTarget.bundleId : "";
-    if (expPid > 0 && norm.target.pid && norm.target.pid !== expPid) {
+    if (expPid > 0 && (!(norm.target.pid > 0) || norm.target.pid !== expPid)) {
       return { complete: false, reason: "process_changed", observation: norm };
     }
-    if (expTok && norm.target.processToken && norm.target.processToken !== expTok) {
+    if (expTok && (!norm.target.processToken || norm.target.processToken !== expTok)) {
       return { complete: false, reason: "process_changed", observation: norm };
     }
-    if (expBundle && norm.target.bundleId && norm.target.bundleId.toLowerCase() !== expBundle.toLowerCase()) {
+    if (
+      expBundle &&
+      (!norm.target.bundleId || norm.target.bundleId.toLowerCase() !== expBundle.toLowerCase())
+    ) {
       return { complete: false, reason: "window_mismatch", observation: norm };
     }
     if (expWid > 0 && (!(norm.target.windowId > 0) || norm.target.windowId !== expWid)) {
