@@ -47,6 +47,7 @@ export function buildActToolResult({
   latestImage = null,
   fatal = false,
   securityPrompt = null,
+  verifySummary = null,
 } = {}) {
   const isSecurityPromptCode =
     code === "SECURITY_PROMPT_PROTECTED" || code === "SECURITY_PROMPT_UNVERIFIED";
@@ -69,6 +70,39 @@ export function buildActToolResult({
     target: dispatchTarget,
     queryTerm,
   });
+  let cleanVerifySummary = null;
+  if (verifySummary && typeof verifySummary === "object") {
+    const rawVerifyStatus = verifySummary.verifyStatus ?? verifySummary.status ?? null;
+    if (rawVerifyStatus === "unsatisfied" || rawVerifyStatus === "unknown") {
+      const extracted = extractVerificationDecisionSummary({
+        status: rawVerifyStatus,
+        checks: verifySummary.checks,
+        incompleteReasons: verifySummary.incompleteReasons,
+        aborted: Boolean(verifySummary.aborted),
+      });
+      const rawSamples = Number(verifySummary.samples);
+      const cleanSamples = Number.isSafeInteger(rawSamples) && rawSamples >= 0 ? rawSamples : 0;
+      cleanVerifySummary = {
+        verifyStatus: extracted.status,
+        ...(extracted.verifyReason ? { verifyReason: extracted.verifyReason } : {}),
+        incompleteReasons: extracted.incompleteReasons,
+        checks: extracted.checks,
+        samples: cleanSamples,
+      };
+    }
+  }
+  const canSuggestVerifyState = Boolean(
+    receiptV1.target &&
+      receiptDispatch === "sent" &&
+      receiptEffect === "unconfirmed" &&
+      !isSecurityPromptCode &&
+      !securityPrompt &&
+      status !== "cancelled" &&
+      code !== "CANCELLED" &&
+      code !== "PAUSED" &&
+      code !== "TIMEOUT" &&
+      deliveryState !== "sent_unknown"
+  );
   const payload = {
     status,
     ...(code ? { code } : {}),
@@ -83,6 +117,8 @@ export function buildActToolResult({
     ...(message ? { message } : {}),
     ...(receiptDispatch === "sent_unknown" && receiptV1.hint ? { hint: receiptV1.hint } : {}),
     ...(securityPrompt ? { securityPrompt } : {}),
+    ...(cleanVerifySummary ? cleanVerifySummary : {}),
+    ...(canSuggestVerifyState ? { suggestedTool: "verify_state" } : {}),
   };
   const prefix = code && isError ? `[${code}] ` : "";
   const content = [{ type: "text", text: `${prefix}${JSON.stringify(payload)}` }];
@@ -619,6 +655,18 @@ export class AtomicActExecutor {
         (explicitWindowPinned || (Number(defaultWindowId) > 0 && wantWid !== Number(defaultWindowId)))
     );
     const rem = () => Math.max(50, Math.min(8000, deadlineAt - Date.now()));
+    const isCompleteObs = (evalOut) => {
+      const o = evalOut?.observation;
+      return Boolean(
+        o?.sourceTrusted &&
+          o?.walk_complete &&
+          o?.elements_complete &&
+          Array.isArray(o?.observations) &&
+          !o?.observations_truncated &&
+          (!Array.isArray(o?.incompleteReasons) || o.incompleteReasons.length === 0) &&
+          !evalOut.checks?.some((c) => c.reason === "process_changed" || c.reason === "window_mismatch")
+      );
+    };
     const mapped = Array.isArray(predicates)
       ? { ok: true, predicates }
       : legacyExpectToPredicates(expectSpec);
@@ -626,6 +674,7 @@ export class AtomicActExecutor {
       return {
         matched: false,
         status: "unknown",
+        complete: false,
         checks: [],
         incompleteReasons: [],
         windowTitle: null,
@@ -636,6 +685,10 @@ export class AtomicActExecutor {
 
     let stateReadOk = false;
     let stateAmbiguousMultiWindow = false;
+    let stateWindowProven = false;
+    let stateAfterMeta = null;
+    let fallbackWindowMismatch = false;
+    let observedWid = null;
     let image = null;
     let winTitle = "";
     let bodyText = "";
@@ -670,6 +723,7 @@ export class AtomicActExecutor {
             return {
               matched: evalOut.status === "satisfied",
               status: evalOut.status,
+              complete: isCompleteObs(evalOut),
               checks: evalOut.checks,
               incompleteReasons: evalOut.observation?.incompleteReasons || [],
               windowTitle: evalOut.observation?.title || null,
@@ -682,7 +736,12 @@ export class AtomicActExecutor {
         return {
           matched: false,
           status: "unknown",
-          checks: [{ index: 0, status: "unknown", reason: abortedReason }],
+          complete: false,
+          checks: activePredicates.map((_p, index) => ({
+            index,
+            status: "unknown",
+            reason: abortedReason,
+          })),
           incompleteReasons: [],
           aborted: Boolean(signal?.aborted),
           windowTitle: null,
@@ -714,6 +773,7 @@ export class AtomicActExecutor {
         stateReadOk = Boolean(stateRes && !stateRes.isError);
         const extractedImg = stateReadOk ? extractResultImage(stateRes) : null;
         const afterMeta = this.registry.getMeta(app);
+        stateAfterMeta = afterMeta;
         const proof =
           typeof this.registry?.evaluateActionScreenshotProof === "function"
             ? this.registry.evaluateActionScreenshotProof(afterMeta, {
@@ -725,7 +785,10 @@ export class AtomicActExecutor {
                 requirePositiveWid: true,
               });
         const freshShotCaptured = Boolean(extractedImg && proof.shotMeta && proof.shotMeta !== prevShotMeta);
-        const stateWindowProven = Boolean(freshShotCaptured && proof.sameWindowProven);
+        stateWindowProven = Boolean(freshShotCaptured && proof.sameWindowProven);
+        if (stateWindowProven && Number(afterMeta?.windowId) > 0) {
+          observedWid = Number(afterMeta.windowId);
+        }
         stateAmbiguousMultiWindow = Boolean(
           !stateWindowProven || Number(proof.windowCount) > 1
         );
@@ -795,8 +858,17 @@ export class AtomicActExecutor {
             winTitle = String(parsed.window_title);
           }
           if (wantWid > 0 && responseWid > 0 && responseWid !== wantWid) {
+            fallbackWindowMismatch = true;
+            observedWid = responseWid;
             allQueriesComplete = false;
             return;
+          }
+          if (
+            responseWid > 0 &&
+            !observedWid &&
+            (wantWid > 0 ? responseWid === wantWid : !stateAmbiguousMultiWindow)
+          ) {
+            observedWid = responseWid;
           }
           const matches = Array.isArray(parsed?.matches) ? parsed.matches : [];
           if (wantWid > 0 && responseWid === 0) {
@@ -828,8 +900,15 @@ export class AtomicActExecutor {
       if (wantWid > 0 && titlePreds.length > 0 && !winTitle && pid > 0 && typeof axBridge?.resolveActionTarget === "function") {
         const resolvedWin = await axBridge.resolveActionTarget(pid, { wid: wantWid }).catch(() => null);
         await this.#reclaimObservationFocus(focusScope);
-        if (Number(resolvedWin?.wid || 0) === wantWid && resolvedWin?.windowTitle) {
-          winTitle = String(resolvedWin.windowTitle);
+        const resWid = Number(resolvedWin?.wid || 0);
+        if (resWid === wantWid) {
+          if (!observedWid) observedWid = wantWid;
+          if (resolvedWin?.windowTitle) {
+            winTitle = String(resolvedWin.windowTitle);
+          }
+        } else if (resWid > 0 && resWid !== wantWid) {
+          fallbackWindowMismatch = true;
+          observedWid = resWid;
         }
       }
       if (hasTerms) {
@@ -849,27 +928,46 @@ export class AtomicActExecutor {
         allQueriesComplete = false;
       }
 
+      const latestMeta = this.registry.getMeta(app);
+      const fallbackTargetWid =
+        observedWid ||
+        (stateReadOk && !stateWindowProven && Number(stateAfterMeta?.windowId) > 0
+          ? Number(stateAfterMeta.windowId)
+          : null) ||
+        (wantWid > 0 ? wantWid : Number(latestMeta?.windowId) > 0 ? Number(latestMeta.windowId) : null);
       const fallbackObs = {
         target: {
-          bundleId: this.registry.getMeta(app)?.bundleId || null,
-          pid: pid || null,
-          processToken: this.registry.getMeta(app)?.processToken || null,
-          windowId: wantWid > 0 ? wantWid : null,
+          bundleId: latestMeta?.bundleId || dispatchTarget?.bundleId || null,
+          pid: latestMeta?.pid || pid || null,
+          processToken: latestMeta?.processToken || dispatchTarget?.processToken || null,
+          windowId: fallbackTargetWid,
         },
         title: winTitle || null,
         source: "peer_query",
         sourceTrusted: true,
-        walk_complete: allQueriesComplete && (stateReadOk || queriesUsedForAbsence || !hasTerms),
-        elements_complete: allQueriesComplete,
+        walk_complete:
+          !fallbackWindowMismatch &&
+          allQueriesComplete &&
+          (stateReadOk || queriesUsedForAbsence || !hasTerms),
+        elements_complete: !fallbackWindowMismatch && allQueriesComplete,
         observations: sharedObsRows,
         observations_truncated: !allQueriesComplete,
         elements: [],
-        incompleteReasons: allQueriesComplete ? [] : ["ax_read_error"],
+        incompleteReasons: fallbackWindowMismatch
+          ? ["window_mismatch"]
+          : allQueriesComplete
+            ? []
+            : ["ax_read_error"],
       };
-      const evalOut = evaluateObservationPredicates(fallbackObs, activePredicates);
+      const fallbackExpectedTarget =
+        dispatchTarget || (wantWid > 0 || pid > 0 ? { windowId: wantWid || null, pid: pid || null } : null);
+      const evalOut = evaluateObservationPredicates(fallbackObs, activePredicates, {
+        expectedTarget: fallbackExpectedTarget,
+      });
       return {
         matched: evalOut.status === "satisfied",
         status: evalOut.status,
+        complete: isCompleteObs(evalOut),
         checks: evalOut.checks,
         incompleteReasons: evalOut.observation?.incompleteReasons || [],
         windowTitle: winTitle || null,
@@ -1002,21 +1100,26 @@ export class AtomicActExecutor {
           : "CANCELLED";
     };
 
-    const postSendStopResult = (code, message, { route, windowTitle, evalOut, clicksSent, steps }) =>
-      this.#buildToolResult({
-        isError: true,
-        status: code === "POSTCONDITION_FAILED" ? "postcondition_failed" : "cancelled",
-        code,
-        message,
-        sent: true,
-        verified: false,
-        clicksSent,
-        steps,
-        matchCount: 1,
-        route,
-        windowTitle: evalOut?.windowTitle || windowTitle,
-        latestImage: evalOut?.image || null,
-      });
+    const postSendStopResult = (
+      code,
+      message,
+      { route, windowTitle, evalOut, clicksSent, steps, dispatchTarget = null, queryTerm = "" }
+    ) => ({
+      isError: true,
+      status: code === "POSTCONDITION_FAILED" ? "postcondition_failed" : "cancelled",
+      code,
+      message,
+      sent: true,
+      verified: false,
+      clicksSent,
+      steps,
+      matchCount: 1,
+      route,
+      ...(dispatchTarget ? { dispatchTarget } : {}),
+      ...(queryTerm ? { queryTerm } : {}),
+      windowTitle: evalOut?.windowTitle || windowTitle,
+      latestImage: evalOut?.image || null,
+    });
 
     const preCancel = cancelledState();
     if (preCancel) {
@@ -1029,6 +1132,8 @@ export class AtomicActExecutor {
     }
 
     let pid = null;
+    let preDispatchProcessToken = null;
+    let resolvedIdentity = null;
     let curMeta = null;
     let resolvedTarget = null;
     let selectedMatch = null;
@@ -1056,8 +1161,8 @@ export class AtomicActExecutor {
       }
 
       pid = ready.pid;
-      const processToken = ready.processToken;
-      const resolvedIdentity = ready.resolvedIdentity;
+      preDispatchProcessToken = ready.processToken || null;
+      resolvedIdentity = ready.resolvedIdentity || null;
       this.registerOperationTarget(operation, app, this.registry.getMeta(app), selectedWindowId);
 
       for (let step = 0; step <= maxScrollSteps; step += 1) {
@@ -1075,7 +1180,7 @@ export class AtomicActExecutor {
         markOsTouched("act:query");
         const qOut = await this.#runQuery(app, rawTarget, {
           pid,
-          processToken,
+          processToken: preDispatchProcessToken,
           resolvedIdentity,
           windowId: selectedWindowId,
           focusScope,
@@ -1472,10 +1577,16 @@ export class AtomicActExecutor {
               : null;
     const postClickMeta = this.registry.getMeta(app) || curMeta;
     const frozenDispatchTarget = Object.freeze({
-      bundleId: postClickMeta?.bundleId || curMeta?.bundleId || null,
-      pid: postClickMeta?.pid || pid || null,
-      processToken: postClickMeta?.processToken || null,
-      windowId: dispatchWindowId || postClickMeta?.windowId || null,
+      bundleId: curMeta?.bundleId || resolvedIdentity?.bundleId || postClickMeta?.bundleId || null,
+      pid: pid || curMeta?.pid || clickRes.routeScope?.pid || postClickMeta?.pid || null,
+      processToken:
+        curMeta?.processToken ||
+        preDispatchProcessToken ||
+        selectedMerged?.snapshot?.processToken ||
+        clickRes.routeScope?.processToken ||
+        postClickMeta?.processToken ||
+        null,
+      windowId: dispatchWindowId || curMeta?.windowId || postClickMeta?.windowId || null,
     });
     const expectRemainingMs = Math.max(0, deadlineAt - Date.now());
     const requiredStableSamples =
@@ -1494,18 +1605,36 @@ export class AtomicActExecutor {
     let latestEval = null;
     const expectStartedAt = Date.now();
     let expectSamples = 0;
-    const finishVerifyAct = (status, resPayload, { aborted = false, evalOut = latestEval } = {}) => {
-      const summary =
-        status === "unknown"
-          ? extractVerificationDecisionSummary({
+    const finishVerifyAct = (
+      status,
+      resPayload,
+      { aborted = false, evalOut = latestEval, includeVerifySummary = false } = {}
+    ) => {
+      const insufficientStable = Boolean(!aborted && status === "unknown" && evalOut?.matched);
+      const summaryChecks = aborted
+        ? compiledPredicates.map((_p, index) => ({ index, status: "unknown", reason: "aborted" }))
+        : insufficientStable
+          ? compiledPredicates.map((_p, index) => ({
+              index,
               status: "unknown",
-              checks: aborted
-                ? [{ index: 0, status: "unknown", reason: "aborted" }]
-                : evalOut?.matched
-                  ? [{ index: 0, status: "unknown", reason: "insufficient_stable_samples" }]
-                  : evalOut?.checks || [],
-              incompleteReasons:
-                aborted || evalOut?.matched ? [] : evalOut?.incompleteReasons || [],
+              reason: "insufficient_stable_samples",
+            }))
+          : evalOut?.checks?.length
+            ? evalOut.checks
+            : status === "unknown"
+              ? compiledPredicates.map((_p, index) => ({
+                  index,
+                  status: "unknown",
+                  reason: "observation_unavailable",
+                }))
+              : [];
+      const summaryIncomplete = aborted || insufficientStable ? [] : evalOut?.incompleteReasons || [];
+      const summary =
+        status === "unknown" || includeVerifySummary
+          ? extractVerificationDecisionSummary({
+              status,
+              checks: summaryChecks,
+              incompleteReasons: summaryIncomplete,
               aborted: Boolean(aborted || evalOut?.aborted),
             })
           : null;
@@ -1516,22 +1645,58 @@ export class AtomicActExecutor {
         source: "act",
         unknownReason: summary?.unknownReason || null,
       });
-      return this.#buildToolResult(resPayload);
+      return this.#buildToolResult(
+        includeVerifySummary && summary
+          ? {
+              ...resPayload,
+              verifySummary: {
+                verifyStatus: summary.status,
+                verifyReason: summary.verifyReason,
+                incompleteReasons: summary.incompleteReasons,
+                checks: summary.checks,
+                samples: expectSamples,
+                aborted: Boolean(aborted || evalOut?.aborted),
+              },
+            }
+          : resPayload
+      );
     };
+    const finishPostconditionFailed = () =>
+      finishVerifyAct(
+        latestEval?.status === "unsatisfied" ? "unsatisfied" : "unknown",
+        postSendStopResult(
+          "POSTCONDITION_FAILED",
+          "点击已发送，但语义 expect 后置条件在超时前未成立。",
+          {
+            route: clickRoute,
+            windowTitle: selectedWindowTitle,
+            evalOut: latestEval,
+            clicksSent,
+            steps: scrollStepsDone,
+            dispatchTarget: frozenDispatchTarget,
+            queryTerm: actQueryTerm,
+          }
+        ),
+        { includeVerifySummary: true }
+      );
     for (;;) {
       const preStopCode = resolveExpectStopCode();
       if (preStopCode) {
         return finishVerifyAct(
           "unknown",
-          {
-            ...postSendStopResult(
-              preStopCode,
-              "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-              { route: clickRoute, windowTitle: selectedWindowTitle, evalOut: latestEval, clicksSent, steps: scrollStepsDone }
-            ),
-            dispatchTarget: frozenDispatchTarget,
-            queryTerm: actQueryTerm,
-          },
+          postSendStopResult(
+            preStopCode,
+            "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
+            {
+              route: clickRoute,
+              windowTitle: selectedWindowTitle,
+              evalOut: latestEval,
+              clicksSent,
+              steps: scrollStepsDone,
+              dispatchTarget: frozenDispatchTarget,
+              queryTerm: actQueryTerm,
+            }
+          ),
           { aborted: true }
         );
       }
@@ -1553,8 +1718,13 @@ export class AtomicActExecutor {
           return {
             matched: false,
             status: "unknown",
+            complete: false,
             aborted: abortedErr,
-            checks: [{ index: 0, status: "unknown", reason: abortedErr ? "aborted" : "time_limit" }],
+            checks: compiledPredicates.map((_p, index) => ({
+              index,
+              status: "unknown",
+              reason: abortedErr ? "aborted" : "time_limit",
+            })),
             incompleteReasons: abortedErr ? [] : ["time_limit"],
             windowTitle: null,
             image: null,
@@ -1567,22 +1737,19 @@ export class AtomicActExecutor {
       if (postStopCode) {
         return finishVerifyAct(
           "unknown",
-          {
-            isError: true,
-            status: "cancelled",
-            code: postStopCode,
-            message: "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
-            sent: true,
-            verified: false,
-            clicksSent,
-            steps: scrollStepsDone,
-            matchCount: 1,
-            route: clickRoute,
-            dispatchTarget: frozenDispatchTarget,
-            queryTerm: actQueryTerm,
-            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
-            latestImage: latestEval?.image || null,
-          },
+          postSendStopResult(
+            postStopCode,
+            "点击已发送，在后置校验阶段收到取消/暂停信号并立即停止（未重试点击）。",
+            {
+              route: clickRoute,
+              windowTitle: selectedWindowTitle,
+              evalOut: latestEval,
+              clicksSent,
+              steps: scrollStepsDone,
+              dispatchTarget: frozenDispatchTarget,
+              queryTerm: actQueryTerm,
+            }
+          ),
           { aborted: true }
         );
       }
@@ -1610,25 +1777,7 @@ export class AtomicActExecutor {
       }
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
-        return finishVerifyAct(
-          latestEval?.status === "unsatisfied" ? "unsatisfied" : "unknown",
-          {
-            isError: true,
-            status: "postcondition_failed",
-            code: "POSTCONDITION_FAILED",
-            message: "点击已发送，但语义 expect 后置条件在超时前未成立。",
-            sent: true,
-            verified: false,
-            clicksSent,
-            steps: scrollStepsDone,
-            matchCount: 1,
-            route: clickRoute,
-            dispatchTarget: frozenDispatchTarget,
-            queryTerm: actQueryTerm,
-            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
-            latestImage: latestEval?.image || null,
-          }
-        );
+        return finishPostconditionFailed();
       }
 
       const waitMs = Math.min(remainingMs, pollGapsMs[Math.min(pollIdx, pollGapsMs.length - 1)]);
@@ -1636,25 +1785,7 @@ export class AtomicActExecutor {
       await this.#sleepWithSignal(waitMs, effectiveSignal);
       const sleepStopCode = resolveExpectStopCode();
       if (Date.now() >= deadlineAt && !sleepStopCode) {
-        return finishVerifyAct(
-          latestEval?.status === "unsatisfied" ? "unsatisfied" : "unknown",
-          {
-            isError: true,
-            status: "postcondition_failed",
-            code: "POSTCONDITION_FAILED",
-            message: "点击已发送，但语义 expect 后置条件在超时前未成立。",
-            sent: true,
-            verified: false,
-            clicksSent,
-            steps: scrollStepsDone,
-            matchCount: 1,
-            route: clickRoute,
-            dispatchTarget: frozenDispatchTarget,
-            queryTerm: actQueryTerm,
-            windowTitle: latestEval?.windowTitle || selectedWindowTitle,
-            latestImage: latestEval?.image || null,
-          }
-        );
+        return finishPostconditionFailed();
       }
     }
   }

@@ -18,11 +18,13 @@ import {
   windowPointToScreenshotPixel,
 } from "../src/action-executor.mjs";
 import { AppSnapshotRegistry } from "../src/app-snapshot-registry.mjs";
+import { AtomicActExecutor } from "../src/act-executor.mjs";
 import { BRIDGE_JXA_SOURCE, PersistentAxBridge } from "../src/ax-bridge.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { parseSnapshotMetadata } from "../src/background-policy.mjs";
 import { runJsonRpcStdioServer } from "../src/jsonrpc-stdio.mjs";
+import { TakeoverController } from "../src/takeover-controller.mjs";
 
 test("Slice 1 (P0): Reference-origin tiered validation preserves query bounds/windowId, avoids whole-tree bind blocks, and rejects only pinned stale refs", async () => {
   const bindCalls = [];
@@ -2059,6 +2061,462 @@ test("Codex 6.2 regressions: pinned act rejects query matches lacking window_id 
     assert.equal(clickCount, 0);
   } finally {
     await broker.close();
+  }
+});
+
+test("P1-2 act failure summary passthrough, 5 verifyReason categories, post-click pre-verify cancel receipt, frozenDispatchTarget, timeout exit parity, and secret redaction", async () => {
+  const preTarget = {
+    bundleId: "com.example.ActP12",
+    pid: 4401,
+    processToken: "4401:pre",
+    windowId: 71,
+  };
+  const secretNeedles = ["SECRET_ACT_EXPECT_42", "SECRET_AX_TEXT_99"];
+  const parsePayload = (res) => {
+    const raw = res.content[0].text;
+    return JSON.parse(raw.slice(raw.indexOf("{")));
+  };
+
+  // Helper to build a lightweight AtomicActExecutor harness covering native AX & fallback modes
+  const makeHarness = ({
+    mode = "native_unsatisfied",
+    mutateNewWindowOnClick = false,
+    abortCtrlOnClick = null,
+    pauseControllerOnClick = false,
+    observeDelayMs = 0,
+    queryMismatchWid = false,
+  } = {}) => {
+    const reg = new AppSnapshotRegistry();
+    reg.recordMeta(
+      preTarget.bundleId,
+      {
+        bundleId: preTarget.bundleId,
+        pid: preTarget.pid,
+        windowId: preTarget.windowId,
+        windowTitle: "Main Window",
+        windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+        windowCount: 1,
+        singleWindowProven: true,
+        elementsText: '1 AXButton Title: "Go" Frame: x=10, y=10, w=50, h=30',
+      },
+      {
+        fromActionPeer: true,
+        includeAx: true,
+        includeScreenshot: true,
+        actionDims: { width: 800, height: 600 },
+        processToken: preTarget.processToken,
+      }
+    );
+    const tc = new TakeoverController();
+    const seenReadTargets = [];
+    const peer = {
+      agentInstanceId: "act-p12-peer",
+      async callTool(name, qArgs) {
+        if (name === "list_apps") {
+          return {
+            isError: false,
+            content: [{ type: "text", text: `ActP12 — ${preTarget.bundleId} (pid ${preTarget.pid}) [running]` }],
+          };
+        }
+        if (name === "query") {
+          if (qArgs?.text === "Go") {
+            return {
+              isError: false,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    window_id: preTarget.windowId,
+                    window_title: "Main Window",
+                    matches: [
+                      {
+                        index: 1,
+                        role: "AXButton",
+                        title: "Go",
+                        bounds: { x: 10, y: 10, w: 50, h: 30 },
+                        window_id: preTarget.windowId,
+                      },
+                    ],
+                  }),
+                },
+              ],
+            };
+          }
+          return {
+            isError: false,
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  window_id: queryMismatchWid ? 999 : preTarget.windowId,
+                  window_title: "Main Window",
+                  matches: [],
+                }),
+              },
+            ],
+          };
+        }
+        return { isError: false, content: [{ type: "text", text: "ok" }] };
+      },
+    };
+    const isFallback = mode.startsWith("fallback_");
+    const exec = new AtomicActExecutor({
+      getActionPeer: () => peer,
+      getAxBridge: () =>
+        isFallback
+          ? { enabled: false }
+          : {
+              enabled: true,
+              async resolveActionTarget() {
+                return {
+                  resolved: true,
+                  wid: preTarget.windowId,
+                  windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+                  centerLocalPoint: { x: 35, y: 25 },
+                };
+              },
+              async observeWindow() {
+                return {};
+              },
+            },
+      registry: reg,
+      takeoverController: tc,
+      checkAppRunning: async () => ({ running: true, apps: [] }),
+      safeGetAppState: async () => {
+        reg.recordMeta(
+          preTarget.bundleId,
+          {
+            bundleId: preTarget.bundleId,
+            pid: preTarget.pid,
+            windowId: preTarget.windowId,
+            windowTitle: "Main Window",
+            windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+            windowCount: 1,
+            singleWindowProven: true,
+            peerInstanceId: "act-p12-peer",
+            elementsText: `1 AXStaticText ${secretNeedles[1]}`,
+          },
+          {
+            fromActionPeer: true,
+            includeAx: true,
+            includeScreenshot: true,
+            actionDims: { width: 800, height: 600 },
+            processToken: preTarget.processToken,
+          }
+        );
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: `App=${preTarget.bundleId} (pid ${preTarget.pid})\nWindow: "Main Window", App: ActP12.\n\t1 静态文本 ${secretNeedles[1]}`,
+            },
+            { type: "image", mimeType: "image/jpeg", data: "AAAA" },
+          ],
+        };
+      },
+      processQueryResult: (_app, res) => ({
+        parsed: JSON.parse(res.content[0].text),
+        merged: {
+          windowId: preTarget.windowId,
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          snapshotId: "snap-p12",
+          snapshot: {
+            processToken: preTarget.processToken,
+            elements: new Map([["1", { origin: "ax" }]]),
+          },
+        },
+      }),
+      readWindowObservation: async (target) => {
+        seenReadTargets.push(target);
+        if (observeDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, observeDelayMs));
+        }
+        if (mode === "native_unavailable") return null;
+        if (mode === "native_mismatch") {
+          return {
+            target: { ...preTarget, windowId: 999 },
+            title: "Other Window",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: true,
+            observations_truncated: false,
+            observations: [{ kind: "text", role: "AXStaticText", text: secretNeedles[1] }],
+            elements: [],
+            incompleteReasons: [],
+          };
+        }
+        if (mode === "native_incomplete") {
+          return {
+            target: preTarget,
+            title: "Main Window",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: false,
+            observations_truncated: false,
+            observations: [{ kind: "text", role: "AXStaticText", text: secretNeedles[1] }],
+            elements: [],
+            incompleteReasons: ["unrealized_content"],
+          };
+        }
+        if (mode === "native_unstable") {
+          return {
+            target: preTarget,
+            title: "Main Window",
+            source: "native_ax",
+            sourceTrusted: true,
+            walk_complete: true,
+            elements_complete: true,
+            observations_truncated: false,
+            observations: [],
+            elements: [],
+            incompleteReasons: [],
+          };
+        }
+        return {
+          target: preTarget,
+          title: "Main Window",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: secretNeedles[1] }],
+          elements: [],
+          incompleteReasons: [],
+        };
+      },
+      actionExecutor: {
+        async executeActClick() {
+          if (mutateNewWindowOnClick) {
+            reg.recordMeta(
+              preTarget.bundleId,
+              {
+                bundleId: preTarget.bundleId,
+                pid: 9999,
+                windowId: 999,
+                windowTitle: "Popped New Window",
+              },
+              {
+                fromActionPeer: true,
+                includeAx: true,
+                includeScreenshot: false,
+                processToken: "9999:new",
+              }
+            );
+          }
+          if (abortCtrlOnClick) {
+            abortCtrlOnClick.abort(new Error("client abort right after click"));
+          }
+          if (pauseControllerOnClick) {
+            tc.requestPause({ reason: "ui_button", detail: "pause right after click" });
+          }
+          return {
+            delivered: true,
+            clicksSent: 1,
+            routeKey: "click:window_post",
+            routeScope: { pid: preTarget.pid, processToken: preTarget.processToken, windowId: preTarget.windowId },
+          };
+        },
+      },
+    });
+    return { exec, tc, seenReadTargets };
+  };
+
+  // 1. All 5 verifyReason categories + native & fallback passthrough + zero secret leak
+  for (const spec of [
+    {
+      mode: "native_unsatisfied",
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unsatisfied",
+      expectedReason: "predicate_unsatisfied",
+      expectedIncomplete: [],
+    },
+    {
+      mode: "fallback_unsatisfied",
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unsatisfied",
+      expectedReason: "predicate_unsatisfied",
+      expectedIncomplete: [],
+    },
+    {
+      mode: "native_incomplete",
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unknown",
+      expectedReason: "incomplete_observation",
+      expectedIncomplete: ["unrealized_content"],
+    },
+    {
+      mode: "native_mismatch",
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unknown",
+      expectedReason: "target_mismatch",
+      expectedIncomplete: ["window_mismatch"],
+    },
+    {
+      mode: "fallback_mismatch",
+      queryMismatchWid: true,
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unknown",
+      expectedReason: "target_mismatch",
+      expectedIncomplete: ["window_mismatch"],
+    },
+    {
+      mode: "native_unstable",
+      expect: { text_disappears: [secretNeedles[0]] },
+      timeout_ms: 150,
+      observeDelayMs: 170,
+      expectedStatus: "unknown",
+      expectedReason: "insufficient_stable_samples",
+      expectedIncomplete: [],
+    },
+    {
+      mode: "native_unavailable",
+      expect: { all_text: [secretNeedles[0]] },
+      timeout_ms: 40,
+      expectedStatus: "unknown",
+      expectedReason: "observation_unavailable",
+      expectedIncomplete: [],
+    },
+  ]) {
+    const { exec } = makeHarness(spec);
+    const res = await exec.execute({
+      app: preTarget.bundleId,
+      window_id: preTarget.windowId,
+      target: { text: "Go" },
+      reveal: { max_scroll_steps: 0 },
+      expect: spec.expect,
+      timeout_ms: spec.timeout_ms,
+    });
+    assert.equal(res.isError, true);
+    assert.equal(res.code, "POSTCONDITION_FAILED");
+    const p = parsePayload(res);
+    assert.equal(p.verifyStatus, spec.expectedStatus, `Failed mode ${spec.mode}`);
+    assert.equal(p.verifyReason, spec.expectedReason, `Failed mode ${spec.mode}`);
+    assert.deepEqual(p.incompleteReasons, spec.expectedIncomplete, `Failed mode ${spec.mode}`);
+    assert.ok(Array.isArray(p.checks) && p.checks.length >= 1);
+    assert.ok(p.samples >= 1);
+    assert.equal(p.suggestedTool, "verify_state");
+    assert.equal(res.structuredContent?.next_call?.tool, "query");
+    const fullText = JSON.stringify(res);
+    assert.equal(fullText.includes(secretNeedles[0]), false);
+    assert.equal(fullText.includes(secretNeedles[1]), false);
+  }
+
+  // 2. Post-click pre-verify cancel (preStopCode: CANCELLED & PAUSED) preserves sent:true, clicksSent:1, dispatch:'sent', effect:'unconfirmed'
+  {
+    const abortCtrl = new AbortController();
+    const { exec } = makeHarness({ mode: "native_unsatisfied", abortCtrlOnClick: abortCtrl });
+    const op = exec.takeoverController.admit({
+      name: "act",
+      isAi: true,
+      isMutating: true,
+      signal: abortCtrl.signal,
+    });
+    const res = await exec.execute(
+      {
+        app: preTarget.bundleId,
+        window_id: preTarget.windowId,
+        target: { text: "Go" },
+        reveal: { max_scroll_steps: 0 },
+        expect: { all_text: ["Never"] },
+        timeout_ms: 500,
+      },
+      { isAiSource: true, signal: op.signal, clientSignal: abortCtrl.signal, operation: op }
+    );
+    exec.takeoverController.clearOperation(op);
+    assert.equal(res.isError, true);
+    assert.equal(res.code, "CANCELLED");
+    const p = parsePayload(res);
+    assert.equal(p.status, "cancelled");
+    assert.equal(p.sent, true);
+    assert.equal(p.verified, false);
+    assert.equal(p.clicksSent, 1);
+    assert.equal(p.suggestedTool, undefined);
+    assert.equal(res.structuredContent?.dispatch, "sent");
+    assert.equal(res.structuredContent?.effect, "unconfirmed");
+    assert.equal(res.structuredContent?.safeToRetry, false);
+    assert.deepEqual(res.structuredContent?.target, preTarget);
+  }
+  {
+    const { exec, tc } = makeHarness({ mode: "native_unsatisfied", pauseControllerOnClick: true });
+    const op = tc.admit({ name: "act", isAi: true, isMutating: true });
+    const res = await exec.execute(
+      {
+        app: preTarget.bundleId,
+        window_id: preTarget.windowId,
+        target: { text: "Go" },
+        reveal: { max_scroll_steps: 0 },
+        expect: { all_text: ["Never"] },
+        timeout_ms: 500,
+      },
+      { isAiSource: true, signal: op.signal, operation: op }
+    );
+    tc.clearOperation(op);
+    assert.equal(res.isError, true);
+    assert.equal(res.code, "PAUSED");
+    const p = parsePayload(res);
+    assert.equal(p.sent, true);
+    assert.equal(p.clicksSent, 1);
+    assert.equal(p.suggestedTool, undefined);
+    assert.equal(res.structuredContent?.dispatch, "sent");
+    assert.equal(res.structuredContent?.effect, "unconfirmed");
+    assert.deepEqual(res.structuredContent?.target, preTarget);
+  }
+
+  // 3. frozenDispatchTarget preserves pre-dispatch processToken & windowId even when click opens a new window
+  {
+    const { exec, seenReadTargets } = makeHarness({
+      mode: "native_unsatisfied",
+      mutateNewWindowOnClick: true,
+    });
+    const res = await exec.execute({
+      app: preTarget.bundleId,
+      window_id: preTarget.windowId,
+      target: { text: "Go" },
+      reveal: { max_scroll_steps: 0 },
+      expect: { all_text: ["Never"] },
+      timeout_ms: 40,
+    });
+    assert.equal(res.isError, true);
+    assert.equal(res.code, "POSTCONDITION_FAILED");
+    assert.deepEqual(res.structuredContent?.target, preTarget);
+    assert.deepEqual(seenReadTargets[0], preTarget);
+  }
+
+  // 4. Both timeout exits (remainingMs <= 0 vs post-sleep deadlineAt) produce identical schema
+  {
+    const fastSleepH = makeHarness({ mode: "native_unsatisfied", observeDelayMs: 0 });
+    const slowSampleH = makeHarness({ mode: "native_unsatisfied", observeDelayMs: 70 });
+    const resPostSleep = await fastSleepH.exec.execute({
+      app: preTarget.bundleId,
+      window_id: preTarget.windowId,
+      target: { text: "Go" },
+      reveal: { max_scroll_steps: 0 },
+      expect: { all_text: ["Never"] },
+      timeout_ms: 45,
+    });
+    const resMidSample = await slowSampleH.exec.execute({
+      app: preTarget.bundleId,
+      window_id: preTarget.windowId,
+      target: { text: "Go" },
+      reveal: { max_scroll_steps: 0 },
+      expect: { all_text: ["Never"] },
+      timeout_ms: 45,
+    });
+    const pSleep = parsePayload(resPostSleep);
+    const pSample = parsePayload(resMidSample);
+    assert.deepEqual(Object.keys(pSleep).sort(), Object.keys(pSample).sort());
+    assert.equal(pSleep.verifyStatus, pSample.verifyStatus);
+    assert.equal(pSleep.verifyReason, pSample.verifyReason);
+    assert.equal(pSleep.suggestedTool, pSample.suggestedTool);
   }
 });
 

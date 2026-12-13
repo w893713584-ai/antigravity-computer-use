@@ -20,7 +20,7 @@ import {
 } from "../src/background-policy.mjs";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
-import { PROJECT_ROOT, UI_HTML_PATH, VIDEO_PACKET_TYPE } from "../src/constants.mjs";
+import { PROJECT_ROOT, SCRIPT_RUNNER_BIN_PATH, UI_HTML_PATH, VIDEO_PACKET_TYPE } from "../src/constants.mjs";
 import { encodeVideoPacket } from "../src/video-websocket.mjs";
 import { FocusPolicyGuard } from "../src/focus-policy-guard.mjs";
 import { verifySetValueObservation } from "../src/headless-engine.mjs";
@@ -2282,6 +2282,16 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
         { source: "ai" }
       );
       assert.equal(actIncomplete.isError, true);
+      assert.equal(actIncomplete.code, "POSTCONDITION_FAILED");
+      const actIncPayload = JSON.parse(
+        actIncomplete.content[0].text.replace(/^\[POSTCONDITION_FAILED\]\s*/u, "")
+      );
+      assert.equal(actIncPayload.verifyStatus, "unknown");
+      assert.equal(actIncPayload.verifyReason, "incomplete_observation");
+      assert.deepEqual(actIncPayload.incompleteReasons, ["unrealized_content"]);
+      assert.ok(Array.isArray(actIncPayload.checks) && actIncPayload.checks.length === 1);
+      assert.ok(actIncPayload.samples >= 1);
+      assert.equal(actIncPayload.suggestedTool, "verify_state");
 
       const actAbortCtrl = new AbortController();
       broker.axBridge.observeWindow = async () => {
@@ -2299,6 +2309,13 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
         { source: "ai", signal: actAbortCtrl.signal }
       );
       assert.equal(actAborted.isError, true);
+      assert.equal(actAborted.code, "CANCELLED");
+      const actAbrPayload = JSON.parse(actAborted.content[0].text.replace(/^\[CANCELLED\]\s*/u, ""));
+      assert.equal(actAbrPayload.sent, true);
+      assert.equal(actAbrPayload.clicksSent, 1);
+      assert.equal(actAbrPayload.suggestedTool, undefined);
+      assert.equal(actAborted.structuredContent?.dispatch, "sent");
+      assert.equal(actAborted.structuredContent?.effect, "unconfirmed");
 
       const actUnknownSnap = broker.actionMetrics.snapshot();
       assert.deepEqual(actUnknownSnap.verifyBySource.act, { calls: 3, firstSampleHit: 1, unknown: 2 });
@@ -2317,5 +2334,163 @@ test("P0-2 metrics separation & coverage: 55ms/220ms waits, error/throw readback
       await broker.close();
       rmSync(sock, { force: true });
     }
+  }
+});
+
+test("P1-2 REPL app.act preserves POSTCONDITION_FAILED verifySummary and suggestedTool without altering REPL error contract", async (t) => {
+  if (process.platform !== "darwin") {
+    t.skip("CUAScriptRunner sandbox test requires macOS");
+    return;
+  }
+  const sock = path.join(tmpdir(), `cua-p12-repl-act-${process.pid}-${Date.now()}.sock`);
+  const target = {
+    bundleId: "com.apple.TextEdit",
+    pid: process.pid,
+    processToken: `${process.pid}:p12repl`,
+    windowId: 722,
+  };
+  const peer = {
+    async listTools() {
+      return { tools: [{ name: "list_apps" }, { name: "get_app_state" }, { name: "query" }, { name: "click" }] };
+    },
+    async callTool(name, args) {
+      if (name === "list_apps") {
+        return {
+          isError: false,
+          content: [{ type: "text", text: `TextEdit — ${target.bundleId} (pid ${target.pid}) [running]` }],
+        };
+      }
+      if (name === "get_app_state") {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: `App=${target.bundleId} (pid ${target.pid})\nWindow: "Doc", App: TextEdit.\n\t1 AXButton "Submit" [20,20 80x30]`,
+            },
+          ],
+        };
+      }
+      if (name === "query") {
+        return {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                window_id: target.windowId,
+                window_title: "Doc",
+                matches:
+                  args?.text === "Submit"
+                    ? [{ index: 1, role: "AXButton", title: "Submit", bounds: { x: 20, y: 20, w: 80, h: 30 }, window_id: target.windowId }]
+                    : [],
+              }),
+            },
+          ],
+        };
+      }
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+    close() {},
+  };
+  const broker = new ComputerUseBrokerServer({
+    webPort: 0,
+    socketPath: sock,
+    infoPath: null,
+    actionPeer: peer,
+    streamPeer: peer,
+    launchHelperOnStart: false,
+    scriptRunnerBinPath: SCRIPT_RUNNER_BIN_PATH,
+    permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+    processIdentityFn: async (pid) => ({ pid, processToken: target.processToken }),
+    runningAppIdentityFn: async () => ({
+      alive: true,
+      pid: target.pid,
+      bundleId: target.bundleId,
+      processToken: target.processToken,
+    }),
+    axBridge: {
+      enabled: true,
+      async checkPermissions() {
+        return { accessibility: true, screenRecording: true };
+      },
+      async findRunningApp() {
+        return { alive: true, pid: target.pid, bundleId: target.bundleId, processToken: target.processToken };
+      },
+      async getProcessInfo(pid) {
+        return { alive: true, guiApp: true, pid, bundleId: target.bundleId, processToken: target.processToken };
+      },
+      async resolveActionTarget(_pid, opts) {
+        return {
+          resolved: true,
+          wid: opts?.wid || target.windowId,
+          windowBounds: { x: 0, y: 0, w: 800, h: 600 },
+          centerLocalPoint: { x: 60, y: 35 },
+        };
+      },
+      async postWindowClick(_pid, opts) {
+        return { delivered: true, method: "window_post", wid: opts?.wid || target.windowId };
+      },
+      async observeWindow(opts) {
+        return {
+          target: { ...target, windowId: opts?.wid || target.windowId },
+          title: "Doc",
+          source: "native_ax",
+          sourceTrusted: true,
+          walk_complete: true,
+          elements_complete: true,
+          observations_truncated: false,
+          observations: [{ kind: "text", role: "AXStaticText", text: "Still Open" }],
+          elements: [],
+          incompleteReasons: [],
+        };
+      },
+      async close() {},
+    },
+    focusController: {
+      async getFrontmostApp() {
+        return { pid: 99, bundleId: "com.google.antigravity" };
+      },
+      async restoreFrontmostApp() {
+        return true;
+      },
+      sweepDelaysMs: [],
+    },
+  });
+  await broker.start();
+  const client = new BrokerRpcClient({ socketPath: sock, enableFallback: false });
+  try {
+    const out = await client.request("repl/run", {
+      code: `
+        var app = await cua.getApp("com.apple.TextEdit", { initialState: false });
+        try {
+          await app.act({
+            window_id: ${target.windowId},
+            target: { text: "Submit", role: "AXButton" },
+            reveal: { max_scroll_steps: 0 },
+            expect: { all_text: ["NeverShown"] },
+            timeout_ms: 800
+          });
+          nodeRepl.write("unexpected_ok");
+        } catch (err) {
+          nodeRepl.write(JSON.stringify({ code: err.code || null, message: String(err.message || err) }));
+        }
+      `,
+    });
+    assert.equal(out.isError, false, `REPL script itself failed: ${out.content?.[0]?.text}`);
+    const resObj = JSON.parse(out.content.find((c) => c.text.startsWith("{")).text);
+    assert.equal(resObj.code, "POSTCONDITION_FAILED");
+    assert.match(resObj.message, /^\[POSTCONDITION_FAILED\]\s*\{/);
+    const inner = JSON.parse(resObj.message.replace(/^\[POSTCONDITION_FAILED\]\s*/u, ""));
+    assert.equal(inner.verifyStatus, "unsatisfied");
+    assert.equal(inner.verifyReason, "predicate_unsatisfied");
+    assert.deepEqual(inner.incompleteReasons, []);
+    assert.ok(Array.isArray(inner.checks) && inner.checks.length === 1);
+    assert.ok(inner.samples >= 1);
+    assert.equal(inner.suggestedTool, "verify_state");
+  } finally {
+    await client.close();
+    await broker.close();
+    rmSync(sock, { force: true });
   }
 });

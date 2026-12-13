@@ -8,6 +8,7 @@ import {
   extractReusableQueryTerm,
   validateActionReceipt,
 } from "../src/action-receipt.mjs";
+import { buildActToolResult } from "../src/act-executor.mjs";
 import { BackgroundActionExecutor, attachDeliveryReceipt } from "../src/action-executor.mjs";
 import { AppSnapshotRegistry } from "../src/app-snapshot-registry.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
@@ -519,4 +520,144 @@ test("executeInvokeMenu preserves canonical 'window' deliveryScope and target ac
   assert.equal(sentRes.structuredContent?.deliveryScope, "window");
   assert.equal(sentRes._deliveryReceipt?.deliveryScope, "window");
   assert.equal(sentRes.structuredContent?.target?.windowId, 42);
+});
+
+test("P1-2 ActionReceipt stays query-only while buildActToolResult attaches sanitized summary and gated suggestedTool", () => {
+  const fullTarget = {
+    bundleId: "com.example.App",
+    pid: 1234,
+    processToken: "1234:1.0",
+    windowId: 88,
+  };
+
+  // 1. validateActionReceipt rejects non-query next_call tools
+  assert.throws(
+    () =>
+      validateActionReceipt({
+        v: 1,
+        dispatch: "sent",
+        effect: "unconfirmed",
+        safeToRetry: false,
+        target: fullTarget,
+        next_call: {
+          tool: "verify_state",
+          arguments: {
+            app: "com.example.App",
+            window_id: 88,
+            text: "Done",
+            allow_launch: false,
+            allow_renderer_wake: false,
+          },
+        },
+      }),
+    /Invalid read-only next_call/
+  );
+
+  // 2. POSTCONDITION_FAILED with sent:true + full target emits suggestedTool while keeping receipt.next_call query-only
+  const secretValue = "SECRET_PREDICATE_NEEDLE_918";
+  const rawChecks = Array.from({ length: 12 }, (_v, idx) => ({
+    index: idx,
+    status: "unknown",
+    reason: idx === 0 ? `unlisted_reason_${secretValue}` : "node_limit",
+    extraSecret: secretValue,
+  }));
+  const failedRes = buildActToolResult({
+    isError: true,
+    status: "postcondition_failed",
+    code: "POSTCONDITION_FAILED",
+    message: "点击已发送，但语义 expect 后置条件在超时前未成立。",
+    sent: true,
+    verified: false,
+    clicksSent: 1,
+    steps: 0,
+    matchCount: 1,
+    route: "click:window_post",
+    dispatchTarget: fullTarget,
+    queryTerm: "Export",
+    verifySummary: {
+      verifyStatus: "unknown",
+      verifyReason: "incomplete_observation",
+      incompleteReasons: ["node_limit", `bogus_${secretValue}`],
+      checks: rawChecks,
+      samples: 2,
+    },
+  });
+  assert.equal(failedRes.isError, true);
+  assert.equal(failedRes.structuredContent?.next_call?.tool, "query");
+  const failedPayload = JSON.parse(failedRes.content[0].text.replace(/^\[POSTCONDITION_FAILED\]\s*/u, ""));
+  assert.equal(failedPayload.suggestedTool, "verify_state");
+  assert.equal(failedPayload.verifyStatus, "unknown");
+  assert.equal(failedPayload.verifyReason, "incomplete_observation");
+  assert.deepEqual(failedPayload.incompleteReasons, ["node_limit"]);
+  assert.equal(failedPayload.checks.length, 8);
+  assert.equal(failedPayload.checks[0].reason, "other");
+  assert.equal(failedPayload.samples, 2);
+  assert.equal(JSON.stringify(failedRes).includes(secretValue), false);
+
+  // 3. No suggestedTool on sent_unknown, security prompts, CANCELLED, PAUSED, TIMEOUT, incomplete target, or verified success
+  for (const blockedCase of [
+    {
+      isError: true,
+      status: "cancelled",
+      code: "WRITE_OUTCOME_UNKNOWN",
+      deliveryState: "sent_unknown",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "cancelled",
+      code: "SECURITY_PROMPT_PROTECTED",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "cancelled",
+      code: "SECURITY_PROMPT_UNVERIFIED",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "cancelled",
+      code: "CANCELLED",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "cancelled",
+      code: "PAUSED",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "cancelled",
+      code: "TIMEOUT",
+      sent: true,
+      dispatchTarget: fullTarget,
+    },
+    {
+      isError: true,
+      status: "postcondition_failed",
+      code: "POSTCONDITION_FAILED",
+      sent: true,
+      verified: false,
+      dispatchTarget: { bundleId: "com.example.App", pid: 1234, windowId: 88 },
+    },
+    {
+      isError: false,
+      status: "ok",
+      sent: true,
+      verified: true,
+      dispatchTarget: fullTarget,
+    },
+  ]) {
+    const built = buildActToolResult(blockedCase);
+    const raw = built.content[0].text;
+    const payload = JSON.parse(raw.slice(raw.indexOf("{")));
+    assert.equal(payload.suggestedTool, undefined, `Must omit suggestedTool for ${JSON.stringify(blockedCase)}`);
+  }
 });
