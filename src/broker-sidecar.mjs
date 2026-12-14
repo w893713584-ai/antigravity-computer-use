@@ -78,7 +78,7 @@ import { ActionMetricsRegistry } from "./action-metrics.mjs";
 import { FocusPolicyGuard } from "./focus-policy-guard.mjs";
 import { BackgroundActionExecutor, appendResultFooter, attachDeliveryReceipt } from "./action-executor.mjs";
 import { AtomicActExecutor, buildActToolResult } from "./act-executor.mjs";
-import { BIND_HOST, SidecarWebAdapter } from "./sidecar-web-adapter.mjs";
+import { BIND_HOST, recordPreviewAction, SidecarWebAdapter } from "./sidecar-web-adapter.mjs";
 import { DesktopHelperClient } from "./desktop-helper-client.mjs";
 import { SecurityPromptGuard, hasActiveSecurityPromptChannel } from "./security-prompt-guard.mjs";
 import {
@@ -1078,7 +1078,7 @@ export class ComputerUseBrokerServer {
       rec.actionSeq += 1;
       rec.lastActivityAt = Date.now();
       rec.updatedAt = rec.lastActivityAt;
-      const evt = {
+      const evt = recordPreviewAction(rec, {
         seq: rec.actionSeq,
         type: evtData.type,
         label: evtData.label,
@@ -1100,9 +1100,7 @@ export class ComputerUseBrokerServer {
         ...(Number(evtData.windowId) > 0 ? { windowId: Number(evtData.windowId) } : {}),
         ...(rec.targetKey ? { targetKey: rec.targetKey } : {}),
         timestamp: rec.lastActivityAt,
-      };
-      rec.lastAction = evt;
-      rec.recentActions = [evt, ...rec.recentActions].slice(0, 14);
+      });
       this.webAdapter.broadcastSse("action", evt, { scopeId: clean });
       this.webAdapter.broadcastState(clean);
     }
@@ -1516,7 +1514,7 @@ export class ComputerUseBrokerServer {
       let tokenValid = true;
       if (cached.processToken && typeof this.registry.resolveProcessIdentity === "function") {
         const liveIdent = await this.registry.resolveProcessIdentity(cached.pid).catch(() => null);
-        if (!liveIdent || liveIdent.alive === false || (liveIdent.processToken && liveIdent.processToken !== cached.processToken)) {
+        if (!liveIdent || liveIdent.alive === false || liveIdent.pid !== cached.pid || liveIdent.processToken !== cached.processToken) {
           tokenValid = false;
         }
       }
@@ -1786,6 +1784,7 @@ export class ComputerUseBrokerServer {
       operation = null,
       previewScope = null,
       scopeOnly = false,
+      onActionFrame = null,
     } = {}
   ) {
     const app = rawArgs.app;
@@ -2030,7 +2029,6 @@ export class ComputerUseBrokerServer {
       const targetPid = meta.pid || this.registry.getMeta(app)?.pid || null;
       const procIdentity =
         peer === this.actionPeer &&
-        argsWithReadOnly.include_ax !== false &&
         targetPid &&
         typeof this.registry.resolveProcessIdentity === "function"
           ? await this.registry.resolveProcessIdentity(targetPid)
@@ -2127,9 +2125,15 @@ export class ComputerUseBrokerServer {
         imageDigest: argsWithReadOnly.include_screenshot !== false ? imgDigest : undefined,
         tinyWindowOverride:
           argsWithReadOnly.include_screenshot !== false ? tinyWindowOverride : undefined,
-        processToken: procIdentity?.processToken,
+        // A failed fresh lookup must not inherit the prior PID generation.
+        processToken: peer !== this.actionPeer ? undefined
+          : procIdentity?.pid === (meta.pid || targetPid) && procIdentity?.alive !== false
+            ? procIdentity?.processToken || null : null,
         source: "snapshot",
       });
+      if (peer === this.actionPeer && imgDims && argsWithReadOnly.include_screenshot !== false) {
+        onActionFrame?.(merged);
+      }
       if (peer === this.actionPeer && argsWithReadOnly.include_ax !== false) {
         this.registry.bindSnapshotHandles(merged);
       }
@@ -3150,6 +3154,7 @@ export class ComputerUseBrokerServer {
       operation = null,
       windowDelivery = null,
       previewScope = null,
+      coordinateSession = null,
     } = {}
   ) {
     const isAiSource = source === "ai" || source === "ai-repl";
@@ -3188,6 +3193,16 @@ export class ComputerUseBrokerServer {
     let focusFinalized = false;
     let touchedTargetOs = false;
     let lastRouteKey = `${name}:aborted`;
+    let deliveredAction = null; // Local to this call, never shared across REPL steps.
+    const view = scopeRec || this.state;
+    // Never let unscoped, unaffiliated calls share a process-global frame.
+    const session = coordinateSession || operation?.coordinateSession || scopeRec || operation;
+    let observedFrame = null;
+    const rememberFrame = (response) => {
+      if (isAiSource && !response?.isError && extractResultImage(response)?.data) {
+        this.registry.bindCoordinateFrame(session, view, observedFrame);
+      }
+    };
     let routeScope = null;
     const prevOpPreviewScope = this.#currentOperationPreviewScope;
     this.#currentOperationPreviewScope = effectivePreviewScope;
@@ -3218,12 +3233,14 @@ export class ComputerUseBrokerServer {
           Boolean(this.streamPeer) &&
           Boolean(cachedMeta?.actionHasAx);
         const targetPeer = preserveActionAx ? this.streamPeer : this.actionPeer;
+        if (isAiSource) this.registry.bindCoordinateFrame(session, view, null);
 
         touchedTargetOs = true;
         lastRouteKey = "get_app_state";
         let res = await this.#safeGetAppState(targetPeer, args, {
           updateActiveApp: shouldFollow,
           allowLaunch: args.allow_launch === true && !this.takeoverController.paused,
+          onActionFrame: (meta) => { observedFrame = meta; },
           operation,
           previewScope: effectivePreviewScope,
         });
@@ -3278,6 +3295,7 @@ export class ComputerUseBrokerServer {
           this.#registerOperationTarget(operation, app, this.registry.getMeta(app), args.window_id);
         }
         this.webAdapter.ensureStreamLoop();
+        rememberFrame(res);
         return res;
       }
 
@@ -3525,11 +3543,30 @@ export class ComputerUseBrokerServer {
         });
       }
       const cleanArgs = sanitizeToolArgsForNative(args, parsedRef);
+      const coordinateWrite = isAiSource && (
+        name === "drag" || (name === "click" && !parsedRef.hasElementRef) ||
+        (["click", "scroll"].includes(name) && (cleanArgs.x != null || cleanArgs.y != null))
+      );
+      const staleFrame = () => new TakeoverAbortedError(
+        "坐标操作未发送：当前会话的截图、窗口或进程代次无法确认。请在本会话调用 get_app_state 重新读取。",
+        { code: "STALE_REF" }
+      );
+      const resolveFrame = () => this.registry.coordinateFrame(session, view, app, {
+        peerId: this.actionPeer?.agentInstanceId, windowId: args.window_id, snapshotId: parsedRef.snapshotId,
+      });
+      // Check before launch/warmup or any update of the shared active view.
+      const boundFrame = coordinateWrite ? resolveFrame() : null;
+      if (coordinateWrite && (!boundFrame || (args.snapshot_id != null && !parsedRef.snapshotId))) {
+        throw staleFrame();
+      }
 
       // Guard mutating actions (including Raise): never foreground-launch a quit app on UI calls
       // or pinned snapshot refs, and pre-launch with `open -g` on unpinned AI calls if not running.
       if (app) {
         const preCheck = await this.#checkAppRunning(this.actionPeer, app, { signal: effectiveSignal });
+        if (coordinateWrite && (!preCheck.running || (preCheck.pid && preCheck.pid !== boundFrame.shot.pid))) {
+          throw staleFrame();
+        }
         if (preCheck.running === false) {
           this.registry.markAppStale(this.registry.getMeta(app)?.bundleId || app, "app_exited");
           if (source === "ui") {
@@ -3579,7 +3616,7 @@ export class ComputerUseBrokerServer {
             }
           );
           await focusScope?.enforce("launch");
-        } else if (!this.registry.getMeta(app)?.actionHasAx) {
+        } else if (!coordinateWrite && !this.registry.getMeta(app)?.actionHasAx) {
           touchedTargetOs = true;
           lastRouteKey = "warm_state";
           await this.#safeGetAppState(
@@ -3765,8 +3802,9 @@ export class ComputerUseBrokerServer {
       }
       this.takeoverController.assertMayDispatch(operation, { isRead: !isMutating });
 
-      const preMeta = app ? this.registry.getMeta(app) : null;
+      const preMeta = boundFrame?.meta || (app ? this.registry.getMeta(app) : null);
       const preSnap =
+        boundFrame?.snapshot ||
         validatedSnapshot ||
         (parsedRef.snapshotId ? this.registry.ledger.getSnapshot(parsedRef.snapshotId) : null) ||
         (app ? this.registry.getLatestSnapshot(preMeta?.bundleId || app) : null);
@@ -3775,7 +3813,7 @@ export class ComputerUseBrokerServer {
         windowId: windowDelivery?.windowId || null,
       });
       const preFocusObs =
-        app && (name === "click" || name === "drag" || !initialRouteScope?.windowId)
+        app && (coordinateWrite || name === "click" || name === "drag" || !initialRouteScope?.windowId)
           ? await this.registry.captureWindowObservation(app, {
               desktopHelperClient: this.desktopHelperClient,
               preferredTitle: preMeta?.windowTitle || "",
@@ -3818,8 +3856,31 @@ export class ComputerUseBrokerServer {
           ? { pinned: true, windowId: scopePinnedWid, requiredWindowId: scopePinnedWid }
           : null;
 
+      if (isAiSource && app) {
+        const live = await this.registry.resolveProcessIdentity(preMeta?.pid);
+        if (!live?.processToken || live.alive === false || live.pid !== preMeta?.pid ||
+            live.processToken !== preMeta?.processToken) {
+          if (coordinateWrite) throw staleFrame();
+          throw new TakeoverAbortedError(
+            "未发送操作：无法确认目标进程代次。请调用 get_app_state 重新读取。", { code: "STALE_REF" }
+          );
+        }
+      }
+      if (boundFrame) {
+        const liveWid = preFocusObs?.wid ||
+          (preFocusObs?.windowIds?.length === 1 ? preFocusObs.windowIds[0] : null);
+        if (preFocusObs?.focusedExcludedWindow || liveWid !== boundFrame.shot.windowId ||
+            (effectiveWindowDelivery?.windowId && effectiveWindowDelivery.windowId !== liveWid)) throw staleFrame();
+        // Also gate the final native send, after async focus/security checks.
+        operation.assertCurrentFrame = () => {
+          if (resolveFrame()?.shot !== boundFrame.shot) throw staleFrame();
+        };
+        operation.assertCurrentFrame();
+      }
+
       touchedTargetOs = true;
       const dispatched = await this.actionExecutor.dispatch({
+        boundFrame,
         name,
         app,
         cleanArgs,
@@ -3846,6 +3907,12 @@ export class ComputerUseBrokerServer {
         liveWindowObs: preFocusObs,
       });
       lastRouteKey = dispatched.actionRouteKey || lastRouteKey;
+      if (isAiSource && dispatched.result && !dispatched.result.isError && !dispatched.isStalePinnedRef) {
+        deliveredAction = dispatched;
+        // A successful write consumes the prior frame. Only a returned image
+        // can authorize a subsequent coordinate action, never an aborted read.
+        this.registry.bindCoordinateFrame(session, view, null);
+      }
 
       if (dispatched.actionEvent) {
         this.#pushScopedActionEvent(effectivePreviewScope, dispatched.actionEvent, {
@@ -3930,6 +3997,7 @@ export class ComputerUseBrokerServer {
                   updateActiveApp: shouldFollow,
                   allowLaunch: false,
                   observationalOnly: true,
+                  onActionFrame: (meta) => { observedFrame = meta; },
                   operation,
                   previewScope: effectivePreviewScope,
                 }
@@ -3941,6 +4009,7 @@ export class ComputerUseBrokerServer {
             this.state.headlessStats.verifiedMutations += 1;
           }
           result = verifiedOut.result;
+          rememberFrame(result);
         } else {
           attachDeliveryReceipt(
             result,
@@ -3971,6 +4040,10 @@ export class ComputerUseBrokerServer {
       this.webAdapter.ensureStreamLoop();
       return result;
     } catch (err) {
+      // Includes takeover during the initial app/window post-check, before verification.
+      if (deliveredAction && isTakeoverAbortedError(err)) {
+        return this.actionExecutor.interruptedReadBack(deliveredAction, err).result;
+      }
       if (
         err?.code === "SECURITY_PROMPT_PROTECTED" ||
         err?.code === "SECURITY_PROMPT_UNVERIFIED"
@@ -4008,6 +4081,7 @@ export class ComputerUseBrokerServer {
       }
       throw err;
     } finally {
+      if (operation) delete operation.assertCurrentFrame;
       this.#currentOperationPreviewScope = prevOpPreviewScope;
       if (!focusFinalized && touchedTargetOs && app && focusScope) {
         try {
@@ -5990,6 +6064,7 @@ export class ComputerUseBrokerServer {
           source: rpcSource,
           signal: reqAbort.signal,
           previewScope: scoped.scope,
+          coordinateSession: connCtx,
         });
         if (!reqAbort.signal.aborted) {
           reply({ result });

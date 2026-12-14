@@ -3,6 +3,8 @@ import test from "node:test";
 import crypto from "node:crypto";
 import http from "node:http";
 import net from "node:net";
+import { EventEmitter } from "node:events";
+import { DesktopHelperClient } from "../src/desktop-helper-client.mjs";
 import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -2713,4 +2715,103 @@ test("PreviewStreamManager enforces HTTP subscriptionId fencing, same-target JPE
   } finally {
     await mgr.closeAll();
   }
+});
+
+test("R2-011 late start ownership: reclaim once, never stop adopted or reconnected streams", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const servers = new Map();
+  const writes = [];
+  let control;
+  t.mock.method(net, "createServer", (accept) => Object.assign(new EventEmitter(), {
+    listen(file, ready) { servers.set(file, accept); ready(); },
+    close(done) { done(); },
+  }));
+  const reply = (socket, id, result) => socket.emit("data",
+    JSON.stringify({ type: "reply", id, ok: true, result }) + "\n");
+  const client = new DesktopHelperClient({
+    launchFn({ socketPath, authToken, brokerBootId }) {
+      control = Object.assign(new EventEmitter(), {
+        setEncoding() {},
+        destroy() { this.destroyed = true; },
+        write(line) {
+          const req = JSON.parse(line);
+          writes.push(req);
+          if (req.op !== "start") reply(this, req.id, { stopped: true });
+        },
+      });
+      servers.get(socketPath)(control);
+      control.emit("data", JSON.stringify({ type: "hello", authToken, brokerBootId }) + "\n");
+    },
+  });
+  const getDiag = client.getDiagnostics.bind(client);
+  client.getDiagnostics = () => ({ ...getDiag(), videoAvailable: true,
+    capabilities: { screenRecordingPreflight: true } });
+  const mgr = new PreviewStreamManager({
+    brokerBootId: "test", desktopHelperClient: client, firstFrameTimeoutMs: 1_000_000,
+    wsHub: { issueTicket: () => "test", disconnectSubscriber() {}, revokeTicketsForView() {} },
+  });
+  client.onCapabilitiesChanged = () => mgr.bumpCapabilityEpoch();
+  t.after(async () => { await mgr.closeAll(); await client.close(); });
+  const setup = (wid) => mgr.syncActiveGeometry({
+    pid: 42, windowId: wid, processToken: "42:1", jxaTrusted: true,
+    windowBoundsPt: { x: 0, y: 0, width: 640, height: 480 },
+  }).targetKey;
+  const targetKey = setup(11);
+  const subscribe = (key = targetKey) => mgr.subscribe({ viewId: "v" + key, targetKey: key });
+  const stops = () => writes.filter((r) => r.op === "stop").map((r) => r.params.streamId);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const expire = async (key) => {
+    const attempt = subscribe(key);
+    const req = writes.at(-1);
+    assert.equal(req.op, "start");
+    t.mock.timers.tick(4001);
+    const result = await attempt;
+    assert.equal(result.mode, "jpeg");
+    assert.match(result.reason, /timed out/);
+    return req.id;
+  };
+  await client.start();
+  const late = await expire();
+  reply(control, late, { streamId: 7 });
+  reply(control, late, { streamId: 7 });
+  await flush();
+  assert.deepEqual(stops(), [7]);
+
+  const expiredAgain = await expire();
+  const retry = subscribe();
+  reply(control, writes.at(-1).id, { streamId: 8 });
+  reply(control, expiredAgain, { streamId: 8 });
+  assert.equal((await retry).mode, "probe");
+  await flush();
+  assert.deepEqual(stops(), [7]);
+
+  const stale = await expire(setup(22));
+  const oldSocket = control;
+  oldSocket.emit("close");
+  await client.start();
+  const fresh = subscribe();
+  const latest = writes.at(-1);
+  assert.equal(latest.op, "start");
+  assert.equal(latest.params.targetKey, targetKey);
+  reply(oldSocket, latest.id, { streamId: 98 });
+  reply(control, latest.id, { streamId: 8 });
+  reply(control, stale, { streamId: 42 });
+  assert.equal((await fresh).streamId, 8);
+  await mgr.handleHelperStreamStatus({ targetKey, streamId: 99, state: "window_closed" });
+  await flush();
+  assert.deepEqual(stops(), [7]);
+
+  // Saturation cannot evict evidence for the oldest outstanding start.
+  const oldest = await expire(setup(33));
+  for (let i = 1; i < 32; i++) await expire(setup(33));
+  const count = writes.length;
+  const saturated = await subscribe(setup(33));
+  assert.equal(saturated.mode, "jpeg");
+  assert.equal(writes.length, count);
+  reply(control, oldest, { streamId: 90 });
+  await flush();
+  assert.deepEqual(stops(), [7, 90]);
+  const next = subscribe(setup(33));
+  reply(control, writes.at(-1).id, { streamId: 91 });
+  assert.equal((await next).mode, "probe");
 });

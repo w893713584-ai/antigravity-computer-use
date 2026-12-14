@@ -4,13 +4,16 @@ import {
   chmodSync,
   cpSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  rmdirSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import https from "node:https";
@@ -581,6 +584,126 @@ function restoreMcpConfigFile({ mcpPath, snapshotPath, installDir }) {
   writeJsonAtomic(mcpPath, { ...(parsed || {}), mcpServers: servers }, existingMcpMode);
 }
 
+const INVENTORY = ".codex-cua-managed.json";
+
+function managedStamp(root, relative) {
+  // Never follow replaced ancestors, links, or an entry pointing outside this install.
+  if (!relative || path.isAbsolute(relative) || relative.split(path.sep).some((s) => !s || s === "." || s === "..")) {
+    return null;
+  }
+  const file = path.join(root, relative);
+  try {
+    const stat = lstatSync(file);
+    if (stat.isSymbolicLink() || realpathSync(file) !== file) return null;
+    const identity = `${stat.dev}:${stat.ino}:${stat.mode}`;
+    if (stat.isDirectory()) return `dir:${identity}`;
+    if (!stat.isFile() || stat.nlink !== 1) return null;
+    return `file:${identity}:${crypto.createHash("sha256").update(readFileSync(file)).digest("hex")}`;
+  } catch {
+    return null;
+  }
+}
+
+function readInstallInventory(root) {
+  const file = path.join(root, INVENTORY);
+  try {
+    const stat = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) return null;
+    const doc = JSON.parse(readFileSync(file, "utf8"));
+    const dir = lstatSync(root);
+    if (doc?.version !== 1 || doc.root !== root || doc.identity !== `${dir.dev}:${dir.ino}` ||
+        typeof doc.existed !== "boolean" || typeof doc.inPlace !== "boolean" ||
+        !Array.isArray(doc.entries) || !doc.entries.every((e) =>
+          typeof e?.relative === "string" && e.relative !== INVENTORY && typeof e.stamp === "string")) return null;
+    return doc;
+  } catch {
+    return null;
+  }
+}
+
+// Only register known destinations, and only if new or still unchanged since our last install.
+export function beginInstallInventory(dir, sourceRoot = null) {
+  const existed = existsSync(dir);
+  mkdirSync(dir, { recursive: true });
+  const stat = lstatSync(dir);
+  const root = realpathSync(dir);
+  const file = path.join(root, INVENTORY);
+  const previous = readInstallInventory(root);
+  if (!stat.isDirectory() || (!previous && lstatSync(file, { throwIfNoEntry: false }))) {
+    throw new Error(`安装目录或受管清单无法确认，已保留原文件：${dir}`);
+  }
+  const inPlace = Boolean(sourceRoot && realpathSync(sourceRoot) === root);
+  const entries = new Map();
+  for (const { relative, stamp } of previous?.entries || []) {
+    if (managedStamp(root, relative) === stamp) entries.set(relative, stamp);
+  }
+  const staged = new Set();
+  const track = (dest) => {
+    const relative = path.relative(dir, dest);
+    if (entries.has(relative) || !lstatSync(dest, { throwIfNoEntry: false })) staged.add(relative);
+  };
+  return {
+    inPlace,
+    track,
+    watchNewTree(relative) {
+      const dest = path.join(root, relative);
+      const fresh = !lstatSync(dest, { throwIfNoEntry: false });
+      return () => {
+        // Never inventory a pre-existing mixed tree as if all of it belonged to us.
+        if (!fresh) {
+          for (const rel of entries.keys()) {
+            if (rel === relative || rel.startsWith(relative + path.sep)) staged.add(rel);
+          }
+          return;
+        }
+        const visit = (rel) => {
+          const item = path.join(root, rel);
+          const s = lstatSync(item, { throwIfNoEntry: false });
+          if (!s || s.isSymbolicLink() || realpathSync(item) !== item) return;
+          staged.add(rel);
+          if (s.isDirectory()) for (const name of readdirSync(item)) visit(path.join(rel, name));
+        };
+        visit(relative);
+      };
+    },
+    save() {
+      for (const relative of staged) {
+        const stamp = managedStamp(root, relative);
+        if (stamp) entries.set(relative, stamp);
+      }
+      writeJsonAtomic(file, {
+        version: 1, root, identity: `${stat.dev}:${stat.ino}`,
+        existed: previous?.existed ?? existed,
+        inPlace: inPlace || Boolean(previous?.inPlace),
+        entries: Array.from(entries, ([relative, stamp]) => ({ relative, stamp })),
+      }, 0o600);
+    },
+  };
+}
+
+export function removeManagedInstall(dir, log = console.warn) {
+  if (!existsSync(dir)) return;
+  const root = realpathSync(dir);
+  const doc = lstatSync(dir).isDirectory() && readInstallInventory(root);
+  if (!doc || doc.inPlace) {
+    log(`已保留${doc?.inPlace ? "原地安装的源码目录" : "缺少可靠受管清单的目录"}：${dir}`);
+    return;
+  }
+  // Children first. rmdir (never recursive) leaves user additions and their parents intact.
+  for (const { relative, stamp } of doc.entries.sort((a, b) => b.relative.length - a.relative.length)) {
+    if (managedStamp(root, relative) !== stamp) continue;
+    const item = path.join(root, relative);
+    if (stamp.startsWith("dir:")) {
+      if (!readdirSync(item).length) rmdirSync(item);
+    } else {
+      unlinkSync(item);
+    }
+  }
+  unlinkSync(path.join(root, INVENTORY));
+  if (!doc.existed && !readdirSync(root).length) rmdirSync(root);
+  else log(`已保留原有目录或未受管、已修改的内容：${dir}`);
+}
+
 export async function installCodexComputerUse({
   sourceRoot,
   homeDir = process.env.HOME || homedir(),
@@ -605,17 +728,19 @@ export async function installCodexComputerUse({
 
   const configDir = path.join(homeDir, ".gemini", "config");
   mkdirSync(configDir, { recursive: true });
-  mkdirSync(installDir, { recursive: true });
+  const inventory = beginInstallInventory(installDir, sourceRoot);
 
   // 1. Copy runtime files into ~/.gemini/codex-style-computer-use so user can delete ~/Downloads safely
   const resolvedSource = existsSync(sourceRoot) ? realpathSync(sourceRoot) : sourceRoot;
-  const resolvedInstall = existsSync(installDir) ? realpathSync(installDir) : installDir;
-  if (resolvedSource !== resolvedInstall) {
+  if (!inventory.inPlace) {
     for (const item of STAGE_ITEMS) {
       const srcPath = path.join(sourceRoot, item);
       if (!existsSync(srcPath)) continue;
       const dstPath = path.join(installDir, item);
-      cpSync(srcPath, dstPath, { recursive: true, force: true });
+      cpSync(srcPath, dstPath, {
+        recursive: true, force: true,
+        filter: (_source, dest) => { inventory.track(dest); return true; },
+      });
     }
   }
 
@@ -636,6 +761,9 @@ export async function installCodexComputerUse({
 
   // 1b. Stop any running native helpers/runners before atomic swap, then verify & stage native-runtime/
   await terminateNativeRuntimeProcesses({ skipProcessKill });
+  inventory.track(path.join(installDir, "native-runtime"));
+  const recordHelper = inventory.watchNewTree("native-runtime/CUADesktopHelper.app");
+  const recordRunner = inventory.watchNewTree("native-runtime/CUAScriptRunner.app");
   const nativePayloads = await stageAndInstallNativePayloads({
     sourceRoot: existsSync(path.join(resolvedSource, "native-payloads")) ? resolvedSource : sourceRoot,
     installDir,
@@ -644,11 +772,19 @@ export async function installCodexComputerUse({
     log,
   });
 
+  if (nativePayloads.components.desktopHelper?.status === "installed") recordHelper();
+  if (nativePayloads.components.scriptRunner?.status === "installed") recordRunner();
+
   // 2. Ensure `open-computer-use` native runtime is present
   let runtime = findInstalledOcuRuntime(homeDir, installDir);
   let reusedExistingRuntime = Boolean(runtime);
   if (!runtime) {
+    inventory.track(path.join(installDir, "package-lock.json"));
+    inventory.track(path.join(installDir, "node_modules"));
+    inventory.track(path.join(installDir, "node_modules", ".package-lock.json"));
+    const recordOcu = inventory.watchNewTree("node_modules/open-computer-use");
     await ensureOcuDependencyInstalled({ installDir, nodeExecPath: effectiveNodePath, log });
+    recordOcu();
     runtime = findInstalledOcuRuntime(homeDir, installDir);
     if (!runtime) {
       throw new Error("未能找到或安装 open-computer-use 原生运行库，请检查网络连接后重试。");
@@ -658,7 +794,8 @@ export async function installCodexComputerUse({
 
   // 3. Write Antigravity Aux Pane Sidecar manifest
   const sidecarDir = path.join(configDir, "sidecars", SIDECAR_ID);
-  mkdirSync(sidecarDir, { recursive: true });
+  const sidecarInventory = beginInstallInventory(sidecarDir);
+  sidecarInventory.track(path.join(sidecarDir, "sidecar.json"));
   const sidecarManifest = {
     display_name: "Computer Use 小窗",
     description:
@@ -679,8 +816,10 @@ export async function installCodexComputerUse({
     },
   };
   writeJsonAtomic(path.join(sidecarDir, "sidecar.json"), sidecarManifest);
+  sidecarInventory.save();
 
   // 4. Backup & merge ~/.gemini/config/mcp_config.json + any T3 Code Antigravity provider configs
+  inventory.track(path.join(installDir, PREVIOUS_MCP_SNAPSHOT));
   mergeMcpConfigFile({
     mcpPath: path.join(configDir, "mcp_config.json"),
     snapshotPath: path.join(installDir, PREVIOUS_MCP_SNAPSHOT),
@@ -698,6 +837,8 @@ export async function installCodexComputerUse({
     });
     upsertManagedGeminiRules(t3CfgDir, { host: "t3" });
   }
+
+  inventory.save();
 
   // 5. Write global GEMINI.md rule + clear any stale projectId in config.json + hot-reload Antigravity
   upsertManagedGeminiRules(configDir, { host: "antigravity" });
@@ -763,8 +904,8 @@ export async function uninstallCodexComputerUse({
   rmSync(path.join(ocuStateDir, "agy-cua.sock"), { force: true });
   rmSync(path.join(ocuStateDir, "agy-cua-sidecar.json"), { force: true });
   rmSync(path.join(ocuStateDir, "agy-cua-spawn.lock"), { force: true });
-  rmSync(path.join(configDir, "sidecars", SIDECAR_ID), { recursive: true, force: true });
-  rmSync(installDir, { recursive: true, force: true });
+  removeManagedInstall(path.join(configDir, "sidecars", SIDECAR_ID));
+  removeManagedInstall(installDir);
 
   return { liveReloaded };
 }

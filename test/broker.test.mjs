@@ -24,8 +24,11 @@ import { parseAppsList, extractResultText } from "../src/background-policy.mjs";
 const HAS_LIVE_OCU_BIN =
   path.isAbsolute(OPEN_COMPUTER_USE_BIN) && existsSync(OPEN_COMPUTER_USE_BIN);
 
+const fixtureProcessIdentity = async (pid) => ({ alive: true, pid, processToken: `${pid}:fixture` });
+
 function createSingleWindowMockBridge({
   wid = 31327,
+  x = 0, y = 0,
   title = "剪映专业版",
   width = 1280,
   height = 803,
@@ -40,7 +43,7 @@ function createSingleWindowMockBridge({
       return {
         wid,
         title,
-        windowBounds: { x: 0, y: 0, w: width, h: height },
+        windowBounds: { x, y, w: width, h: height },
         windowIds: [wid],
       };
     },
@@ -718,6 +721,7 @@ test("Post-action read-back preserves drag diagnostic notes, /api/select-app sur
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     axBridge: createSingleWindowMockBridge({
       wid: 901,
       title: "WinA",
@@ -768,7 +772,7 @@ test("Concurrent tool calls serialize cleanly, ai-repl gets safe read-back, and 
   let maxConcurrentActions = 0;
   const callOrder = [];
 
-  let simulatedFront = { pid: 82290, bundleId: "com.google.antigravity" };
+  let simulatedFront = { pid: 82290, processToken: "82290:fixture", bundleId: "com.google.antigravity" };
   const restoredPids = [];
 
   const focusController = {
@@ -777,7 +781,7 @@ test("Concurrent tool calls serialize cleanly, ai-repl gets safe read-back, and 
     },
     async restoreFrontmostApp(pid) {
       restoredPids.push(pid);
-      simulatedFront = { pid, bundleId: "com.google.antigravity" };
+      simulatedFront = { pid, processToken: `${pid}:fixture`, bundleId: "com.google.antigravity" };
       return true;
     },
     sweepDelaysMs: [40, 110],
@@ -826,11 +830,11 @@ test("Concurrent tool calls serialize cleanly, ai-repl gets safe read-back, and 
         }
         if (name === "click") {
           if (triggerImmediateSteal) {
-            simulatedFront = { pid: process.pid, bundleId: "com.lemon.lvpro" };
+            simulatedFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.lemon.lvpro" };
           }
           if (triggerDelayedStealMs > 0) {
             setTimeout(() => {
-              simulatedFront = { pid: process.pid, bundleId: "com.lemon.lvpro" };
+              simulatedFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.lemon.lvpro" };
             }, triggerDelayedStealMs);
           }
           return { isError: false, content: [{ type: "text", text: "ok" }] };
@@ -849,6 +853,7 @@ test("Concurrent tool calls serialize cleanly, ai-repl gets safe read-back, and 
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     focusController,
     axBridge: createSingleWindowMockBridge({ accessibility: false }),
     permissionsFn: async () => ({ platform: "darwin", accessibility: false, screenRecording: true }),
@@ -1025,6 +1030,10 @@ test("Mini-Window ignores tiny 84x84 floating AI-orb subwindows when a main edit
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
+    axBridge: createSingleWindowMockBridge({
+      wid: 30442, title: "剪映专业版 - 主窗口", x: 100, y: 50, width: 1469, height: 810,
+    }),
     promoteMainWindowFn: async (pid) => {
       assert.equal(pid, process.pid);
       promoteCalls += 1;
@@ -1069,7 +1078,7 @@ test("Mini-Window ignores tiny 84x84 floating AI-orb subwindows when a main edit
       arguments: { app: "com.lemon.lvpro", x: 640, y: 352.5 },
       source: "ai",
     });
-    assert.equal(Boolean(clickRes?.isError), false);
+    assert.equal(Boolean(clickRes?.isError), false, extractResultText(clickRes));
     assert.equal(peerClickCalled, false, "Must NOT send 1280x705 coordinates into peer holding 84x84 orb snapshot");
     assert.equal(pointClicks.length, 1);
     assert.equal(pointClicks[0].pid, process.pid);
@@ -1084,7 +1093,7 @@ test("Mini-Window ignores tiny 84x84 floating AI-orb subwindows when a main edit
 test("Focus-Steal Guard never yanks window back when user clicks 置顶 mid-action", async () => {
   const sock = `/tmp/agy-cua-epoch-${process.pid}.sock`;
   const token = "epoch-token";
-  let currentFront = { pid: 1111, bundleId: "com.google.antigravity" };
+  let currentFront = { pid: 1111, processToken: "1111:fixture", bundleId: "com.google.antigravity" };
   let restoredCount = 0;
 
   let releaseClick = null;
@@ -1126,6 +1135,7 @@ test("Focus-Steal Guard never yanks window back when user clicks 置顶 mid-acti
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     focusController: {
       async getFrontmostApp() {
         return currentFront;
@@ -1152,10 +1162,10 @@ test("Focus-Steal Guard never yanks window back when user clicks 置顶 mid-acti
       arguments: { app: "com.lemon.lvpro", element_index: "1" },
       source: "ai",
     });
-    await clickStarted;
+    await Promise.race([clickStarted, inflightClick.then((early) => assert.fail(extractResultText(early)))]);
 
     // User intentionally clicks "置顶" while AI click is in-flight!
-    currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro" };
+    currentFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.lemon.lvpro" };
     await fetch(`http://127.0.0.1:${webPort}/api/bring-to-front`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Sidecar-Token": token },
@@ -1178,7 +1188,7 @@ test("Broker forces window_placement='keep' (.readOnly), downgrades AI click_met
   const token = "keep-token";
   const observedPlacements = [];
   const observedClickMethods = [];
-  let currentFront = { pid: 2222, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 2222, processToken: "2222:fixture", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   const restoredPids = [];
 
   const peer = {
@@ -1213,7 +1223,7 @@ test("Broker forces window_placement='keep' (.readOnly), downgrades AI click_met
       }
       if (name === "set_value") {
         // Simulate Qt self-activation inside AXSetValue!
-        currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+        currentFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
         return { isError: false, content: [{ type: "text", text: "ok" }] };
       }
       return { isError: false, content: [{ type: "text", text: "ok" }] };
@@ -1227,13 +1237,14 @@ test("Broker forces window_placement='keep' (.readOnly), downgrades AI click_met
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     focusController: {
       async getFrontmostApp() {
         return currentFront;
       },
       async restoreFrontmostApp(pid) {
         restoredPids.push(pid);
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:fixture`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -1462,7 +1473,7 @@ test("Closed-loop @sN:index STALE_REF, PID generation mismatch, pure JSON query 
 test("Headless AX fallbacks (AXSelectedText/AXScrollBar/AXShowMenu), set_value readback & secure masking, adaptive SelfActivationTracker, and permissions diagnostics", async () => {
   const sock = `/tmp/agy-cua-headless-${process.pid}.sock`;
   const token = "headless-token";
-  let currentFront = { pid: 2222, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 2222, processToken: "2222:fixture", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   let fieldValue = "";
   let selectedTextMode = "succeed";
   const triedClickMethods = [];
@@ -1508,7 +1519,7 @@ test("Headless AX fallbacks (AXSelectedText/AXScrollBar/AXShowMenu), set_value r
         triedClickMethods.push(args.click_method);
         if (args.click_method === "accessibility") {
           // Simulate self-activation ONLY when accessibility is called
-          currentFront = { pid: process.pid, bundleId: "com.apple.TextEdit", displayName: "TextEdit" };
+          currentFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.apple.TextEdit", displayName: "TextEdit" };
           return { isError: false, content: [{ type: "text", text: "ok" }] };
         }
         return { isError: true, content: [{ type: "text", text: "coordinate miss" }] };
@@ -1537,12 +1548,13 @@ test("Headless AX fallbacks (AXSelectedText/AXScrollBar/AXShowMenu), set_value r
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     focusController: {
       async getFrontmostApp() {
         return currentFront;
       },
       async restoreFrontmostApp(pid) {
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:fixture`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -1766,6 +1778,7 @@ test("Live AXUIElementRef pre-dispatch guard catches async background destructio
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     axBridge: mockAxBridge,
     focusController: {
       async getFrontmostApp() {
@@ -1984,7 +1997,7 @@ test("Electron AXManualAccessibility lazy wake-up populates DOM AX tree on cold 
 
 test("Identifier-free AXShowMenu / AXScrollBar & adaptive set_value sky_bypass stop Qt set_value focus theft", async () => {
   const sock = `/tmp/agy-cua-qtsetval-${process.pid}.sock`;
-  let currentFront = { pid: 2222, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 2222, processToken: "2222:fixture", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   let subtitleValue = "旧字幕";
   let nativeSetValueCalls = 0;
   let focusRestoreCalls = 0;
@@ -2042,7 +2055,7 @@ test("Identifier-free AXShowMenu / AXScrollBar & adaptive set_value sky_bypass s
       if (name === "set_value") {
         nativeSetValueCalls += 1;
         // Simulate Qt/剪映 calling activateIgnoringOtherApps inside AXValue setter!
-        currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+        currentFront = { pid: process.pid, processToken: `${process.pid}:fixture`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
         if (String(args.element_index) === "1") {
           subtitleValue = String(args.value || "");
         }
@@ -2080,6 +2093,7 @@ test("Identifier-free AXShowMenu / AXScrollBar & adaptive set_value sky_bypass s
     socketPath: sock,
     actionPeer: peer,
     streamPeer: peer,
+    processIdentityFn: fixtureProcessIdentity,
     axBridge: mockAxBridge,
     focusController: {
       async getFrontmostApp() {
@@ -2087,7 +2101,7 @@ test("Identifier-free AXShowMenu / AXScrollBar & adaptive set_value sky_bypass s
       },
       async restoreFrontmostApp(pid) {
         focusRestoreCalls += 1;
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:fixture`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -2179,7 +2193,7 @@ test("Identifier-free AXShowMenu / AXScrollBar & adaptive set_value sky_bypass s
 
 test("set_value sky_bypass aborts before cmd+a/BackSpace when focus misses editable field, sanitizes single-line newlines, and cold query preserves indexes & redacts secure fields", async () => {
   const sock = `/tmp/agy-cua-safety-${process.pid}.sock`;
-  let currentFront = { pid: 2222, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 2222, processToken: "2222:5000", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   let focusCheckResult = { editable: false, singleLine: false, reason: "focused_role_not_editable:AXGroup" };
   let wakeAttempts = 0;
   let transientWakeDone = false;
@@ -2251,7 +2265,7 @@ test("set_value sky_bypass aborts before cmd+a/BackSpace when focus misses edita
         };
       }
       if (name === "set_value") {
-        currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+        currentFront = { pid: process.pid, processToken: `${process.pid}:5000`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
         return { isError: false, content: [{ type: "text", text: "ok" }] };
       }
       return { isError: false, content: [{ type: "text", text: "ok" }] };
@@ -2302,7 +2316,7 @@ test("set_value sky_bypass aborts before cmd+a/BackSpace when focus misses edita
         return currentFront;
       },
       async restoreFrontmostApp(pid) {
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:5000`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -2408,7 +2422,7 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
     0xff, 0xd9,
   ]).toString("base64");
 
-  let currentFront = { pid: 82290, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 82290, processToken: "82290:sky", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   let focusSteals = 0;
   let activeTab = "素材";
   const peerCalls = [];
@@ -2447,14 +2461,14 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
       if (name === "click") {
         if (args.click_method === "sky_click") {
           // Simulate Qt6 self-activating its window when SkyLight posts synthetic 0x0d AppActivated
-          currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+          currentFront = { pid: process.pid, processToken: `${process.pid}:sky`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
           activeTab = "音频";
         }
         return { isError: false, content: [{ type: "text", text: "ok" }] };
       }
       if (name === "press_key" || name === "type_text") {
         if (args.key_method === "sky_key") {
-          currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+          currentFront = { pid: process.pid, processToken: `${process.pid}:sky`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
         }
         return { isError: false, content: [{ type: "text", text: "ok" }] };
       }
@@ -2476,7 +2490,7 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
       },
       async restoreFrontmostApp(pid) {
         focusSteals += 1;
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:sky`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -2488,7 +2502,7 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
       activeTab = "文本";
       if (opts.x === 888) {
         // Simulate a QQuickWidget dialog button that self-activates even on window_post (SLEventPostToPid)
-        currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+        currentFront = { pid: process.pid, processToken: `${process.pid}:sky`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
       }
       return { delivered: true, wid: 31327, localX: opts.x ?? 492, localY: opts.y ?? 52 };
     },
@@ -2509,6 +2523,7 @@ test("Adaptive sky_click / sky_key blacklist stops repeated click:sky_click focu
 
   try {
     // 1. First click (addressed by Chinese display name) tries sky_click -> Focus-Steal Guard catches it & records steal
+    await client.request("tools/call", { name: "get_app_state", arguments: { app: "com.lemon.lvpro" } });
     const c1 = await client.request("tools/call", {
       name: "click",
       arguments: { app: "剪映专业版", x: 450, y: 52 },
@@ -2660,6 +2675,7 @@ test("Rapid <80ms delayed focus steal caught by next call's #captureProtectedFro
   ]).toString("base64");
   let currentFront = {
     pid: 1111,
+    processToken: "1111:rapid",
     bundleId: "com.google.antigravity",
     displayName: "Antigravity",
   };
@@ -2731,7 +2747,7 @@ test("Rapid <80ms delayed focus steal caught by next call's #captureProtectedFro
       },
       async restoreFrontmostApp(pid) {
         restores += 1;
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:rapid`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [400],
@@ -2747,6 +2763,11 @@ test("Rapid <80ms delayed focus steal caught by next call's #captureProtectedFro
   const client = new BrokerRpcClient({ socketPath: sock });
 
   try {
+    // Establish this connection's frame without arming an earlier observation watch.
+    const protectedFront = currentFront;
+    currentFront = null;
+    await client.request("tools/call", { name: "get_app_state", arguments: { app: "com.lemon.lvpro" } });
+    currentFront = protectedFront;
     // 1. Click 1 on 剪映 finishes while frontmost is still Antigravity
     const r1 = await client.request("tools/call", {
       name: "click",
@@ -2757,7 +2778,7 @@ test("Rapid <80ms delayed focus steal caught by next call's #captureProtectedFro
     assert.equal(restores, 0);
 
     // 15ms later (before the 400ms sweep timer fires!), macOS finishes bringing 剪映 to front
-    currentFront = { pid: 10038, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+    currentFront = { pid: 10038, processToken: "10038:rapid", bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
 
     // 2. Immediately call a DIFFERENT app (TextEdit): #captureProtectedFrontmostApp must still recognize
     //    that guard.app ("com.lemon.lvpro") stole focus, restore Antigravity, AND record click:sky_click on 剪映!
@@ -2771,6 +2792,7 @@ test("Rapid <80ms delayed focus steal caught by next call's #captureProtectedFro
 
     // 3. Next click on 剪映 MUST now have click:sky_click blacklisted and use click:window_post!
     peerClickCalls.length = 0;
+    await client.request("tools/call", { name: "get_app_state", arguments: { app: "com.lemon.lvpro" } });
     const r3 = await client.request("tools/call", {
       name: "click",
       arguments: { app: "剪映专业版", x: 12, y: 6 },
@@ -4561,4 +4583,128 @@ test("P1-3: sidecar/info caches runtimeIdentity once, omits it from /api/state &
     await missingFpBroker.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// In-memory only. Simulate two windows of one process, each visible on its
+// own Space. The action peer has a single screenshot slot for the application.
+function makeCoordinateFixture() {
+  const app = "com.example.Canvas";
+  const state = { wid: 101, token: `${process.pid}:2.000001`, writes: [] };
+  const data = Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x03, 0x23, 0x05, 0x00, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]).toString("base64");
+  const peer = {
+    agentInstanceId: "fixture-1",
+    async callTool(name, args, timeout, options) {
+      if (name === "list_apps") return { content: [{ type: "text", text: `Canvas — ${app} [running]` }] };
+      if (name === "get_app_state") return {
+        isError: false,
+        content: [
+          { type: "text", text: `App=${app} (pid ${process.pid})\nWindow: "Canvas ${state.wid}", App: Canvas.` },
+          { type: "image", mimeType: "image/jpeg", data },
+        ],
+      };
+      state.beforeWrite?.();
+      options?.beforeWriteCheck?.();
+      state.writes.push([name, state.wid]);
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+  };
+  const broker = new ComputerUseBrokerServer({
+    actionPeer: peer, streamPeer: { ...peer, agentInstanceId: "view-only" },
+    socketPath: path.join(tmpdir(), "coordinate-unused.sock"), infoPath: null,
+    desktopHelperClient: null, launchHelperOnStart: false,
+    axBridge: {
+      enabled: true,
+      async checkPermissions() { return { accessibility: false, screenRecording: true }; },
+      async getFocusedWindowInfo() {
+        return {
+          wid: state.wid, title: `Canvas ${state.wid}`, windowIds: [state.wid],
+          windowBounds: { x: 0, y: 0, w: 1280, h: 803 },
+        };
+      },
+    },
+    processIdentityFn: async (pid) => ({ alive: true, pid, processToken: state.token }),
+    runningAppIdentityFn: async () => ({ bundleId: app, pid: process.pid, processToken: state.token }),
+    rendererAccessibilityFn: async () => ({ definitive: true, changed: false }),
+    focusController: { getFrontmostApp: async () => null, sweepDelaysMs: [] },
+    permissionsFn: async () => ({ accessibility: false, screenRecording: true }),
+  });
+  broker.actionExecutor.postActionDelayMs = 0;
+  broker.state.permissions.accessibility = false;
+  const read = (owner, args = {}) => broker.executeToolCall("get_app_state", { app, allow_renderer_wake: false, ...args }, owner);
+  const click = (owner, args = {}) => broker.executeToolCall("click", { app, x: 30, y: 40, click_method: "sky_click", ...args }, owner);
+  const drag = (owner) => broker.executeToolCall("drag", { app, from_x: 30, from_y: 40, to_x: 50, to_y: 60 }, owner);
+  return { broker, peer, state, read, click, drag, app };
+}
+
+function assertCoordinateRefused(result) {
+  assert.equal(result.structuredContent?.dispatch, "not_sent", extractResultText(result));
+  assert.match(extractResultText(result), /get_app_state/);
+}
+
+test("R2-002: parallel sessions cannot borrow the newer window; an explicit reread recovers", async () => {
+  const { state, read, click, drag } = makeCoordinateFixture();
+  const a = { previewScope: "canvas-a" };
+  const b = { previewScope: "canvas-b" };
+  assert.equal((await read(a)).isError, false);
+  state.wid = 202;
+  const [winB, staleClick, staleDrag] = await Promise.all([read(b), click(a), drag(a)]);
+  assert.equal(winB.isError, false);
+  assertCoordinateRefused(staleClick);
+  assertCoordinateRefused(staleDrag);
+  assert.deepEqual(state.writes, []);
+  assert.equal((await read(a)).isError, false);
+  const ok = await click(a);
+  assert.equal(ok.structuredContent?.dispatch, "sent", extractResultText(ok));
+  assert.deepEqual(state.writes, [["click", 202]]);
+});
+
+test("R2-002: no cross-connection, other-generation, stream-only or restarted-peer authority", async () => {
+  const { peer, state, read, click } = makeCoordinateFixture();
+  const a = { coordinateSession: {} };
+  const b = { coordinateSession: {} };
+  await read({});
+  assertCoordinateRefused(await click({}));
+  assertCoordinateRefused(await click(a));
+  await read(a);
+  assertCoordinateRefused(await click(b));
+  await read(b);
+  assertCoordinateRefused(await click(a));
+  await read(b, { include_ax: false, include_screenshot: true });
+  assertCoordinateRefused(await click(b));
+  await read(a);
+  peer.agentInstanceId = "fixture-2";
+  assertCoordinateRefused(await click(a));
+  await read(a);
+  assertCoordinateRefused(await click(a, { window_id: 909 }));
+  assertCoordinateRefused(await click(a, { snapshot_id: "s999" }));
+  state.wid = 303;
+  assertCoordinateRefused(await click(a));
+  assert.deepEqual(state.writes, []);
+});
+
+test("R2-002 / R2-017: recycled PID and unknown launch generation do not authorize writes", async () => {
+  const { state, read, click } = makeCoordinateFixture();
+  const a = { previewScope: "canvas-a" };
+  await read(a);
+  state.token = `${process.pid}:2.000002`;
+  assertCoordinateRefused(await click(a));
+  await read(a);
+  state.token = null;
+  assertCoordinateRefused(await click(a));
+  await read(a);
+  assertCoordinateRefused(await click(a));
+  assert.deepEqual(state.writes, []);
+});
+
+test("R2-002: a peer invalidation at the final pre-write hook blocks dispatch", async () => {
+  const { broker, state, read, click } = makeCoordinateFixture();
+  const a = { previewScope: "canvas-a" };
+  await read(a);
+  let checks = 0;
+  state.beforeWrite = () => { checks++; broker.registry.invalidateActionScreenshots(); };
+  assertCoordinateRefused(await click(a));
+  assert.equal(checks, 1);
+  assert.deepEqual(state.writes, []);
 });

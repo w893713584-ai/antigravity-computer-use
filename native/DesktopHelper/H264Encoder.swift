@@ -46,6 +46,13 @@ final class H264HardwareEncoder {
     self.onError = onError
   }
 
+  // The status callback reads currentGeneration synchronously on encodeQueue.
+  // Deliver in order on a separate queue, never while blocking the encoder.
+  private let errorQueue = DispatchQueue(label: "io.codexstyle.cua.desktophelper.vt-errors", qos: .userInitiated)
+  private func reportErrorOffQueue(_ code: String, _ message: String) {
+    errorQueue.async { [onError] in onError(code, message) }
+  }
+
   var currentGeneration: UInt32 {
     encodeQueue.sync { generation }
   }
@@ -290,9 +297,7 @@ final class H264HardwareEncoder {
         self.pendingFrames = 0
         self.submittedWithoutOutputCount = 0
         self.firstUnansweredSubmitNs = 0
-        DispatchQueue.global(qos: .userInitiated).async {
-          self.onError("vt_stalled_no_output", "VideoToolbox accepted a frame for >1.5s without producing output")
-        }
+        self.reportErrorOffQueue("vt_stalled_no_output", "VideoToolbox accepted a frame for >1.5s without producing output")
       }
     }
     guard let s = localSession else { return false }
@@ -316,7 +321,7 @@ final class H264HardwareEncoder {
         self.pendingFrames = max(0, self.pendingFrames - 1)
         guard !self.invalidated else { return }
         if cbStatus != noErr {
-          self.onError("vt_encode_callback_error", "VideoToolbox encode error \(cbStatus)")
+          self.reportErrorOffQueue("vt_encode_callback_error", "VideoToolbox encode error \(cbStatus)")
           return
         }
         guard let sampleBuffer else { return }
@@ -345,7 +350,7 @@ final class H264HardwareEncoder {
         if self.submittedWithoutOutputCount == 0 {
           self.firstUnansweredSubmitNs = 0
         }
-        self.onError("vt_encode_submit_error", "VTCompressionSessionEncodeFrame failed \(status)")
+        self.reportErrorOffQueue("vt_encode_submit_error", "VTCompressionSessionEncodeFrame failed \(status)")
       }
       return false
     }
@@ -372,7 +377,7 @@ final class H264HardwareEncoder {
       return
     }
     guard let parsedFmt = extractH264AvcC(from: fmtDesc) else {
-      onError("vt_missing_avcc", "Failed to extract SPS/PPS from format description")
+      reportErrorOffQueue("vt_missing_avcc", "Failed to extract SPS/PPS from format description")
       return
     }
     guard let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else {

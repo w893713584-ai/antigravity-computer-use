@@ -643,45 +643,18 @@ export function computeFrameDigest(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex").slice(0, 16);
 }
 
-/**
- * Check macOS process start-time generation via warm `axBridge` (~0.9ms) or `/bin/ps` fallback
- * (zero WindowServer/AppKit activation).
- */
+/** Only a live bridge launch generation can authorize a write. Never use ps date text. */
 export async function getProcessIdentity(pid, { axBridge = null } = {}) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  if (process.platform !== "darwin") {
-    return { pid, startTimeText: null, processToken: `${pid}:non-darwin` };
-  }
-  if (axBridge && typeof axBridge.getProcessInfo === "function") {
-    try {
-      const info = await axBridge.getProcessInfo(pid);
-      if (info?.alive && info?.processToken) {
-        return {
-          pid,
-          startTimeText: String(info.launchTs ?? ""),
-          processToken: info.processToken,
-          bundleId: info.bundleId || null,
-          displayName: info.displayName || null,
-        };
-      }
-      if (info && info.guiApp === true && info.alive === false) {
-        return null;
-      }
-    } catch {}
-  }
+  if (!Number.isInteger(pid) || pid <= 0 || !axBridge?.getProcessInfo) return null;
   try {
-    const { stdout } = await execFileAsync("/bin/ps", ["-p", String(pid), "-o", "pid=,lstart="], {
-      timeout: 1200,
-    });
-    const line = String(stdout || "").trim();
-    if (!line) return null;
-    const match = /^(\d+)\s+(.+)$/u.exec(line);
-    if (!match || Number.parseInt(match[1], 10) !== pid) return null;
-    const startTimeText = match[2].trim();
+    const info = await axBridge.getProcessInfo(pid);
+    if (!info?.alive || info.pid !== pid || !info.processToken) return null;
     return {
       pid,
-      startTimeText,
-      processToken: `${pid}:${startTimeText}`,
+      startTimeText: String(info.launchTs ?? ""),
+      processToken: info.processToken,
+      bundleId: info.bundleId || null,
+      displayName: info.displayName || null,
     };
   } catch {
     return null;

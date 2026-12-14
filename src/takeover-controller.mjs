@@ -121,6 +121,7 @@ export function isTakeoverAbortedError(err) {
 export class TakeoverController {
   #phase = "running"; // "running" | "draining" | "paused"
   #pauseEpoch = 0;
+  #pauseIntentGeneration = 0; // Unlike the public epoch, also changes while already paused.
   #pauseReason = null;
   #pauseDetail = null;
   #activeTarget = null;
@@ -527,6 +528,7 @@ export class TakeoverController {
       };
     }
 
+    this.#pauseIntentGeneration += 1;
     const wasRunning = !this.paused;
     const nextPhase = this.#inFlightNativeWrites.size > 0 ? "draining" : "paused";
     const reason = String(intent.reason || "manual_pause");
@@ -606,9 +608,18 @@ export class TakeoverController {
       };
     }
 
-    if (this.#inFlightNativeWrites.size > 0) {
-      const drained = await this.waitForDrain({ timeoutMs: 2500 });
-      if (!drained) {
+    const generation = this.#pauseIntentGeneration;
+    const checkResume = (drained = true) => {
+      if (generation !== this.#pauseIntentGeneration) {
+        return {
+          ok: false,
+          statusCode: 409,
+          code: "PAUSE_EPOCH_MISMATCH",
+          error: "等待期间收到新的暂停请求，请刷新后重试。",
+          ...this.publicState(),
+        };
+      }
+      if (!drained || this.#inFlightNativeWrites.size > 0) {
         return {
           ok: false,
           statusCode: 409,
@@ -617,6 +628,13 @@ export class TakeoverController {
           ...this.publicState(),
         };
       }
+      return null;
+    };
+
+    if (this.#inFlightNativeWrites.size > 0) {
+      const drained = await this.waitForDrain({ timeoutMs: 2500 });
+      const blocked = checkResume(drained);
+      if (blocked) return blocked;
     }
 
     if (this.#nativeWriteUnknownLock && typeof this.onVerifyUnknownAgentCleared === "function") {
@@ -625,6 +643,8 @@ export class TakeoverController {
       } catch {}
     }
 
+    const blocked = checkResume();
+    if (blocked) return blocked;
     if (this.#nativeWriteUnknownLock) {
       return {
         ok: false,
@@ -697,6 +717,17 @@ export class TakeoverController {
       return { trigger: false, reason: "no_active_ai_target" };
     }
 
+    // An unknown launch date can only *stop* work on a confirmed window.
+    // PID alone never establishes generation; conflicting tokens always veto a match.
+    const generationMismatch = (token, wid, modalParent = 0) => {
+      if (token && target.processToken) {
+        return token === target.processToken ? null : "process_token_mismatch";
+      }
+      return target.windowId > 0 &&
+        (Number(wid) === target.windowId || Number(modalParent) === target.windowId)
+        ? null : "process_token_unverified";
+    };
+
     if (evt.type === "mouse_down") {
       if (!this.isAutomaticRuleEnabled("click", target.routeKey)) {
         return { trigger: false, reason: "route_auto_click_disabled" };
@@ -711,9 +742,8 @@ export class TakeoverController {
       if (Number(hit.pid) !== target.pid) {
         return { trigger: false, reason: "hit_other_pid" };
       }
-      if (hit.processToken && target.processToken && hit.processToken !== target.processToken) {
-        return { trigger: false, reason: "process_token_mismatch" };
-      }
+      const mismatch = generationMismatch(hit.processToken, hit.windowId, hit.confirmedModalParentWindowId);
+      if (mismatch) return { trigger: false, reason: mismatch };
       if (target.windowId > 0) {
         const hitWid = Number(hit.windowId || 0);
         const modalParentWid = Number(hit.confirmedModalParentWindowId || 0);
@@ -743,9 +773,8 @@ export class TakeoverController {
       if (Number(evt.frontmostPid) !== target.pid) {
         return { trigger: false, reason: "typing_in_other_app" };
       }
-      if (evt.processToken && target.processToken && evt.processToken !== target.processToken) {
-        return { trigger: false, reason: "process_token_mismatch" };
-      }
+      const mismatch = generationMismatch(evt.processToken, evt.focusedWindowId);
+      if (mismatch) return { trigger: false, reason: mismatch };
       if (target.windowId > 0) {
         const focusedWid = Number(evt.focusedWindowId || 0);
         if (focusedWid <= 0 || focusedWid !== target.windowId) {
@@ -774,9 +803,8 @@ export class TakeoverController {
       if (Number(evt.pid) !== target.pid) {
         return { trigger: false, reason: "activated_other_app" };
       }
-      if (evt.processToken && target.processToken && evt.processToken !== target.processToken) {
-        return { trigger: false, reason: "process_token_mismatch" };
-      }
+      const mismatch = generationMismatch(evt.processToken, evt.focusedWindowId);
+      if (mismatch) return { trigger: false, reason: mismatch };
       if (
         target.windowId > 0 &&
         Number(evt.focusedWindowId || 0) > 0 &&

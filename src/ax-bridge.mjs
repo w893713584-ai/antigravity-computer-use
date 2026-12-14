@@ -1,9 +1,7 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { promisify } from "node:util";
 import { BROWSER_TITLE_SUFFIX_PATTERN, MAX_LINE_BUFFER_BYTES } from "./constants.mjs";
 
-const execFileAsync = promisify(execFile);
 const DEFAULT_CALL_TIMEOUT_MS = 2500;
 
 const MAX_INVOKE_MENU_PATH_SEGMENTS = 6;
@@ -291,13 +289,10 @@ var TERMINAL_BUNDLE_ID_SET = {
   "org.alacritty": true
 };
 function tokOfApp(a) {
-  if (!a || a.isNil() || !a.launchDate || a.launchDate.isNil()) return null;
-  return Number(a.processIdentifier) + ":" + Number(a.launchDate.timeIntervalSince1970).toFixed(6);
+  return a && !a.isNil() ? getJxaProcessToken(Number(a.processIdentifier), a) : null;
 }
 function tokMatchStr(a, b) {
-  if (!a || !b) return false;
-  var pa = String(a).split(":"), pb = String(b).split(":");
-  return pa[0] === pb[0] && Math.abs(Number(pa[1]) - Number(pb[1])) <= 2.0;
+  return Boolean(a && b && String(a) === String(b));
 }
 
 var retainedOrder = [];
@@ -681,8 +676,8 @@ function handleProcessInfo(params) {
   }
   var bid = app.bundleIdentifier && !app.bundleIdentifier.isNil() ? String(ObjC.unwrap(app.bundleIdentifier)) : null;
   var name = app.localizedName && !app.localizedName.isNil() ? String(ObjC.unwrap(app.localizedName)) : null;
-  var launchTs = app.launchDate && !app.launchDate.isNil() ? Number(app.launchDate.timeIntervalSince1970) : null;
-  var token = launchTs !== null ? (pid + ":" + launchTs.toFixed(6)) : null;
+  var token = getJxaProcessToken(pid, app);
+  var launchTs = token ? Number(token.split(":")[1]) : null;
   return {
     alive: true,
     guiApp: true,
@@ -702,8 +697,7 @@ function handleFrontmostApp() {
   if (!pid || pid <= 0) return null;
   var bid = front.bundleIdentifier && !front.bundleIdentifier.isNil() ? String(ObjC.unwrap(front.bundleIdentifier)) : null;
   var name = front.localizedName && !front.localizedName.isNil() ? String(ObjC.unwrap(front.localizedName)) : null;
-  var launchTs = front.launchDate && !front.launchDate.isNil() ? Number(front.launchDate.timeIntervalSince1970) : null;
-  var token = launchTs !== null ? (pid + ":" + launchTs.toFixed(6)) : null;
+  var token = getJxaProcessToken(pid, front);
   return { pid: pid, bundleId: bid, displayName: name, processToken: token };
 }
 
@@ -718,6 +712,9 @@ function handleRestoreFrontmost(params) {
     return { ok: false, reason: "missing_expected_frontmost", definitive: true };
   }
   if (guarded) {
+    if (!expFrontTok || !expRestoreTok) {
+      return { ok: false, reason: "process_generation_unverified", definitive: true };
+    }
     if (typeof $.CGEventSourceSecondsSinceLastEventType !== "function") {
       return { ok: false, reason: "gesture_probe_unavailable", definitive: true };
     }
@@ -811,13 +808,12 @@ function handleFindRunningApp(params) {
       ? Boolean(bidNorm && bidNorm === want)
       : Boolean((bidNorm && bidNorm === want) || (nameNorm && nameNorm === want));
     if (isMatch) {
-      var launchTs = app.launchDate && !app.launchDate.isNil() ? Number(app.launchDate.timeIntervalSince1970) : null;
       var candidate = {
         alive: true,
         pid: pid,
         bundleId: bid || null,
         displayName: name || null,
-        processToken: launchTs !== null ? (pid + ":" + launchTs.toFixed(6)) : null
+        processToken: getJxaProcessToken(pid, app)
       };
       if (!requireUnique) return candidate;
       if (matched && matched.pid !== candidate.pid) {
@@ -4068,7 +4064,7 @@ function getJxaExecutablePath(pid) {
 function getJxaProcessToken(pid, runApp) {
   try {
     var app = runApp || $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
-    if (app && !app.isNil() && app.launchDate && !app.launchDate.isNil()) {
+    if (pid > 0 && app && !app.isNil() && !app.terminated && app.launchDate && !app.launchDate.isNil()) {
       var ts = Number(app.launchDate.timeIntervalSince1970);
       if (Number.isFinite(ts) && ts > 0) {
         return pid + ":" + ts.toFixed(6);
@@ -4079,16 +4075,8 @@ function getJxaProcessToken(pid, runApp) {
 }
 
 function sameProcessTokenLoose(expectedToken, actualToken, pid) {
-  if (!expectedToken) return true;
-  if (!actualToken) return false;
-  if (String(expectedToken) === String(actualToken)) return true;
-  var expParts = String(expectedToken).split(":");
-  var actParts = String(actualToken).split(":");
-  if (Number(expParts[0]) !== Number(pid) || Number(actParts[0]) !== Number(pid)) return false;
-  var expSec = Number(expParts[1]);
-  var actSec = Number(actParts[1]);
-  if (!Number.isFinite(expSec) || !Number.isFinite(actSec)) return false;
-  return Math.abs(expSec - actSec) <= 2.0;
+  // A new process can reuse a PID within the same second.
+  return tokMatchStr(expectedToken, actualToken) && String(actualToken).indexOf(pid + ":") === 0;
 }
 
 function resolveJxaPidIdentity(pid) {
@@ -5011,7 +4999,6 @@ export class PersistentAxBridge {
   #nextId = 1;
   #pending = new Map();
   #sendChain = Promise.resolve();
-  #processStartCache = new Map();
   #stdoutBuffer = "";
   #decoder = new StringDecoder("utf8");
   #closed = false;
@@ -5330,60 +5317,17 @@ export class PersistentAxBridge {
     return this.request("permissions", {}, { timeoutMs: 1800 });
   }
 
-  async #ensureProcessToken(res) {
-    const pid = Number(res?.pid || 0);
-    if (!res || !res.alive) {
-      if (pid > 0) this.#processStartCache.delete(pid);
-      return res;
-    }
-    if (!res.processToken && process.platform === "darwin" && Number.isInteger(pid) && pid > 0) {
-      const now = Date.now();
-      let cached = this.#processStartCache.get(pid);
-      if (cached && now - cached.at >= 2000) {
-        cached = null;
-        this.#processStartCache.delete(pid);
-      }
-      if (!cached) {
-        try {
-          const { stdout } = await execFileAsync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
-            timeout: 1200,
-            env: { ...process.env, LC_ALL: "C" },
-          });
-          const ms = Date.parse(String(stdout || "").trim());
-          if (Number.isFinite(ms)) {
-            const ts = Math.floor(ms / 1000);
-            cached = { launchTs: ts, processToken: `${pid}:${ts.toFixed(6)}`, at: now };
-            if (this.#processStartCache.size >= 256) {
-              this.#processStartCache.clear();
-            }
-            this.#processStartCache.set(pid, cached);
-          }
-        } catch {}
-      }
-      if (cached) {
-        return {
-          ...res,
-          launchTs: cached.launchTs,
-          processToken: cached.processToken,
-        };
-      }
-    }
-    return res;
-  }
-
+  // Missing launchDate stays null: ps lstart cannot distinguish same-second PID reuse.
   async getProcessInfo(pid) {
-    const res = await this.request("process_info", { pid }, { timeoutMs: 1000 });
-    return this.#ensureProcessToken(res);
+    return this.request("process_info", { pid }, { timeoutMs: 1000 });
   }
 
   async findRunningApp(appQuery, { requireUnique = false } = {}) {
-    const res = await this.request(
+    return this.request(
       "find_running_app",
       requireUnique ? { appQuery, requireUnique: true } : { appQuery },
       { timeoutMs: 1200 }
     );
-    if (res?.ambiguous) return res;
-    return this.#ensureProcessToken(res);
   }
 
   async getFrontmostApp() {

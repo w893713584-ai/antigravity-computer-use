@@ -1926,3 +1926,29 @@ test("Scoped same-app agents preserve per-scope proven window identity and rejec
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("R2-012 global and scoped history drop legacy text labels before SSE", async () => {
+  const { SidecarWebAdapter, recordPreviewAction } = await import("../src/sidecar-web-adapter.mjs");
+  const history = () => ({ actionSeq: 0, recentActions: [], headlessStats: {} });
+  const scoped = history();
+  const adapter = new SidecarWebAdapter({ state: history(), getScopedState: () => scoped });
+  const sent = [];
+  adapter.broadcastSse = (_name, event) => sent.push(event);
+  adapter.broadcastState = () => {};
+  for (const [type, label] of [
+    ["key", "输入「PRIVATE_SAMPLE」"], ["select_text", "选中文本「PRIVATE_SAMPLE」"],
+    ["type_text", "PRIVATE_SAMPLE"], ["key", "输入（5 字符）"], ["key", "按键 ctrl+c"],
+  ]) {
+    const event = { type, label };
+    adapter.pushActionEvent(event);
+    sent.push(recordPreviewAction(scoped, event));
+    for (const data of [sent, adapter.publicState(), adapter.publicState("paseo:test")]) {
+      assert.equal(JSON.stringify(data).includes("PRIVATE_SAMPLE"), false);
+    }
+  }
+  for (const state of [scoped, adapter.publicState()]) {
+    assert.equal(state.recentActions.length, 5);
+    assert.equal(state.recentActions[1].label, "输入（5 字符）");
+    assert.equal(state.lastAction.label, "按键 ctrl+c");
+  }
+});

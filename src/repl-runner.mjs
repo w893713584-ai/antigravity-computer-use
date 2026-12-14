@@ -214,6 +214,7 @@ export class StrictReplSessionManager {
     if (!s) {
       s = {
         sessionId: key,
+        coordinateSession: {},
         bindings: [],
         session: {},
         appHandles: new Map(),
@@ -232,6 +233,7 @@ export class StrictReplSessionManager {
   }
 
   #wipeSessionState(sessionState) {
+    sessionState.coordinateSession = {};
     sessionState.bindings = [];
     sessionState.session = {};
     sessionState.appHandles.clear();
@@ -447,6 +449,7 @@ export class StrictReplSessionManager {
         signal: runAbort.signal,
       });
       operation.isRepl = true;
+      operation.coordinateSession = session.coordinateSession;
     } catch (err) {
       signal?.removeEventListener("abort", onExternalAbort);
       if (session.activeAbortController === runAbort) session.activeAbortController = null;

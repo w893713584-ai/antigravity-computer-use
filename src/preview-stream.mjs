@@ -102,9 +102,18 @@ export class PreviewStreamManager {
 
   bumpCapabilityEpoch() {
     this.#capabilityEpoch += 1;
+    // Stream IDs are local to one helper. Detach on control disconnect before IDs can be reused.
+    for (const [key, target] of this.#targets) {
+      if (!this.#sameHelper(target)) void this.stopTargetStream(key, "helper_disconnected");
+    }
     for (const view of this.#views.values()) {
       view.fallbackSuppressKey = null;
     }
+  }
+
+  #sameHelper(target) {
+    return this.desktopHelperClient?.available !== false &&
+      target.helperGeneration === this.desktopHelperClient?.connectionGeneration;
   }
 
   resolveWindowGeneration(pid, processToken, windowId) {
@@ -668,6 +677,7 @@ export class PreviewStreamManager {
       }
       target = {
         targetKey: effectiveKey,
+        helperGeneration: this.desktopHelperClient.connectionGeneration,
         pid: latestGeom.pid,
         processToken: latestGeom.processToken,
         windowId: latestGeom.windowId,
@@ -699,9 +709,15 @@ export class PreviewStreamManager {
             geometryRev: geom.geometryRev,
           })
           .then((res) => {
+            if (!this.#sameHelper(target)) throw new Error("helper_disconnected");
             target.streamId = Number(res?.streamId || 0);
             if (!(target.streamId > 0)) {
               throw new Error("invalid_helper_stream_id");
+            }
+            if (this.#targets.get(effectiveKey) !== target) {
+              const adopted = [...this.#targets.values()].some((other) => other.streamId === target.streamId);
+              if (!adopted) void this.desktopHelperClient.stopStream?.(target.streamId).catch(() => {});
+              throw new Error("subscription_superseded");
             }
             return target;
           })
@@ -1164,6 +1180,8 @@ export class PreviewStreamManager {
       }
     }
     if (!target) return;
+    // A late native status can share the retried targetKey but not its stream ID.
+    if (target.streamId && Number(status.streamId) > 0 && Number(status.streamId) !== target.streamId) return;
     target.latestStatus = status;
 
     const st = String(status.state || "");
@@ -1280,7 +1298,7 @@ export class PreviewStreamManager {
       }
     }
     target.viewIds.clear();
-    if (target.streamId) {
+    if (target.streamId && this.#sameHelper(target)) {
       await this.desktopHelperClient?.stopStream?.(target.streamId).catch(() => {});
     }
     return true;

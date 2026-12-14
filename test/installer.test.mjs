@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  linkSync,
+  symlinkSync,
+  renameSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -664,4 +667,95 @@ test("P1-3: installCodexComputerUse syncs runtimeFingerprint and runDoctor detec
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }
+});
+
+async function makeManagedFixture(t) {
+  const { beginInstallInventory, removeManagedInstall } = await import("../scripts/installer-lib.mjs");
+  const work = mkdtempSync(path.join(tmpdir(), "cua-ownership-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const dir = path.join(work, "runtime");
+  const src = path.join(dir, "src");
+  const file = path.join(src, "sample.mjs");
+  const messages = [];
+  const stage = (sourceRoot = work) => {
+    const source = path.join(sourceRoot, "src");
+    mkdirSync(source, { recursive: true });
+    writeFileSync(path.join(source, "sample.mjs"), "managed");
+    const inventory = beginInstallInventory(dir, sourceRoot);
+    if (!inventory.inPlace) {
+      cpSync(source, src, {
+        recursive: true, force: true,
+        filter: (_from, dest) => { inventory.track(dest); return true; },
+      });
+    }
+    const generated = inventory.watchNewTree("native-runtime");
+    mkdirSync(path.join(dir, "native-runtime"), { recursive: true });
+    writeFileSync(path.join(dir, "native-runtime", "fixture"), "stub");
+    generated();
+    inventory.save();
+  };
+  return { work, dir, src, file, stage, messages, clean: () => removeManagedInstall(dir, (s) => messages.push(s)) };
+}
+
+test("R2-003 unknown and in-place roots are retained with an explanation", async (t) => {
+  const f = await makeManagedFixture(t);
+  mkdirSync(f.dir);
+  const userFile = path.join(f.dir, "notes");
+  writeFileSync(userFile, "keep");
+  f.clean();
+  assert.equal(readFileSync(userFile, "utf8"), "keep");
+  f.stage(f.dir);
+  f.clean();
+  assert.equal(readFileSync(userFile, "utf8"), "keep");
+  assert.equal(readFileSync(f.file, "utf8"), "managed");
+  assert.ok(f.messages.length >= 2);
+});
+
+test("R2-003 mixed tree preserves pre-existing, modified, shared and unrelated files", async (t) => {
+  const f = await makeManagedFixture(t);
+  mkdirSync(f.src, { recursive: true });
+  writeFileSync(f.file, "managed"); // pre-existing file with identical bytes
+  f.stage();
+  const notes = path.join(f.src, "notes");
+  writeFileSync(notes, "mine");
+  writeFileSync(path.join(f.dir, "native-runtime", "fixture"), "edited");
+  f.clean();
+  assert.equal(readFileSync(f.file, "utf8"), "managed");
+  assert.equal(readFileSync(notes, "utf8"), "mine");
+  assert.equal(readFileSync(path.join(f.dir, "native-runtime", "fixture"), "utf8"), "edited");
+  const g = await makeManagedFixture(t);
+  g.stage();
+  linkSync(g.file, path.join(g.work, "shared"));
+  g.clean();
+  assert.equal(existsSync(g.file), true);
+  assert.equal(existsSync(path.join(g.dir, "native-runtime")), false);
+});
+
+test("R2-003 never follows swapped directory symlinks or corrupt ownership records", async (t) => {
+  const f = await makeManagedFixture(t);
+  f.stage();
+  const moved = path.join(f.work, "external");
+  renameSync(f.src, moved);
+  symlinkSync(moved, f.src);
+  f.clean();
+  assert.equal(readFileSync(path.join(moved, "sample.mjs"), "utf8"), "managed");
+  const g = await makeManagedFixture(t);
+  g.stage();
+  writeFileSync(path.join(g.dir, ".codex-cua-managed.json"), "{broken");
+  g.clean();
+  assert.equal(existsSync(g.file), true);
+  assert.ok(g.messages.length);
+});
+
+test("R2-003 only a fully owned empty root can disappear, even after reinstall", async (t) => {
+  const f = await makeManagedFixture(t);
+  f.stage();
+  f.stage();
+  f.clean();
+  assert.equal(existsSync(f.dir), false);
+  const g = await makeManagedFixture(t);
+  mkdirSync(g.dir);
+  g.stage();
+  g.clean();
+  assert.deepEqual(readdirSync(g.dir), []);
 });

@@ -35,7 +35,7 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
   const miniBefore = makeTinyJpgBase64(0x11);
   const miniAfter = makeTinyJpgBase64(0x22);
 
-  let currentFront = { pid: 1111, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let currentFront = { pid: 1111, processToken: "1111:jy1", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   let activeWindow = "home";
   let currentWid = 4600;
   let focusSteals = 0;
@@ -75,7 +75,7 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
       }
       if (name === "click") {
         if (args.click_method === "sky_click") {
-          currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+          currentFront = { pid: process.pid, processToken: `${process.pid}:jy1`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
           if (activeWindow === "home") {
             activeWindow = "editor";
             currentWid = 4702;
@@ -102,7 +102,7 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
     },
     async restoreFrontmostApp(pid) {
       focusSteals += 1;
-      currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+      currentFront = { pid, processToken: `${pid}:jy1`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
       return true;
     },
     async getFocusedWindowInfo() {
@@ -128,7 +128,7 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
       },
       async restoreFrontmostApp(pid) {
         focusSteals += 1;
-        currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+        currentFront = { pid, processToken: `${pid}:jy1`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
         return true;
       },
       sweepDelaysMs: [],
@@ -197,7 +197,7 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
         },
         async restoreFrontmostApp(pid) {
           focusSteals += 1;
-          currentFront = { pid, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+          currentFront = { pid, processToken: `${pid}:jy1`, bundleId: "com.google.antigravity", displayName: "Antigravity" };
           return true;
         },
         sweepDelaysMs: [],
@@ -209,9 +209,9 @@ test("Home -> Editor transition reclaims focus without blacklisting sky_click on
         appDisplayName: "剪映专业版",
       }),
     });
-    currentFront = { pid: 1111, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+    currentFront = { pid: 1111, processToken: "1111:jy1", bundleId: "com.google.antigravity", displayName: "Antigravity" };
     const readScope = await cleanGuard.beginGuard("com.lemon.lvpro", { routeScope: cleanScope });
-    currentFront = { pid: process.pid, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+    currentFront = { pid: process.pid, processToken: `${process.pid}:jy1`, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
     const reclaimedOnReadBack = await readScope.enforce("read_back", { recordRoutePenalty: false });
     assert.equal(reclaimedOnReadBack, true, "read_back steal must still reclaim focus");
     assert.deepEqual(
@@ -1124,7 +1124,7 @@ test("BackgroundActionExecutor Same-Window Proof blocks cross-WID coordinate cli
 });
 
 test("FocusPolicyGuard keeps sky_key unblocked after set_value:sky_bypass, re-samples foreground on restore failure, and isolates read_back steals via observation phase", async () => {
-  let frontmost = { pid: 1111, bundleId: "com.google.antigravity", displayName: "Antigravity" };
+  let frontmost = { pid: 1111, processToken: "1111:tok", bundleId: "com.google.antigravity", displayName: "Antigravity" };
   const restoreCalls = [];
   let restoreResult = false;
   let onRestoreFailSwitch = null;
@@ -1166,9 +1166,9 @@ test("FocusPolicyGuard keeps sky_key unblocked after set_value:sky_bypass, re-sa
   const g1 = await guard.beginGuard("com.lemon.lvpro", { routeScope: scope });
   g1.finish("click:sky_click", { routeScope: scope });
   // Simulate target stealing focus, restore failing because user switched to Safari right then
-  frontmost = { pid: 7788, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+  frontmost = { pid: 7788, processToken: "7788:tok", bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
   onRestoreFailSwitch = () => {
-    frontmost = { pid: 2222, bundleId: "com.apple.Safari", displayName: "Safari" };
+    frontmost = { pid: 2222, processToken: "2222:tok", bundleId: "com.apple.Safari", displayName: "Safari" };
   };
   const g2 = await guard.beginGuard("com.lemon.lvpro", { routeScope: scope });
   assert.equal(g2.frontBefore.pid, 2222);
@@ -1177,13 +1177,13 @@ test("FocusPolicyGuard keeps sky_key unblocked after set_value:sky_bypass, re-sa
   const scopeObs = { pid: 7788, processToken: "7788:tok", windowId: 902 };
   restoreResult = true;
   onRestoreFailSwitch = null;
-  frontmost = { pid: 2222, bundleId: "com.apple.Safari", displayName: "Safari" };
+  frontmost = { pid: 2222, processToken: "2222:tok", bundleId: "com.apple.Safari", displayName: "Safari" };
   const g3 = await guard.beginGuard("com.lemon.lvpro", { routeScope: scopeObs });
   assert.equal(g3.frontBefore.pid, 2222);
 
   g3.finish("click:sky_click", { alreadyRecorded: false, routeScope: scopeObs });
   g3.enterObservationPhase();
-  frontmost = { pid: 7788, bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
+  frontmost = { pid: 7788, processToken: "7788:tok", bundleId: "com.lemon.lvpro", displayName: "剪映专业版" };
   // Wait long enough for the 20ms sweep timer to fire during slow read_back while in observation phase
   await new Promise((r) => setTimeout(r, 40));
   const reclaimedObs = await g3.enforceObservation(scopeObs);

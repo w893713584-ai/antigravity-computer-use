@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import net from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -39,7 +39,11 @@ export interface RuntimeDriftInfo {
   message: string | null;
 }
 
+const EXPECTED_IDENTITY_TTL_MS = 30_000;
 interface CachedRuntimeIdentity {
+  measuredAt: number;
+  bootId: string | undefined;
+  metadata: string;
   dir: string;
   version: string | null;
   fingerprint: string | null;
@@ -51,13 +55,33 @@ export function invalidateExpectedRuntimeIdentityCache(): void {
   cachedExpectedIdentity = null;
 }
 
-function getExpectedRuntimeIdentity(runtimeDir: string | null): CachedRuntimeIdentity | null {
+function getExpectedRuntimeIdentity(runtimeDir: string | null, bootId?: string): CachedRuntimeIdentity | null {
   const canon = canonicalizeDir(runtimeDir);
   if (!canon) return null;
-  if (cachedExpectedIdentity && cachedExpectedIdentity.dir === canon) {
+  // stat is cheap compared with hashing the whole runtime on every status poll.
+  // Keep a TTL even on filesystems that can retain stale/coarse timestamps.
+  const now = Date.now();
+  const metadata = ["package.json", ...RUNTIME_FINGERPRINT_FILES].map((file) => {
+    try {
+      const s = statSync(path.join(canon, file));
+      return [s.dev, s.ino, s.size, s.mtimeMs, s.ctimeMs].join(":");
+    } catch {
+      return "missing";
+    }
+  }).join("|");
+  if (
+    cachedExpectedIdentity?.dir === canon &&
+    cachedExpectedIdentity.bootId === bootId &&
+    cachedExpectedIdentity.metadata === metadata &&
+    now >= cachedExpectedIdentity.measuredAt &&
+    now - cachedExpectedIdentity.measuredAt < EXPECTED_IDENTITY_TTL_MS
+  ) {
     return cachedExpectedIdentity;
   }
   const next: CachedRuntimeIdentity = {
+    metadata,
+    measuredAt: now,
+    bootId,
     dir: canon,
     version: readPackageVersion(canon),
     fingerprint: computeRuntimeFingerprint(canon),
@@ -170,13 +194,24 @@ function hasRuntimeEntryFiles(dir: string): boolean {
   if (!dir) return false;
   const brokerEntry = path.join(dir, "src", "broker-sidecar.mjs");
   const mcpEntry = path.join(dir, "src", "mcp-server.mjs");
-  return existsSync(brokerEntry) && existsSync(mcpEntry);
+  try {
+    return statSync(brokerEntry).isFile() && statSync(mcpEntry).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function normalizeRuntimeDir(configuredDir: string): string {
+  const dir = configuredDir.trim();
+  if (!dir) return "";
+  return dir.startsWith("~/") ? path.join(process.env.HOME || homedir(), dir.slice(2)) : path.resolve(dir);
 }
 
 export function resolveRuntimeDir(configuredDir = ""): string | null {
+  const explicit = normalizeRuntimeDir(configuredDir);
+  if (explicit) return hasRuntimeEntryFiles(explicit) ? explicit : null;
   const currentHome = process.env.HOME || homedir();
   const candidates = [
-    configuredDir.trim(),
     path.join(currentHome, ".gemini", "codex-style-computer-use"),
     ...getPluginCandidateParentDirs(),
   ].filter(Boolean);
@@ -197,14 +232,12 @@ interface ResolvedRuntimeDirDetails {
 }
 
 function resolveRuntimeDirDetails(configuredDir = ""): ResolvedRuntimeDirDetails {
-  const trimmed = configuredDir.trim();
-  const configuredValid = trimmed ? hasRuntimeEntryFiles(trimmed) : false;
-  const configuredInvalid = Boolean(trimmed && !configuredValid);
-  const resolvedDir = configuredValid ? trimmed : resolveRuntimeDir("");
+  const explicit = normalizeRuntimeDir(configuredDir);
+  const resolvedDir = resolveRuntimeDir(explicit);
   return {
-    configuredDir: trimmed,
-    configuredCanon: trimmed ? canonicalizeDir(trimmed) : null,
-    configuredInvalid,
+    configuredDir: explicit,
+    configuredCanon: explicit ? canonicalizeDir(explicit) : null,
+    configuredInvalid: Boolean(explicit && !resolvedDir),
     resolvedDir,
   };
 }
@@ -322,7 +355,7 @@ function evaluateBrokerDrift(params: {
   }
 
   const targetDir = expectedCanon || brokerCanon;
-  const expectedIdentity = getExpectedRuntimeIdentity(targetDir);
+  const expectedIdentity = getExpectedRuntimeIdentity(targetDir, info.brokerBootId);
   if (
     typeof info.runtimeFingerprint !== "string" ||
     !info.runtimeFingerprint ||
@@ -450,18 +483,40 @@ export async function queryBrokerRpc<T = Record<string, unknown>>(
   });
 }
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit = {},
+async function fetchBrokerResponse<T>(
+  webPort: number,
+  uiToken: string,
+  urlPath: string,
+  init?: RequestInit,
   timeoutMs = 2500,
-): Promise<Response> {
+): Promise<{ ok: boolean; status: number; json: T | null } | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const deadline = performance.now() + timeoutMs;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Broker response timed out."));
+    }, timeoutMs);
+  });
   try {
-    return await fetch(url, {
+    const request = fetch(`http://127.0.0.1:${webPort}${urlPath}`, {
       ...init,
+      headers: {
+        ...(init?.headers || {}),
+        ...(uiToken ? { "X-Sidecar-Token": uiToken } : {}),
+      },
+      redirect: "error",
       signal: controller.signal,
     });
+    // One deadline for headers and the body, even if the reader ignores abort.
+    const res = await Promise.race([request, timeout]);
+    const json = await Promise.race([res.json().catch(() => null), timeout]);
+    // Synchronous JSON parsing can finish before an overdue timer gets to run.
+    if (performance.now() >= deadline) return null;
+    return { ok: res.ok, status: res.status, json: json as T | null };
+  } catch {
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -473,19 +528,8 @@ async function fetchBrokerJson<T>(
   urlPath: string,
   init?: RequestInit,
 ): Promise<T | null> {
-  try {
-    const res = await fetchWithTimeout(`http://127.0.0.1:${webPort}${urlPath}`, {
-      ...init,
-      headers: {
-        ...(init?.headers || {}),
-        ...(uiToken ? { "X-Sidecar-Token": uiToken } : {}),
-      },
-    });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  }
+  const res = await fetchBrokerResponse<T>(webPort, uiToken, urlPath, init);
+  return res?.ok ? res.json : null;
 }
 
 export async function getBrokerStatusSnapshot(options: {
@@ -543,7 +587,9 @@ export async function getBrokerStatusSnapshot(options: {
     });
 
     let scopeError: string | null = null;
-    if (!previewScope) {
+    if (runtimeDetails.configuredInvalid) {
+      scopeError = "Configured runtime directory is missing required runtime files.";
+    } else if (!previewScope) {
       scopeError = "Missing or invalid Paseo agent session scope; isolated live preview is disabled.";
     } else if (returnedScope !== previewScope) {
       scopeError = returnedScope
@@ -559,7 +605,7 @@ export async function getBrokerStatusSnapshot(options: {
             `/api/state?scope=${encodeURIComponent(previewScope)}`,
           )
         : Promise.resolve(null),
-      webPort > 0
+      webPort > 0 && !runtimeDetails.configuredInvalid
         ? fetchBrokerJson<Record<string, unknown>>(webPort, uiToken, "/api/permissions")
         : Promise.resolve(null),
     ]);
@@ -674,6 +720,14 @@ export async function startBrokerIfNeeded(options: {
     };
   }
 
+  const runtimeDetails = resolveRuntimeDirDetails(options.configuredRuntimeDir || "");
+  if (runtimeDetails.configuredInvalid) {
+    return {
+      ok: false,
+      liveViewUrl: null,
+      message: `Configured runtime directory (${runtimeDetails.configuredCanon || runtimeDetails.configuredDir}) is missing required runtime files.`,
+    };
+  }
   const existing = await getBrokerStatusSnapshot(options);
   if (existing.brokerRunning) {
     if (existing.liveViewUrl) {
@@ -701,14 +755,6 @@ export async function startBrokerIfNeeded(options: {
     };
   }
 
-  const runtimeDetails = resolveRuntimeDirDetails(options.configuredRuntimeDir || "");
-  if (runtimeDetails.configuredInvalid) {
-    return {
-      ok: false,
-      liveViewUrl: null,
-      message: `Configured runtime directory (${runtimeDetails.configuredCanon || runtimeDetails.configuredDir}) is missing required runtime files.`,
-    };
-  }
   const runtimeDir = runtimeDetails.resolvedDir;
   if (!runtimeDir) {
     return {
@@ -774,26 +820,43 @@ export async function toggleBrokerPause(paused: boolean, expectedPauseEpoch?: nu
     const body = paused
       ? { paused: true }
       : { paused: false, expectedPauseEpoch: expectedPauseEpoch ?? 0 };
-    const res = await fetchWithTimeout(`http://127.0.0.1:${webPort}/api/settings`, {
+    const res = await fetchBrokerResponse<{
+      paused?: unknown;
+      state?: { paused?: unknown };
+      error?: unknown;
+    }>(webPort, uiToken, "/api/settings", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(uiToken ? { "X-Sidecar-Token": uiToken } : {}),
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const json = (await res.json().catch(() => ({}))) as { paused?: boolean; error?: string };
-    if (!res.ok) {
+    const json = res?.json;
+    if (res && !res.ok) {
+      const observed = typeof json?.paused === "boolean" ? json.paused : json?.state?.paused;
       return {
         ok: false,
-        paused: Boolean(json.paused),
-        message: json.error || `Failed with HTTP ${res.status}`,
+        paused: typeof observed === "boolean" ? observed : !paused,
+        message: typeof json?.error === "string" && json.error
+          ? json.error
+          : `Failed with HTTP ${res.status}`,
+      };
+    }
+    if (typeof json?.paused !== "boolean" || json.paused !== paused) {
+      // The POST may already have taken effect. Read once; never replay it or
+      // treat a later observation as acknowledgement of this particular write.
+      const state = await fetchBrokerJson<{ paused?: unknown }>(webPort, uiToken, "/api/state");
+      const observed = state?.paused;
+      return {
+        ok: false,
+        paused: typeof observed === "boolean" ? observed : !paused,
+        message: typeof observed === "boolean"
+          ? `Pause change was not confirmed. Broker now reports ${observed ? "paused" : "running"}.`
+          : "Pause change was not confirmed. Current broker state is unknown. Refresh status.",
       };
     }
     return {
       ok: true,
-      paused: Boolean(json.paused),
-      message: json.paused ? "Paused background AI control." : "Resumed background AI control.",
+      paused,
+      message: paused ? "Paused background AI control." : "Resumed background AI control.",
     };
   } catch (err) {
     return {

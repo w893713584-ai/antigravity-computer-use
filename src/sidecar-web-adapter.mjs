@@ -20,6 +20,21 @@ const IDLE_STREAM_INTERVAL_MS = 420;   // ~2.4 fps when idle watching
 const ACTIVE_BOOST_WINDOW_MS = 4500;
 const MAX_FRAME_HISTORY = 8;
 
+// Sanitize before both history and SSE, including events from older action producers.
+export function recordPreviewAction(state, event) {
+  const { type, label } = event;
+  let safe = label;
+  if (type === "select_text") {
+    if (!/^选中文本（\d+ 字符）$/u.test(label)) safe = "选中文本";
+  } else if (type === "type_text" || (type === "key" && !/^按键 /u.test(label))) {
+    if (!/^输入（\d+ 字符）$/u.test(label)) safe = "输入";
+  }
+  const action = { ...event, label: safe };
+  state.lastAction = action;
+  state.recentActions = [action, ...state.recentActions].slice(0, 14);
+  return action;
+}
+
 /**
  * Deep Transport Adapter: SidecarWebAdapter
  *
@@ -319,7 +334,7 @@ export class SidecarWebAdapter {
   }) {
     this.state.actionSeq += 1;
     this.state.lastActivityAt = Date.now();
-    const evt = {
+    const evt = recordPreviewAction(this.state, {
       seq: this.state.actionSeq,
       type,
       label,
@@ -336,9 +351,7 @@ export class SidecarWebAdapter {
       ...(Number(windowId) > 0 ? { windowId: Number(windowId) } : {}),
       ...(this.state.targetKey ? { targetKey: this.state.targetKey } : {}),
       timestamp: this.state.lastActivityAt,
-    };
-    this.state.lastAction = evt;
-    this.state.recentActions = [evt, ...this.state.recentActions].slice(0, 14);
+    });
     if (globalBroadcast) {
       this.broadcastSse("action", evt);
       this.broadcastState();

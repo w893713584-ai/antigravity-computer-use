@@ -1462,3 +1462,104 @@ test("M1: UndoWatch mid-action sensor veto, unrelated typing isolation, and guar
     assert.equal(bridgeCalls, 0);
   }
 });
+
+test("R2-001 a later pause wins while resume drains without changing public epoch", async () => {
+  const c = new TakeoverController();
+  let settle;
+  const write = c.trackNativeWrite(null, new Promise((resolve) => { settle = resolve; }));
+  const { pauseEpoch } = c.requestPause({ intentId: "first" });
+  const old = c.resume({ expectedPauseEpoch: pauseEpoch });
+  c.requestPause({ reason: "emergency_hotkey", intentId: "later" });
+  settle();
+  await write;
+  assert.equal((await old).statusCode, 409);
+  assert.equal(c.paused, true);
+  assert.equal(c.pauseEpoch, pauseEpoch);
+  assert.equal(c.pauseReason, "emergency_hotkey");
+  assert.equal((await c.resume({ expectedPauseEpoch: pauseEpoch })).ok, true);
+});
+
+test("R2-001 verify wait rechecks pause, unknown lock and new writes; duplicate intents remain idempotent", async () => {
+  for (const change of ["new", "locked", "write", "duplicate"]) {
+    let verify;
+    const c = new TakeoverController({
+      onVerifyUnknownAgentCleared: () => new Promise((resolve) => { verify = resolve; }),
+    });
+    c.markWriteOutcomeUnknown("old");
+    c.requestPause({ intentId: "first" });
+    const old = c.resume();
+    c.clearWriteOutcomeUnknown("old");
+    if (change === "new") c.requestPause({ intentId: "again", reason: "emergency_hotkey" });
+    if (change === "locked") c.markWriteOutcomeUnknown("other");
+    if (change === "duplicate") c.requestPause({ intentId: "first" });
+    let drain;
+    const write = change === "write" && c.trackNativeWrite(null, new Promise((r) => { drain = r; }));
+    verify();
+    const result = await old;
+    assert.equal(result.ok, change === "duplicate", change);
+    assert.equal(c.paused, !result.ok);
+    drain?.();
+    await write;
+  }
+});
+
+test("R2-017 JXA launch generations agree with the Swift vectors; no seconds tolerance or ps fallback", async () => {
+  const box = {
+    ObjC: { import() {}, bindFunction() {} }, Ref: () => [null],
+    $: Object.assign((s) => s, {
+      NSBundle: { bundleWithPath: () => ({ load: false }) },
+      NSFileHandle: { fileHandleWithStandardInput: {}, fileHandleWithStandardOutput: {} },
+    }),
+  };
+  vm.runInNewContext(BRIDGE_JXA_SOURCE, box);
+  const stamps = [1700000000.123456, 1700000000.123457, 1700000000.0078125, 1700000000.9999998, null, NaN];
+  const tokens = stamps.map((ts) => box.getJxaProcessToken(701, {
+    isNil: () => false, processIdentifier: 701,
+    launchDate: { isNil: () => ts == null, timeIntervalSince1970: ts },
+  }));
+  assert.deepEqual(tokens, ["701:1700000000.123456", "701:1700000000.123457", "701:1700000000.007813", "701:1700000001.000000", null, null]);
+  assert.equal(box.tokMatchStr(tokens[0], tokens[1]), false);
+  assert.equal(box.sameProcessTokenLoose(tokens[0], tokens[1], 701), false);
+  assert.equal(box.sameProcessTokenLoose(tokens[0], tokens[0], 701), true);
+  assert.equal(box.sameProcessTokenLoose(tokens[0], tokens[0], 702), false);
+  assert.equal(box.sameProcessTokenLoose(null, null, 701), false);
+  assert.equal(box.handleRestoreFrontmost({ guarded: true, pid: 701, expectedFrontmostPid: 702 }).reason, "process_generation_unverified");
+  const { getProcessIdentity } = await import("../src/headless-engine.mjs");
+  const axBridge = { async getProcessInfo(pid) { return { alive: true, pid, processToken: null }; } };
+  assert.equal(await getProcessIdentity(701, { axBridge }), null);
+});
+
+test("R2-017 reused PID cannot trigger a target match; unknown generation cannot match by PID alone", () => {
+  const tc = new TakeoverController();
+  const op = tc.admit({ name: "click", isAi: true, isMutating: true });
+  const pid = 701;
+  const processToken = "701:1700000000.123456";
+  tc.setTarget(op, { pid, processToken });
+  const evt = { type: "app_activated", pid, sourceClass: "human", hasHumanSwitchGesture: true };
+  assert.equal(tc.evaluateSensorEvent(evt).trigger, false);
+  assert.equal(tc.evaluateSensorEvent({ ...evt, processToken: "701:1700000000.123457" }).trigger, false);
+  assert.equal(tc.evaluateSensorEvent({ ...evt, processToken }).trigger, true);
+  tc.setTarget(op, { pid, processToken, windowId: 45 });
+  assert.equal(tc.evaluateSensorEvent({ ...evt, focusedWindowId: 45 }).trigger, true, "confirmed window may veto automation, never authorize a write");
+  assert.equal(tc.evaluateSensorEvent({ ...evt, focusedWindowId: 46 }).trigger, false);
+  tc.clearOperation(op);
+});
+
+test("R2-017 UndoWatch never restores a reused target PID or a known missing launch date", async () => {
+  const expected = "701:1700000000.123456";
+  for (const [token, targetToken] of [["701:1700000000.123457", expected], [null, expected], [expected, null]]) {
+    let restores = 0;
+    const guard = new FocusPolicyGuard({
+      focusController: {
+        async getFrontmostApp() { return { pid: 701, processToken: token }; },
+        async restoreFrontmostApp() { restores++; return true; }, sweepDelaysMs: [],
+      },
+      resolveTargetInfo: () => ({ pid: 701, processToken: targetToken }),
+    });
+    try {
+      const scope = guard.createScope("test", { pid: 800, processToken: "800:1.000000" }, guard.epoch);
+      assert.equal(await scope.enforce("click:sky_click"), false);
+      assert.equal(restores, 0);
+    } finally { guard.close(); }
+  }
+});

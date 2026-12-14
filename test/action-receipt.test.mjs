@@ -661,3 +661,91 @@ test("P1-2 ActionReceipt stays query-only while buildActToolResult attaches sani
     assert.equal(payload.suggestedTool, undefined, `Must omit suggestedTool for ${JSON.stringify(blockedCase)}`);
   }
 });
+
+test("R2-012 successful and denied text actions expose length only; fake peer receives original text", async () => {
+  const text = "PLACEHOLDER_私密_1234567890";
+  for (const name of ["type_text", "select_text"]) {
+    for (const denied of [false, true]) {
+      const writes = [];
+      const executor = new BackgroundActionExecutor({
+        registry: new AppSnapshotRegistry(),
+        axBridge: { enabled: false },
+        focusPolicyGuard: { planKey: () => ["sky_key"] },
+        actionPeer: { async callTool(tool, args) {
+          writes.push([tool, args.text]);
+          return { isError: denied, fatal: denied, content: [] };
+        } },
+      });
+      const { actionEvent, result } = await executor.dispatch({
+        name, app: "com.example.Fixture", cleanArgs: { text },
+      });
+      assert.deepEqual(writes, [[name, text]]);
+      assert.equal(result.isError, denied);
+      assert.equal(JSON.stringify(actionEvent).includes("PLACEHOLDER"), false);
+      assert.equal(actionEvent.label, (name === "type_text" ? "输入" : "选中文本") + "（" + text.length + " 字符）");
+    }
+  }
+});
+
+test("R2-009: takeover during an ordinary post-read never rewrites or replays the delivered action", async () => {
+  const app = "com.example.Receipt";
+  const target = { bundleId: app, pid: process.pid, processToken: `${process.pid}:1.000001`, windowId: 101 };
+  const calls = [];
+  const peer = {
+    async callTool(name) {
+      calls.push(name);
+      if (name === "get_app_state") throw Object.assign(new Error("read paused"), { code: "PAUSED", deliveryState: "not_sent" });
+      assert.equal(name, "press_key");
+      return { isError: false, content: [{ type: "text", text: "ok" }] };
+    },
+  };
+  // No .start(), socket, helper or external process.
+  const broker = new ComputerUseBrokerServer({
+    socketPath: path.join(tmpdir(), "receipt-unused.sock"), infoPath: null,
+    actionPeer: peer, streamPeer: peer, axBridge: null, desktopHelperClient: null, launchHelperOnStart: false,
+    processIdentityFn: async () => ({ ...target, alive: true }),
+    runningAppIdentityFn: async () => ({ ...target, alive: true }),
+    focusController: { getFrontmostApp: async () => null, sweepDelaysMs: [] },
+    permissionsFn: async () => ({ accessibility: true, screenRecording: true }),
+  });
+  broker.state.permissions.accessibility = true;
+  broker.actionExecutor.postActionDelayMs = 0;
+  broker.registry.recordMeta(app, target, { fromActionPeer: true, includeAx: true, includeScreenshot: false, processToken: target.processToken });
+  const result = await broker.executeToolCall("press_key", { app, key: "space", key_method: "sky_key" });
+  assert.deepEqual(calls, ["press_key", "get_app_state"]);
+  const r = result.structuredContent;
+  validateActionReceipt(r);
+  assert.equal(r.dispatch, "sent");
+  assert.equal(r.effect, "unconfirmed");
+  assert.equal(r.route, "press_key:sky_key");
+  assert.deepEqual(r.target, target);
+  assert.equal(r.safeToRetry, false);
+  assert.equal(result.deliveryState, "sent");
+  assert.match(r.hint, /勿重发/);
+});
+
+test("R2-009: a returned cancellation is terminal for readback; no retries or inferred delivery change", async () => {
+  const executor = new BackgroundActionExecutor({ postActionDelayMs: 0 });
+  const target = { bundleId: "com.example.Receipt", pid: 701, processToken: "701:1.000001", windowId: 42 };
+  for (const failure of [{ reason: "CANCELLED" }, { structuredContent: { code: "PAUSED" } }]) {
+    let observed = 0;
+    let cleaned = 0;
+    const out = await executor.verifyAndFormatReadBack({
+      name: "click", cleanArgs: { x: 10, y: 20 },
+      result: { isError: false, content: [{ type: "text", text: "ok" }] },
+      actionRouteKey: "click:window_post", requestedRoute: "click:sky_click", dispatchTarget: target,
+      readBackStateFn: async () => { observed++; return { isError: true, deliveryState: "not_sent", ...failure }; },
+      checkAppRunningFn: async () => assert.fail("do not retry an interrupted observation"),
+      onAfterReadBackFn: () => { cleaned++; },
+    });
+    assert.equal(observed, 1);
+    assert.equal(cleaned, 1);
+    assert.equal(out.structuredContent.dispatch, "sent");
+    assert.equal(out.structuredContent.effect, "unconfirmed");
+    assert.deepEqual(out.structuredContent.target, target);
+    assert.equal(out.structuredContent.route, "click:window_post");
+    assert.equal(out.structuredContent.requestedRoute, "click:sky_click");
+    assert.equal(out.structuredContent.code, failure.reason || failure.structuredContent.code);
+    assert.equal(out.structuredContent.safeToRetry, false);
+  }
+});

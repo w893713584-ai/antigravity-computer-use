@@ -56,21 +56,20 @@ struct FrontmostInfo: Codable {
 }
 
 enum WindowInventory {
+  // Match JXA's NSRunningApplication.launchDate.toFixed(6). Never promote
+  // whole-second ps data or a different clock/source to a generation token.
+  static func processToken(pid: Int32, launchSeconds: Double?) -> String? {
+    guard pid > 0, let ts = launchSeconds, ts.isFinite, ts > 0, ts < 1e12 else { return nil }
+    // Round only the fractional part, not epoch * 1e6 (Double loses low bits).
+    let seconds = Int64(ts)
+    let micros = Int64(((ts - Double(seconds)) * 1_000_000).rounded())
+    let fraction = String(1_000_000 + micros % 1_000_000).dropFirst()
+    return "\(pid):\(seconds + micros / 1_000_000).\(fraction)"
+  }
+
   static func processToken(for pid: Int32) -> String? {
-    guard pid > 0 else { return nil }
-    var info = proc_bsdinfo()
-    let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
-    let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
-    if ret == size {
-      let sec = info.pbi_start_tvsec
-      if sec > 0 {
-        return "\(pid):\(sec).000000"
-      }
-    }
-    if let app = NSRunningApplication(processIdentifier: pid), let launch = app.launchDate {
-      return "\(pid):\(Int64(launch.timeIntervalSince1970)).000000"
-    }
-    return nil
+    guard pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
+    return processToken(pid: pid, launchSeconds: app.launchDate?.timeIntervalSince1970)
   }
 
   static func rawOnScreenWindows() -> [[String: Any]]? {

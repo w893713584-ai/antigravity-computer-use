@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -189,6 +190,107 @@ test("server/broker.ts enforces scoped preview fail-closed checks and prevents d
     globalThis.fetch = originalFetch;
     fakeSockListeners.clear();
   }
+});
+
+test("toggleBrokerPause requires a timely, explicit acknowledgement and never replays writes", async (t) => {
+  const info = { webPort: 61111, uiToken: "test-only-token" };
+  const { toggleBrokerPause } = loadTsModule("server/broker.ts", {
+    "@getpaseo/plugin/server": {},
+    "node:child_process": {},
+    "node:net": {
+      createConnection() {
+        const socket = new EventEmitter();
+        socket.setEncoding = socket.destroy = () => {};
+        socket.write = (raw) => {
+          const { id, method } = JSON.parse(raw);
+          assert.equal(method, "sidecar/info");
+          socket.emit("data", JSON.stringify({ jsonrpc: "2.0", id, result: info }) + "\n");
+        };
+        queueMicrotask(() => socket.emit("connect"));
+        return socket;
+      },
+    },
+  });
+
+  function mockHttp(t, ...responses) {
+    const calls = [];
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      calls.push({ path: new URL(url).pathname, method: init.method ?? "GET", ...init });
+      return responses.shift();
+    });
+    return calls;
+  }
+
+  for (const [label, body, requested, observed] of [
+    ["non-JSON", "not JSON", false, true],
+    ["missing paused", "{}", false, false],
+    ["string paused", '{"paused":"false"}', true, false],
+    ["opposite paused", '{"paused":true}', false, false],
+  ]) {
+    await t.test(label, async (t) => {
+      const calls = mockHttp(t, new Response(body), Response.json({ paused: observed }));
+      const result = await toggleBrokerPause(requested, 7);
+      assert.equal(result.ok, false);
+      assert.equal(result.paused, observed);
+      assert.match(result.message, /not confirmed|unconfirmed|unknown/i);
+      assert.deepEqual(calls.map(({ method, path }) => [method, path]), [
+        ["POST", "/api/settings"],
+        ["GET", "/api/state"],
+      ]);
+      assert.equal(calls[1].body, undefined);
+      for (const call of calls) assert.equal(call.headers["X-Sidecar-Token"], info.uiToken);
+    });
+  }
+
+  await t.test("stalled write and status bodies both time out even if json ignores abort", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const stalled = { ok: true, status: 200, json: () => new Promise(() => {}) };
+    const calls = mockHttp(t, stalled, stalled);
+    const pending = toggleBrokerPause(false, 7);
+    for (let i = 0; i < 2; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(calls.length, i + 1);
+      t.mock.timers.tick(2499);
+      assert.equal(calls[i].signal.aborted, false);
+      t.mock.timers.tick(1);
+      assert.equal(calls[i].signal.aborted, true);
+    }
+    const result = await pending;
+    assert.equal(result.ok, false);
+    assert.equal(typeof result.paused, "boolean");
+    assert.match(result.message, /unknown/i);
+    assert.deepEqual(calls.map((call) => call.method), ["POST", "GET"]);
+  });
+
+  await t.test("JSON finishing past the deadline before the timer runs cannot confirm success", async (t) => {
+    let now = 0;
+    t.mock.method(performance, "now", () => now);
+    const late = { ok: true, status: 200, async json() { now += 2501; return { paused: true }; } };
+    const calls = mockHttp(t, late, Response.json({ paused: false }));
+    const result = await toggleBrokerPause(true);
+    assert.equal(result.ok, false);
+    assert.equal(result.paused, false);
+    assert.deepEqual(calls.map((call) => call.method), ["POST", "GET"]);
+  });
+
+  await t.test("matching pause and resume keep the epoch contract without a recheck", async (t) => {
+    const calls = mockHttp(t, Response.json({ paused: true }), Response.json({ paused: false }));
+    const pause = await toggleBrokerPause(true, 6);
+    const resume = await toggleBrokerPause(false, 7);
+    assert.deepEqual([pause.ok, pause.paused, resume.ok, resume.paused], [true, true, true, false]);
+    assert.deepEqual(calls.map((call) => JSON.parse(call.body)), [
+      { paused: true },
+      { paused: false, expectedPauseEpoch: 7 },
+    ]);
+  });
+
+  await t.test("stale epoch rejection is not retried or turned into a successful resume", async (t) => {
+    const conflict = Response.json({ error: "stale epoch", state: { paused: true } }, { status: 409 });
+    const calls = mockHttp(t, conflict);
+    const result = await toggleBrokerPause(false, 6);
+    assert.deepEqual(result, { ok: false, paused: true, message: "stale epoch" });
+    assert.equal(calls.length, 1);
+  });
 });
 
 test("index.server.ts injects AGY_CUA_PREVIEW_SCOPE only for valid agentId", async () => {
@@ -514,7 +616,7 @@ test("client/web.ts validates postMessage origin/source/generation, avoids 4s re
   }
 });
 
-test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child processes, validates contracts, and renders 1-line drift notice only on anomaly", async () => {
+test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child processes, validates contracts, and renders 1-line drift notice only on anomaly", async (t) => {
   const work = mkdtempSync(path.join(tmpdir(), "paseo-p13-"));
   const fakeHome = path.join(work, "home");
   const rtDir = path.join(work, "runtime");
@@ -677,6 +779,8 @@ test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child 
     assert.ok(expectedFp);
     readPaths.length = 0;
 
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
     // 1. Symlinked configuredRuntimeDir + matching identity -> OK, schema parses, zero child processes
     //    and zero repeated core source reads across consecutive 4s polls
     rpcInfoOverride = { runtimeDir: linkRtDir, runtimeFingerprint: expectedFp };
@@ -719,7 +823,7 @@ test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child 
 
     // 3. Stale broker fingerprint vs cached expected identity (or refreshed after runtime dir switch) -> BROKER_RESTART_REQUIRED
     writeFileSync(path.join(rtDir, "src", "constants.mjs"), "// modified on disk\n");
-    brokerMod.invalidateExpectedRuntimeIdentityCache();
+    now += 4_000; // R2-030: an in-place upgrade, no explicit cache clear.
     rpcInfoOverride = { runtimeDir: rtDir, runtimeFingerprint: expectedFp };
     const restartSnap = await brokerMod.getBrokerStatusSnapshot({
       agentId: "a1",
@@ -727,6 +831,25 @@ test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child 
     });
     assert.equal(restartSnap.drift.code, "BROKER_RESTART_REQUIRED");
     contractsMod.cuaStatusRpc.output.parse(restartSnap);
+
+    await t.test("R2-030 external restart recovers; unchanged metadata expires on bounded TTL", async () => {
+      const poll = () => brokerMod.getBrokerStatusSnapshot({ agentId: "a1", configuredRuntimeDir: rtDir });
+      rpcInfoOverride = {
+        runtimeDir: rtDir, brokerBootId: "external-restart",
+        runtimeFingerprint: brokerMod.computeRuntimeFingerprint(rtDir),
+      };
+      const beforeBoot = readPaths.length;
+      assert.equal((await poll()).drift.code, "OK");
+      assert.ok(readPaths.length > beforeBoot);
+      const beforeTtl = readPaths.length;
+      now += 4_000;
+      assert.equal((await poll()).drift.code, "OK");
+      assert.equal(readPaths.length, beforeTtl);
+      now += 30_000;
+      assert.equal((await poll()).drift.code, "OK");
+      assert.ok(readPaths.length > beforeTtl);
+      assert.equal(spawnCalls.length, 0);
+    });
 
     // 4. Null fingerprint -> UNKNOWN
     rpcInfoOverride = { runtimeDir: rtDir, runtimeFingerprint: null };
@@ -806,6 +929,8 @@ test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child 
     });
     assert.equal(invalidCfgSnap.drift.code, "RUNTIME_DIR_MISMATCH");
     assert.ok(invalidCfgSnap.drift.message);
+    assert.equal(invalidCfgSnap.runtimeFound, false);
+    assert.equal(invalidCfgSnap.liveViewUrl, null);
     contractsMod.cuaStatusRpc.output.parse(invalidCfgSnap);
 
     // 6b. RPC timeout -> UNKNOWN and startBrokerIfNeeded MUST NOT spawn duplicate broker
@@ -961,5 +1086,50 @@ test("P1-3 Paseo drift detection: compares runtimeDir/fingerprint without child 
     process.env.HOME = prevHome;
     globalThis.fetch = prevFetch;
     rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("R2-015 explicit runtime is authoritative for hook and manual start; only blank allows discovery", async (t) => {
+  const prevHome = process.env.HOME;
+  const home = mkdtempSync(path.join(tmpdir(), "paseo-runtime-"));
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    rmSync(home, { recursive: true, force: true });
+  });
+  process.env.HOME = home;
+  const fallback = path.join(home, ".gemini", "codex-style-computer-use");
+  const explicit = path.join(home, "custom");
+  for (const dir of [fallback, explicit]) {
+    mkdirSync(path.join(dir, "src"), { recursive: true });
+    for (const entry of ["mcp-server.mjs", "broker-sidecar.mjs"]) {
+      writeFileSync(path.join(dir, "src", entry), "// fixture");
+    }
+  }
+  let runtimeDir = "~/missing";
+  let hook;
+  let probes = 0;
+  const mocks = {
+    "@getpaseo/plugin/server": {},
+    "node:child_process": { spawn: () => assert.fail("must not spawn") },
+    "node:net": { createConnection() { probes++; throw new Error("unexpected probe"); } },
+  };
+  const broker = loadTsModule("server/broker.ts", mocks);
+  loadTsModule("index.server.ts", mocks).default({
+    handle() {},
+    registerSettings: () => ({ read: async () => ({
+      status: "ready", values: { autoInjectMcp: true, enabledProviders: "codex", mcpServerPrefix: "test", runtimeDir },
+    }) }),
+    addHook(name, fn) { hook = fn; return () => {}; },
+  });
+  const request = { purpose: "interactive", provider: "codex", agentId: "test", mcpServers: {} };
+  assert.equal(await hook({ request }), undefined);
+  assert.equal(broker.resolveRuntimeDir(runtimeDir), null);
+  assert.equal((await broker.startBrokerIfNeeded({ agentId: "test", configuredRuntimeDir: runtimeDir })).ok, false);
+  assert.equal(probes, 0);
+  for (const [configured, expected] of [["  ~/custom  ", explicit], [explicit, explicit], [" ", fallback]]) {
+    runtimeDir = configured;
+    assert.equal(broker.resolveRuntimeDir(configured), expected);
+    assert.equal((await hook({ request })).mcpServers.test.args[0], path.join(expected, "src", "mcp-server.mjs"));
   }
 });

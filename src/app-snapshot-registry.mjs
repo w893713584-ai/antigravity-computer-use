@@ -606,6 +606,8 @@ function normalizeMetaKey(appQuery) {
  */
 export class AppSnapshotRegistry {
   #cache = new Map();
+  #coordinateFrames = new WeakMap();
+  #screenshotGeneration = 0;
   #ledger;
   #axBridge;
   #processIdentityFn;
@@ -669,6 +671,45 @@ export class AppSnapshotRegistry {
         (activeState.bundleId && k === normalizeMetaKey(activeState.bundleId)) ||
         (activeState.appDisplayName && k === normalizeMetaKey(activeState.appDisplayName))
     );
+  }
+
+  // Private connection/REPL identity first; a preview selector alone cannot
+  // transfer authority. Keep only a small proof, not images or whole AX trees.
+  bindCoordinateFrame(session, view, meta) {
+    let views = this.#coordinateFrames.get(session);
+    if (!views) {
+      if (!meta) return;
+      views = new WeakMap();
+      this.#coordinateFrames.set(session, views);
+    }
+    views.delete(view);
+    const shot = meta?.actionScreenshotMeta;
+    if (!shot?.generation || !shot.windowIdProven || !shot.processToken ||
+        !meta.snapshotId || meta.snapshotId !== view.activeSnapshotId) return;
+    views.set(view, { snapshotId: meta.snapshotId, shot: { ...shot } });
+  }
+
+  coordinateFrame(session, view, app, { peerId, windowId, snapshotId } = {}) {
+    const owned = this.#coordinateFrames.get(session)?.get(view);
+    if (!owned || owned.snapshotId !== view.activeSnapshotId ||
+        (snapshotId && snapshotId !== owned.snapshotId) || !this.isSameApp(app, view)) return null;
+    const { shot } = owned;
+    const meta = this.getMeta(app);
+    const snapshot = this.#ledger.getSnapshot(owned.snapshotId);
+    if (!snapshot || snapshot.stale || snapshot.supersededBy || !meta?.actionHasScreenshot ||
+        meta.snapshotId !== owned.snapshotId || meta.actionScreenshotMeta?.generation !== shot.generation ||
+        meta.actionScreenshotMeta.windowId !== shot.windowId || meta.actionScreenshotMeta.pid !== shot.pid ||
+        meta.actionScreenshotMeta.processToken !== shot.processToken ||
+        meta.actionScreenshotMeta.peerInstanceId !== shot.peerInstanceId ||
+        shot.peerInstanceId !== (peerId || null) || !shot.pid || !shot.windowId ||
+        snapshot.pid !== shot.pid || meta.pid !== shot.pid || view.pid !== shot.pid ||
+        snapshot.processToken !== shot.processToken || meta.processToken !== shot.processToken ||
+        snapshot.windowId !== shot.windowId || meta.windowId !== shot.windowId ||
+        // Unpinned preview geometry can lag a newly delivered AI screenshot.
+        [windowId, view.pinnedWindowId].some(id => Number(id) > 0 && Number(id) !== shot.windowId)) {
+      return null;
+    }
+    return { meta, snapshot, shot };
   }
 
   recordMeta(
@@ -793,11 +834,7 @@ export class AppSnapshotRegistry {
     const bundleId = meta.bundleId || prev.bundleId || null;
     const pid = meta.pid || prev.pid || null;
     const windowId =
-      parsedWinId !== null
-        ? parsedWinId
-        : identityChanged
-          ? null
-          : prev.windowId || null;
+      nextTinyOverride?.wid || parsedWinId || (identityChanged ? null : prev.windowId || null);
     const windowTitle = meta.windowTitle || (identityChanged ? null : prev.windowTitle || null);
     const appDisplayName = meta.appDisplayName || prev.appDisplayName || null;
     const explicitWinBounds = normalizeElementBounds(meta.windowBounds);
@@ -807,7 +844,12 @@ export class AppSnapshotRegistry {
       explicitWinBounds ||
       (identityChanged ? null : prev.windowBounds || null);
 
-    if (fromActionPeer && includeAx) {
+    if (fromActionPeer && !includeAx) {
+      this.#ledger.markAppStale(bundleId || appQuery, "ax_cache_invalidated");
+      snapshotId = null;
+    }
+    // A screenshot-only action read also needs a new ID, with no AX indexes.
+    if (fromActionPeer && (includeAx || (includeScreenshot && actionDims))) {
       if (identityChanged) {
         this.#ledger.markAppStale(bundleId || appQuery, pidChanged || processChanged ? "process_restarted" : "window_changed");
       }
@@ -831,8 +873,6 @@ export class AppSnapshotRegistry {
         }
         this.#onSnapshotIssued?.(snap);
       }
-    } else if (fromActionPeer && !includeAx) {
-      this.#ledger.markAppStale(bundleId || appQuery, "ax_cache_invalidated");
     }
 
     let nextActionScreenshotMeta =
@@ -851,6 +891,7 @@ export class AppSnapshotRegistry {
         meta.singleWindowProven || (nextTinyOverride?.wid > 0 && windowCount === 1)
       );
       nextActionScreenshotMeta = {
+        generation: ++this.#screenshotGeneration,
         pid: pid || null,
         processToken: nextProcessToken || null,
         windowId: windowId || nextTinyOverride?.wid || null,

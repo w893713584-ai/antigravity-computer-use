@@ -24,6 +24,7 @@ const HEARTBEAT_TIMEOUT_MS = 450;
 const MAX_MISSED_HEARTBEATS = 3;
 const CONNECT_HANDSHAKE_TIMEOUT_MS = 4000;
 const MAX_CONTROL_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_PENDING_STREAM_STARTS = 32;
 
 /**
  * Broker-side UDS supervisor & NDJSON control client for `CUADesktopHelper.app`.
@@ -48,6 +49,8 @@ export class DesktopHelperClient {
   #closed = false;
   #nextReqId = 1;
   #pending = new Map();
+  #streamStarts = new Map(); // request ID -> connection generation; survives the caller timeout
+  #activeStreamIds = new Set();
   #heartbeatTimer = null;
   #missedHeartbeats = 0;
   #restartTimer = null;
@@ -257,7 +260,9 @@ export class DesktopHelperClient {
         this.#conn = sock;
         this.#buffer = "";
         sock.setEncoding("utf8");
-        sock.on("data", (chunk) => this.#onData(chunk, finish));
+        sock.on("data", (chunk) => {
+          if (this.#conn === sock) this.#onData(chunk, finish);
+        });
         sock.on("error", () => {
           if (this.#conn === sock) {
             this.#onSocketClosed("helper_socket_error");
@@ -371,9 +376,24 @@ export class DesktopHelperClient {
     }
 
     if (msg.type === "reply" && msg.id !== undefined && msg.id !== null) {
-      const entry = this.#pending.get(String(msg.id));
-      if (!entry) return;
-      this.#pending.delete(String(msg.id));
+      const id = String(msg.id);
+      const entry = this.#pending.get(id);
+      const streamId = msg.ok === true ? msg.result?.streamId : null;
+      const validStream = Number.isInteger(streamId) && streamId > 0 && streamId <= 0xffffffff;
+      const generation = this.#streamStarts.get(id);
+      this.#streamStarts.delete(id);
+      if (!entry) {
+        if (generation !== this.#connGeneration || !validStream) return;
+        // A retry in the same control batch may already have adopted this stream.
+        setImmediate(() => {
+          if (this.available && generation === this.#connGeneration && !this.#activeStreamIds.has(streamId)) {
+            void this.stopStream(streamId);
+          }
+        });
+        return;
+      }
+      if (generation === this.#connGeneration && validStream) this.#activeStreamIds.add(streamId);
+      this.#pending.delete(id);
       if (entry.timer) clearTimeout(entry.timer);
       if (msg.ok) {
         entry.resolve(msg.result || {});
@@ -514,6 +534,9 @@ export class DesktopHelperClient {
       entry.reject(new Error(reason));
     }
     this.#pending.clear();
+    this.#streamStarts.clear();
+    this.#activeStreamIds.clear();
+    this.#closeVideoConn();
     this.onSecurityPromptState?.(null, this.#connGeneration);
     if (wasAvailable) {
       this.onCapabilitiesChanged?.({
@@ -582,11 +605,16 @@ export class DesktopHelperClient {
       throw new Error(`DesktopHelper unavailable (${this.#unavailableReason})`);
     }
     const id = this.#nextReqId++;
+    if (op === "start") {
+      // Fall back to JPEG rather than lose the owner of a still-pending native start.
+      if (this.#streamStarts.size >= MAX_PENDING_STREAM_STARTS) throw new Error("too_many_pending_starts");
+      this.#streamStarts.set(String(id), this.#connGeneration);
+    }
     return new Promise((resolve, reject) => {
       const timer =
         timeoutMs > 0
           ? setTimeout(() => {
-              this.#pending.delete(String(id));
+              if (!this.#pending.delete(String(id))) return;
               reject(new Error(`DesktopHelper op ${op} timed out after ${timeoutMs}ms`));
             }, timeoutMs)
           : null;
@@ -597,6 +625,7 @@ export class DesktopHelperClient {
       } catch (err) {
         if (timer) clearTimeout(timer);
         this.#pending.delete(String(id));
+        this.#streamStarts.delete(String(id));
         reject(err);
       }
     });
@@ -686,6 +715,7 @@ export class DesktopHelperClient {
 
   async stopStream(streamId) {
     if (!this.available || !(Number(streamId) > 0)) return false;
+    this.#activeStreamIds.delete(Number(streamId));
     try {
       const res = await this.request("stop", { streamId: Number(streamId) }, 1500);
       return Boolean(res?.stopped);

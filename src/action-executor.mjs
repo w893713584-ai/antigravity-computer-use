@@ -33,7 +33,7 @@ import {
   createSecurityPromptError,
   hasActiveSecurityPromptChannel,
 } from "./security-prompt-guard.mjs";
-import { TakeoverAbortedError } from "./takeover-controller.mjs";
+import { isTakeoverAbortedError, TakeoverAbortedError } from "./takeover-controller.mjs";
 import {
   buildStaleRefToolResult,
   computeFrameDigest,
@@ -592,6 +592,7 @@ export class BackgroundActionExecutor {
 
   #beforeWrite(operation, isRead = false) {
     this.takeoverController?.assertMayDispatch(operation, { isRead });
+    if (!isRead) operation?.assertCurrentFrame?.();
   }
 
   #resolveRouteScope(meta, opts = {}) {
@@ -1817,6 +1818,7 @@ export class BackgroundActionExecutor {
   }
 
   async dispatch({
+    boundFrame = null,
     name,
     app,
     cleanArgs,
@@ -1837,11 +1839,12 @@ export class BackgroundActionExecutor {
     let directDeliveryVerified = false;
     let actionEvent = null;
 
-    const allowAutoRefresh = !parsedRef?.snapshotId;
-    const preMeta = app ? this.registry.getMeta(app) : null;
+    const allowAutoRefresh = !boundFrame && !parsedRef?.snapshotId;
+    const preMeta = boundFrame?.meta || (app ? this.registry.getMeta(app) : null);
     const aliases = app ? this.registry.aliasesFor(app, preMeta) : [];
     const preAppKey = preMeta?.bundleId || app || "";
     const preSnapshot =
+      boundFrame?.snapshot ||
       validatedSnapshot ||
       (parsedRef?.snapshotId ? this.registry.ledger.getSnapshot(parsedRef.snapshotId) : null) ||
       this.registry.getLatestSnapshot(preAppKey);
@@ -2532,7 +2535,7 @@ export class BackgroundActionExecutor {
       result = lastRes;
       const preview =
         name === "type_text"
-          ? `输入「${String(cleanArgs.text || "").slice(0, 24)}${String(cleanArgs.text || "").length > 24 ? "…" : ""}」`
+          ? `输入（${String(cleanArgs.text || "").length} 字符）`
           : `按键 ${cleanArgs.key}`;
       const meta = this.registry.getMeta(app);
       actionEvent = {
@@ -2903,7 +2906,7 @@ export class BackgroundActionExecutor {
         scroll: `滚动 ${cleanArgs.direction} (${cleanArgs.pages ?? 1} 页)`,
         drag: `拖拽 → ${dragTargetText}`,
         set_value: `填写 ${this.registry.describeElement(app, cleanArgs.element_index)}`,
-        select_text: `选中文本「${String(cleanArgs.text || "").slice(0, 18)}」`,
+        select_text: `选中文本（${String(cleanArgs.text || "").length} 字符）`,
         perform_secondary_action: `动作 ${cleanArgs.action} · ${this.registry.describeElement(app, cleanArgs.element_index)}`,
       };
       const resolvedWinPt = this.registry.resolveActionWindowPoint(
@@ -2926,7 +2929,8 @@ export class BackgroundActionExecutor {
       };
     }
 
-    const metaNow = app ? this.registry.getMeta(app) : null;
+    // The receipt describes the AI's dispatched target, not a later cache update.
+    const metaNow = eventSource === "ai" ? preMeta : app ? this.registry.getMeta(app) : null;
     const dispatchTarget = Object.freeze({
       bundleId: metaNow?.bundleId || preMeta?.bundleId || preSnapshot?.bundleId || null,
       pid:
@@ -3048,6 +3052,26 @@ export class BackgroundActionExecutor {
     };
   }
 
+  // Only after dispatch has succeeded. An observation's not_sent refers to that
+  // read, never to the prior write. Keep the target captured at delivery time.
+  interruptedReadBack({ result, actionRouteKey, requestedRoute, dispatchTarget }, err) {
+    const receipt = buildActionReceipt({
+      dispatch: "sent", effect: "unconfirmed", code: err.code,
+      route: actionRouteKey, requestedRoute, deliveryScope: result?.deliveryScope,
+      target: dispatchTarget,
+    });
+    return {
+      result: attachDeliveryReceipt({
+        isError: true, fatal: true, reason: err.code, deliveryState: "sent",
+        content: [{ type: "text", text: `[${err.code}] ${receipt.hint}` }],
+      }, receipt),
+      verified: false, actionRouteKey, requestedRoute,
+      deliveryStatus: toLegacyDeliveryStatus(receipt),
+      deliveryReceipt: toLegacyDeliveryReceipt(receipt),
+      structuredContent: receipt,
+    };
+  }
+
   async verifyAndFormatReadBack({
     name,
     cleanArgs,
@@ -3078,6 +3102,15 @@ export class BackgroundActionExecutor {
       this.actionMetrics?.recordPostActionWait(nowMonotonicMs() - tPostWait0);
     }
 
+    const readOnce = async () => {
+      const response = await readBackStateFn();
+      if (response?.isError) {
+        const code = [response.code, response.reason, response.structuredContent?.code]
+          .find(value => isTakeoverAbortedError({ code: value }));
+        if (code) throw new TakeoverAbortedError("Post-action read interrupted", { code });
+      }
+      return response;
+    };
     let readBack = null;
     let windowObs = null;
     try {
@@ -3087,7 +3120,7 @@ export class BackgroundActionExecutor {
 
       const tRead0 = nowMonotonicMs();
       try {
-        readBack = await readBackStateFn();
+        readBack = await readOnce();
       } finally {
         this.actionMetrics?.recordReadbackFirst(nowMonotonicMs() - tRead0);
       }
@@ -3102,7 +3135,7 @@ export class BackgroundActionExecutor {
           }
           const tRetryRead0 = nowMonotonicMs();
           try {
-            readBack = await readBackStateFn();
+            readBack = await readOnce();
           } finally {
             const nowDone = nowMonotonicMs();
             this.actionMetrics?.recordReadbackRetryRead(nowDone - tRetryRead0);
@@ -3133,12 +3166,18 @@ export class BackgroundActionExecutor {
         dispatchTarget?.windowId > 0 &&
         typeof readWindowObservationFn === "function"
       ) {
-        windowObs = await readWindowObservationFn(dispatchTarget).catch(() => null);
+        windowObs = await readWindowObservationFn(dispatchTarget).catch((err) => {
+          if (isTakeoverAbortedError(err)) throw err;
+          return null;
+        });
       }
 
       if (typeof onReclaimFocusFn === "function") {
         await onReclaimFocusFn();
       }
+    } catch (err) {
+      if (!isTakeoverAbortedError(err)) throw err;
+      return this.interruptedReadBack({ result, actionRouteKey, requestedRoute, dispatchTarget }, err);
     } finally {
       if (typeof onAfterReadBackFn === "function") {
         await onAfterReadBackFn();

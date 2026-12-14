@@ -124,6 +124,9 @@ export function deriveSafeHintAndNextCall({
           : "无法完整核验系统安全弹窗状态，已保守阻断自动输入；请确认桌面状态后由用户处理。";
     } else if (dispatch === "not_sent") {
       hint = "动作未发送到目标窗口；请先刷新状态或修正目标后重试。";
+    } else if (dispatch === "sent" && effect === "unconfirmed" &&
+               (code === "PAUSED" || code === "CANCELLED" || code === "WRITE_LOCKED_UNKNOWN_AGENT")) {
+      hint = "动作已发送，回读中断，效果未确认。请只读核对原窗口，勿重发原动作。";
     } else if (effect === "unconfirmed") {
       hint = target
         ? `动作已发送，未证实效果；可只读检查窗口 ${target.windowId}。`

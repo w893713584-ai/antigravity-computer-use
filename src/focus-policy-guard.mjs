@@ -17,7 +17,8 @@ function normalizeAppIdentityToken(value) {
 export function matchesTargetIdentity(frontApp, targetInfo = {}) {
   if (!frontApp || !Number.isInteger(frontApp.pid) || frontApp.pid <= 0) return false;
   if (Number.isInteger(targetInfo.pid) && targetInfo.pid > 0 && frontApp.pid === targetInfo.pid) {
-    return true;
+    // Never let a matching alias override a conflicting generation.
+    return !(frontApp.processToken && targetInfo.processToken && frontApp.processToken !== targetInfo.processToken);
   }
   const frontBid = typeof frontApp.bundleId === "string" ? frontApp.bundleId.trim().toLowerCase() : "";
   const targetBid = typeof targetInfo.bundleId === "string" ? targetInfo.bundleId.trim().toLowerCase() : "";
@@ -511,6 +512,12 @@ export class FocusPolicyGuard {
       this.#markWatchExpired(watch);
       return false;
     }
+    const expectedToken = watch.routeScope?.processToken || targetInfo?.processToken;
+    if (!frontNow?.processToken || !watch.frontBefore.processToken ||
+        expectedToken !== frontNow.processToken) {
+      this.#markWatchLeft(watch, "process_generation_unverified");
+      return false;
+    }
     if (this.#isHumanTakeoverActive(watch, targetInfo, frontNow)) {
       this.#markWatchLeft(watch, "human_takeover_active");
       return false;
@@ -915,7 +922,7 @@ export class FocusPolicyGuard {
           continue;
         }
         const targetInfo = this.#resolveTargetInfo(guard.app);
-        const targetTok = targetInfo?.processToken || guard.routeScope?.processToken || "";
+        const targetTok = guard.routeScope?.processToken || targetInfo?.processToken || "";
         if (actPid > 0 && targetInfo?.pid > 0 && actPid === targetInfo.pid) {
           if (actTok && targetTok && actTok !== targetTok) continue;
           this.#markWatchLeft(guard, "human_app_activated");
@@ -947,7 +954,7 @@ export class FocusPolicyGuard {
         if (guard.state !== "armed" && guard.state !== "restoring") continue;
         const targetInfo = this.#resolveTargetInfo(guard.app);
         const targetPid = Number(targetInfo?.pid || guard.routeScope?.pid || 0);
-        const targetTok = targetInfo?.processToken || guard.routeScope?.processToken || "";
+        const targetTok = guard.routeScope?.processToken || targetInfo?.processToken || "";
         const guardWid = Number(guard.routeScope?.windowId || targetInfo?.windowId || 0);
         if (targetTok && hitTok && hitTok !== targetTok) continue;
         const pidMatched = targetPid > 0 && hitPid > 0 && hitPid === targetPid;

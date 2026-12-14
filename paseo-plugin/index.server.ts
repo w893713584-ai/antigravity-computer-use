@@ -77,12 +77,12 @@ export default function contribute(server: PluginServerContext) {
     const allowedProviders = parseProviderList(values.enabledProviders);
     if (!allowedProviders.has(request.provider.toLowerCase())) return;
 
+    // Same fail-closed resolver as manual start: only an empty setting permits discovery.
     const runtimeDir = resolveRuntimeDir(values.runtimeDir);
     if (!runtimeDir) return;
 
     const mcpServerPath = path.join(runtimeDir, "src", "mcp-server.mjs");
     const replServerPath = path.join(runtimeDir, "src", "mcp-repl-server.mjs");
-    if (!existsSync(mcpServerPath)) return;
 
     const nodeBin = resolveStableNodeExecPath();
     const prefix = sanitizeServerPrefix(values.mcpServerPrefix);
