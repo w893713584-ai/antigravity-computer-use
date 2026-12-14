@@ -8,6 +8,7 @@ import {
   getHostDisplayName,
   isLocalHttpPreviewHost,
 } from "./constants.mjs";
+import { OCR_WINDOW_MCP_TOOL } from "./vision-ocr.mjs";
 
 export const DEFAULT_REPL_TIMEOUT_MS = 30_000;
 export const MAX_REPL_TIMEOUT_MS = 300_000;
@@ -37,6 +38,7 @@ const T3_REPL_TOOL_NOTE =
   "\nSide-pane live view: include the local HTTP live mini-window link from the first tool result once in your reply.";
 
 const SHARED_REPL_USAGE = `Usage:
+- For local text recognition call the standalone read-only \`ocr\` tool with \`{app, text?, window_id?, region?}\`. It does not create a JS binding, preview or action snapshot.
 - Bind an app with \`var app = await cua.getApp("Example App")\` (or \`{ initialState: false }\` followed by \`app.query({ text, role })\` or \`app.act({ target, expect })\`).
 - Top-level bindings (\`var\`, \`let\`, \`const\`) and \`session\` persist across \`js\` turns until \`js_reset\` or error abort.
 - For ordinary apps, NEVER invoke AppleScript \`activate\` or \`open -a\` without \`-g\`. Ask the user before destructive or externally visible actions.
@@ -114,6 +116,7 @@ export function getReplToolDefinitions({ host = "antigravity" } = {}) {
         properties: {},
       },
     },
+    { ...OCR_WINDOW_MCP_TOOL, name: "ocr" },
   ];
 }
 

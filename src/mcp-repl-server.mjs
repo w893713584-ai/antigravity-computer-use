@@ -11,6 +11,7 @@ import {
   isMainModule,
 } from "./constants.mjs";
 import { BrokerRpcClient } from "./broker-client.mjs";
+import { requestOcr } from "./vision-ocr.mjs";
 import { createLiveViewHintController, runJsonRpcStdioServer } from "./jsonrpc-stdio.mjs";
 import {
   DEFAULT_REPL_TIMEOUT_MS,
@@ -39,6 +40,7 @@ export async function runReplMcpServer() {
       return { tools: getReplToolDefinitions({ host }) };
     },
     onCallTool: async (params, req, { signal, clientInfo }) => {
+      if (params.name === "ocr") return requestOcr(broker, params.arguments, { source: "ai-repl", signal });
       if (signal?.aborted) {
         return {
           isError: true,

@@ -493,9 +493,9 @@ export class BrokerRpcClient {
       params &&
       typeof params === "object" &&
       !Array.isArray(params) &&
-      params.name === "verify_state"
+      (params.name === "verify_state" || params.name === "ocr_window")
     ) {
-      effectiveMethod = "state/verify";
+      effectiveMethod = params.name === "ocr_window" ? "state/ocr" : "state/verify";
       const { name: _ignoredName, ...restParams } = params;
       effectiveInputParams = restParams;
     }
@@ -505,6 +505,7 @@ export class BrokerRpcClient {
       effectiveMethod === "repl/reset" ||
       effectiveMethod === "tools/call" ||
       effectiveMethod === "state/verify" ||
+      effectiveMethod === "state/ocr" ||
       effectiveMethod === "sidecar/info" ||
       effectiveMethod === "state/get";
     let effectiveParams = effectiveInputParams;
@@ -527,7 +528,7 @@ export class BrokerRpcClient {
         };
       }
       if (
-        effectiveMethod === "state/verify" &&
+        (effectiveMethod === "state/verify" || effectiveMethod === "state/ocr") &&
         Object.prototype.hasOwnProperty.call(effectiveParams, "previewScope") &&
         effectiveParams.previewScope !== undefined &&
         !sanitizePreviewScope(effectiveParams.previewScope)
@@ -583,7 +584,7 @@ export class BrokerRpcClient {
           throw retryErr;
         }
         if (
-          this.enableFallback &&
+          this.enableFallback && effectiveMethod !== "state/ocr" &&
           RECONNECTABLE_ERR_RE.test(String(retryErr?.code || retryErr?.message || ""))
         ) {
           if (signal?.aborted) throw createAbortError();

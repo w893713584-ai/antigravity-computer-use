@@ -615,7 +615,9 @@ export class DesktopHelperClient {
         timeoutMs > 0
           ? setTimeout(() => {
               if (!this.#pending.delete(String(id))) return;
-              reject(new Error(`DesktopHelper op ${op} timed out after ${timeoutMs}ms`));
+              const error = new Error(`DesktopHelper op ${op} timed out after ${timeoutMs}ms`);
+              if (op === "ocrWindow") error.code = "OCR_TIMEOUT";
+              reject(error);
             }, timeoutMs)
           : null;
       timer?.unref?.();
@@ -638,6 +640,12 @@ export class DesktopHelperClient {
       this.#capabilities = { ...this.#capabilities, ...res.capabilities };
     }
     return this.getDiagnostics();
+  }
+
+  async probeOcrSafety() {
+    // Never inherit a previous "unlocked" value from the diagnostics cache.
+    if (!this.available) return null;
+    return this.request("probe", { ocrSafety: true }, 1500);
   }
 
   async setTakeoverTargets(targets = [], trustedPids = null) {
@@ -747,6 +755,11 @@ export class DesktopHelperClient {
       throw new Error(`DesktopHelper unavailable (${this.#unavailableReason})`);
     }
     return this.request("captureWindowJpeg", { pid, processToken, windowId }, 3500);
+  }
+
+  async ocrWindow(params) {
+    if (!this.available) return null;
+    return this.request("ocrWindow", params, 10_000);
   }
 
   async probeSecurityPrompts(timeoutMs = DEFAULT_PROMPT_PROBE_TIMEOUT_MS) {

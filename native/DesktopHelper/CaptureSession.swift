@@ -793,6 +793,38 @@ final class ManagedCaptureStream: NSObject, SCStreamOutput, SCStreamDelegate {
   }
 }
 
+enum WindowOcrError: String, Error {
+  case permission = "SCREEN_RECORDING_NOT_GRANTED"
+  case locked = "SESSION_LOCKED"
+  case secureInput = "SECURE_INPUT_ACTIVE"
+  case prompt = "SECURITY_PROMPT_ACTIVE"
+  case unavailable = "PROBE_UNAVAILABLE"
+  case stale = "PROCESS_TOKEN_MISMATCH"
+  case window = "WINDOW_NOT_FOUND"
+  case capture = "CAPTURE_FAILED"
+}
+
+struct WindowOcrTarget: Decodable {
+  let pid: Int32
+  let windowId: CGWindowID
+  let processToken: String
+
+  func verify(bounds: CGRect? = nil) throws {
+    guard CGPreflightScreenCaptureAccess() else { throw WindowOcrError.permission }
+    guard WindowInventory.processToken(for: pid) == processToken else { throw WindowOcrError.stale }
+    guard let bounds else { return }
+    // Do not release stale point coordinates if the target moved, resized or disappeared.
+    let items = CGWindowListCopyWindowInfo(.optionIncludingWindow, windowId) as? [[String: Any]]
+    guard let item = items?.first,
+          (item[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowId,
+          (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+          let actual = WindowInventory.parseBounds(item[kCGWindowBounds as String]),
+          abs(actual.x - bounds.minX) < 1, abs(actual.y - bounds.minY) < 1,
+          abs(actual.width - bounds.width) < 1, abs(actual.height - bounds.height) < 1
+    else { throw WindowOcrError.window }
+  }
+}
+
 final class CaptureSessionManager {
   static let maxActiveStreams = 2
 
@@ -906,6 +938,55 @@ final class CaptureSessionManager {
     return stream?.requestKeyframe(targetKey: targetKey, geometryRev: geometryRev) ?? false
   }
 
+  private static func singleWindowConfig(_ window: SCWindow, maxDim: Int)
+    -> (SCContentFilter, SCStreamConfiguration, CGFloat) {
+    let filter = SCContentFilter(desktopIndependentWindow: window)
+    let info = SCShareableContent.info(for: filter)
+    let scale = CGFloat(max(1.0, Double(info.pointPixelScale)))
+    let (w, h) = computeTargetCodedSize(windowSizePt: window.frame.size, scaleFactor: scale, maxDim: maxDim)
+    let cfg = SCStreamConfiguration()
+    cfg.width = w
+    cfg.height = h
+    cfg.showsCursor = false
+    cfg.ignoreShadowsSingleWindow = true
+    cfg.preservesAspectRatio = true
+    cfg.scalesToFit = true
+    return (filter, cfg, scale)
+  }
+
+  // One-shot control RPC only. Neither the video socket nor a stream is needed.
+  static func ocrWindow(_ target: WindowOcrTarget, options: VisionOcr, checkSecurity: () throws -> Void)
+    async throws -> (bounds: CGRect, matches: [VisionOcr.Match]) {
+    try options.validate()
+    try target.verify()
+    try checkSecurity()
+    let content: SCShareableContent
+    do {
+      content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+    } catch { throw WindowOcrError.capture }
+    guard let window = content.windows.first(where: {
+      $0.windowID == target.windowId && $0.owningApplication?.processID == target.pid
+    }), !window.frame.isEmpty, window.frame.maxX.isFinite, window.frame.maxY.isFinite else {
+      throw WindowOcrError.window
+    }
+    let bounds = window.frame
+    let (filter, cfg, _) = singleWindowConfig(window, maxDim: 2048)
+    // Map the entire raster to the window, with no padding from even-size rounding.
+    cfg.preservesAspectRatio = false
+    try checkSecurity()
+    try target.verify(bounds: bounds)
+    let image: CGImage
+    do {
+      image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+    } catch { throw WindowOcrError.capture }
+    try target.verify(bounds: bounds)
+    try checkSecurity()
+    let matches = try options.recognize(image, windowBoundsPt: bounds)
+    try checkSecurity()
+    try target.verify(bounds: bounds)
+    return (bounds, matches)
+  }
+
   func captureSingleWindowJpeg(
     pid: Int32,
     processToken: String?,
@@ -944,17 +1025,7 @@ final class CaptureSessionManager {
         )))
         return
       }
-      let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-      let info = SCShareableContent.info(for: filter)
-      let scale = CGFloat(max(1.0, Double(info.pointPixelScale)))
-      let (w, h) = computeTargetCodedSize(windowSizePt: scWindow.frame.size, scaleFactor: scale, maxDim: 1280)
-      let cfg = SCStreamConfiguration()
-      cfg.width = w
-      cfg.height = h
-      cfg.showsCursor = false
-      cfg.ignoreShadowsSingleWindow = true
-      cfg.preservesAspectRatio = true
-      cfg.scalesToFit = true
+      let (filter, cfg, scale) = Self.singleWindowConfig(scWindow, maxDim: 1280)
 
       SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg) { cgImage, err in
         if let err {

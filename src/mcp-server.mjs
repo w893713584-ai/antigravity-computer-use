@@ -15,6 +15,7 @@ import { BrokerRpcClient } from "./broker-client.mjs";
 import { SNAPSHOT_REF_DOC } from "./headless-engine.mjs";
 import { createLiveViewHintController, runJsonRpcStdioServer } from "./jsonrpc-stdio.mjs";
 import { VERIFY_STATE_MCP_TOOL, buildVerifyInternalError } from "./state-verifier.mjs";
+import { OCR_WINDOW_MCP_TOOL, requestOcr } from "./vision-ocr.mjs";
 
 const SHARED_OPERATING_RULES = `Operating rules:
 - Begin by calling \`get_app_state\` to observe the target app before acting in a new turn.
@@ -303,6 +304,7 @@ export function getStaticFallbackTools({ host = "antigravity" } = {}) {
       },
     },
     VERIFY_STATE_MCP_TOOL,
+    OCR_WINDOW_MCP_TOOL,
   ];
 }
 
@@ -325,6 +327,7 @@ export async function runMcpServer() {
       return { tools: getStaticFallbackTools({ host }) };
     },
     onCallTool: async (params, _req, { signal, clientInfo }) => {
+      if (params.name === "ocr_window") return requestOcr(broker, params.arguments, { signal });
       const host = detectMcpHost(process.env, clientInfo);
       const isVerifyState = params.name === "verify_state";
       if (signal?.aborted) {

@@ -102,6 +102,7 @@ import {
   isTakeoverAbortedError,
 } from "./takeover-controller.mjs";
 import { VideoWebSocketHub } from "./video-websocket.mjs";
+import { OCR_WINDOW_MCP_TOOL, buildOcrResult, ocrFailure, parseOcrArgs } from "./vision-ocr.mjs";
 import {
   VERIFY_STATE_MCP_TOOL,
   buildVerifyInternalError,
@@ -3055,11 +3056,88 @@ export class ComputerUseBrokerServer {
     }
   }
 
+  // Never enter the action/snapshot pipeline: no AX wake, focus guard, target
+  // selection, screenshot authority, preview event or persistent REPL binding.
+  async #executeOcrWindow(args, options) {
+    const parsed = parseOcrArgs(args);
+    if (!parsed) return ocrFailure("INVALID_ARGS");
+    const helper = this.desktopHelperClient;
+    if (!helper?.available || !helper.ocrWindow || !helper.probeOcrSafety) return ocrFailure("HELPER_UNAVAILABLE");
+    const generation = helper.connectionGeneration;
+    let operation;
+    try {
+      operation = options.parentOperation || this.takeoverController.admit({
+        name: "ocr_window", isAi: true, isMutating: false, allowReadWhenPaused: true, signal: options.signal,
+      });
+      const checkRead = () => {
+        this.takeoverController.assertMayDispatch(operation, { isRead: true });
+        if (options.signal?.aborted) throw options.signal.reason;
+      };
+      const checkSafety = async () => {
+        checkRead();
+        const probe = await helper.probeOcrSafety();
+        checkRead();
+        if (!helper.available || helper.connectionGeneration !== generation) return "HELPER_UNAVAILABLE";
+        const caps = probe?.capabilities;
+        if (caps?.sessionLocked === true) return "SESSION_LOCKED";
+        if (caps?.secureInputActive === true) return "SECURE_INPUT_ACTIVE";
+        if (caps?.sessionLocked !== false || caps?.secureInputActive !== false) return "PROBE_UNAVAILABLE";
+        if (caps.screenRecordingPreflight !== true) return "SCREEN_RECORDING_NOT_GRANTED";
+        this.securityPromptGuard.assertOcrSafe(probe.securityPromptState, generation);
+        return null;
+      };
+
+      // Cached-only identity resolution is never sufficient, even for a read.
+      checkRead();
+      if (!this.#hasLiveIdentityLookup()) return ocrFailure("APP_UNAVAILABLE");
+      const { appIdentity, reason } = await this.checkVerifyTargetOwnership(parsed.app, null, {
+        signal: operation.signal,
+      });
+      if (!appIdentity) return ocrFailure(reason === "process_changed" ? "PROCESS_TOKEN_MISMATCH" : "APP_UNAVAILABLE");
+      const { pid, processToken, bundleId } = appIdentity;
+      const windows = (await helper.listWindows(pid)).filter(w =>
+        w.pid === pid && w.onScreen !== false &&
+        (parsed.windowId !== undefined ? w.windowId === parsed.windowId : w.layer === 0)
+      );
+      let win = windows[0];
+      if (windows.length > 1) {
+        const focused = await helper.getFocusedWindow(pid);
+        win = windows.find(w => w.windowId === focused?.wid);
+        if (!win) return ocrFailure("AMBIGUOUS_WINDOW");
+      }
+      if (!win || !Number.isInteger(win.windowId) || win.windowId < 1) return ocrFailure("WINDOW_NOT_FOUND");
+      if (win.processToken !== processToken || (win.bundleId && win.bundleId !== bundleId)) {
+        return ocrFailure("PROCESS_TOKEN_MISMATCH");
+      }
+
+      const denied = await checkSafety();
+      if (denied) return ocrFailure(denied);
+      const windowId = win.windowId;
+      const result = await raceWithReadOnlyAbort(
+        helper.ocrWindow({ pid, processToken, windowId, ...parsed.options }), operation.signal
+      );
+      if (!result) return ocrFailure("HELPER_UNAVAILABLE");
+      const live = await this.registry.resolveProcessIdentity(pid);
+      if (result.pid !== pid || result.processToken !== processToken || result.windowId !== windowId ||
+          !live || live.alive === false || live.pid !== pid || live.processToken !== processToken ||
+          (live.bundleId && live.bundleId !== bundleId)) return ocrFailure("PROCESS_TOKEN_MISMATCH");
+      const response = buildOcrResult(result, parsed.options);
+      if (response.isError) return response;
+      const blocked = await checkSafety();
+      return blocked ? ocrFailure(blocked) : response;
+    } catch (err) {
+      return ocrFailure(options.signal?.aborted ? "CANCELLED" : err?.code);
+    } finally {
+      if (operation && !options.parentOperation) this.takeoverController.clearOperation(operation);
+    }
+  }
+
   /**
    * Execute a Computer Use tool call (from `mcp-server`, `mcp-repl-server`, or Mini-Window UI).
    * Strictly serialized so parallel model tool calls never interleave snapshots or AX indexes.
    */
   async executeToolCall(name, args = {}, options = {}) {
+    if (name === "ocr_window") return this.#executeOcrWindow(args, options);
     if (name === "verify_state") {
       return await this.executeVerifyState(args, options);
     }
@@ -5644,7 +5722,7 @@ export class ComputerUseBrokerServer {
       const raw = await this.actionPeer.listTools();
       const tools = Array.isArray(raw?.tools)
         ? raw.tools
-            .filter((tool) => tool?.name !== "verify_state")
+            .filter((tool) => tool?.name !== "verify_state" && tool?.name !== "ocr_window")
             .map((tool) => {
             if (!tool || typeof tool.description !== "string") return tool;
             let desc = tool.description;
@@ -5823,7 +5901,7 @@ export class ComputerUseBrokerServer {
           },
         });
       }
-      tools.push(VERIFY_STATE_MCP_TOOL);
+      tools.push(VERIFY_STATE_MCP_TOOL, OCR_WINDOW_MCP_TOOL);
       this.cachedTools = { ...(raw || {}), tools };
     }
     if (isLocalHttpPreviewHost(host)) {
@@ -6071,6 +6149,17 @@ export class ComputerUseBrokerServer {
         }
         return;
       }
+      if (method === "state/ocr") {
+        if (resolveRpcScope(params).invalid) {
+          reply({ error: { code: -32602, message: "Invalid previewScope" } });
+          return;
+        }
+        const result = params?.source === "ai-repl"
+          ? await this.replManager.ocr(params.arguments, { signal: reqAbort.signal })
+          : await this.executeToolCall("ocr_window", params?.arguments, { signal: reqAbort.signal });
+        if (!reqAbort.signal.aborted) reply({ result });
+        return;
+      }
       if (method === "state/verify") {
         const scoped = resolveRpcScope(params);
         if (scoped.invalid) {
@@ -6146,6 +6235,10 @@ export class ComputerUseBrokerServer {
       reply({ error: { code: -32601, message: `Unknown broker method: ${method}` } });
     } catch (err) {
       if (!reqAbort.signal.aborted) {
+        if (method === "state/ocr") {
+          reply({ result: ocrFailure("OCR_FAILED") });
+          return;
+        }
         if (method === "state/verify") {
           reply({ result: buildVerifyInternalError() });
           return;

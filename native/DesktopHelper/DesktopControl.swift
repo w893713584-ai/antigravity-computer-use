@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
@@ -138,6 +139,7 @@ final class UnixControlClient {
 }
 
 final class DesktopHelperController {
+  private static let ocrSlot = DispatchSemaphore(value: 1)
   private let config: RendezvousConfig
   private let bundleId: String
   private var client: UnixControlClient?
@@ -246,6 +248,19 @@ final class DesktopHelperController {
     ])
   }
 
+  private func checkOcrSecurity() throws {
+    guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+          session[kCGSessionOnConsoleKey as String] as? Bool == true else { throw WindowOcrError.unavailable }
+    if let locked = session["CGSSessionScreenIsLocked"], locked as? Bool != false {
+      throw WindowOcrError.locked
+    }
+    guard !IsSecureEventInputEnabled() else { throw WindowOcrError.secureInput }
+    guard let state = promptMonitor?.probe(record: false), state.status == "complete" else {
+      throw WindowOcrError.unavailable
+    }
+    guard state.entries.isEmpty else { throw WindowOcrError.prompt }
+  }
+
   private func handleMessage(_ msg: [String: Any]) {
     let id = msg["id"]
     guard let op = msg["op"] as? String else { return }
@@ -278,11 +293,15 @@ final class DesktopHelperController {
 
     case "probe":
       let caps = sensor?.currentCapabilities()
-      replyOk([
+      var result: [String: Any] = [
         "pid": ProcessInfo.processInfo.processIdentifier,
         "bundleId": bundleId,
         "capabilities": caps.flatMap(encodeToJsonObject) ?? [:],
-      ])
+      ]
+      if params["ocrSafety"] as? Bool == true, let state = promptMonitor?.probe(record: false) {
+        result["securityPromptState"] = encodeToJsonObject(state)
+      }
+      replyOk(result)
 
     case "listWindows":
       let filterPid = (params["pid"] as? NSNumber)?.int32Value
@@ -425,6 +444,44 @@ final class DesktopHelperController {
       let geometryRev = (params["geometryRev"] as? NSNumber)?.intValue
       let ok = captureManager?.requestKeyframe(streamId: sid, targetKey: targetKey, geometryRev: geometryRev) ?? false
       replyOk(["streamId": sid, "requested": ok])
+
+    case "ocrWindow":
+      // Never queue work behind another OCR, or run Vision on a control/sensor queue.
+      guard Self.ocrSlot.wait(timeout: .now()) == .success else {
+        replyErr("OCR_BUSY", "OCR already in progress")
+        return
+      }
+      Task.detached(priority: .userInitiated) { [self] in
+        defer { Self.ocrSlot.signal() }
+        let decoder = JSONDecoder()
+        guard let data = try? JSONSerialization.data(withJSONObject: params),
+              let target = try? decoder.decode(WindowOcrTarget.self, from: data),
+              target.pid > 0, target.windowId > 0, !target.processToken.isEmpty,
+              let options = try? decoder.decode(VisionOcr.self, from: data) else {
+          replyErr("INVALID_ARGS", "Invalid OCR target or options")
+          return
+        }
+        do {
+          let (bounds, matches) = try await CaptureSessionManager.ocrWindow(
+            target, options: options, checkSecurity: checkOcrSecurity)
+          guard let result = encodeToJsonObject(matches) else {
+            replyErr("OCR_FAILED", "Could not encode OCR result")
+            return
+          }
+          replyOk([
+            "pid": target.pid, "windowId": target.windowId, "processToken": target.processToken,
+            "boundsPt": ["x": bounds.minX, "y": bounds.minY, "width": bounds.width, "height": bounds.height],
+            "matches": result,
+          ])
+        } catch let error as WindowOcrError {
+          replyErr(error.rawValue, "Window OCR unavailable")
+        } catch is VisionOcr.InvalidOptions {
+          replyErr("INVALID_ARGS", "Invalid OCR options or region")
+        } catch {
+          // Framework errors can embed request data; never emit them.
+          replyErr("OCR_FAILED", "Window OCR failed")
+        }
+      }
 
     case "captureWindowJpeg":
       guard let captureManager else {

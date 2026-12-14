@@ -210,16 +210,16 @@ export const EMERGENCY_HOTKEY =
 export const SIDECAR_ID = "computer-use-preview";
 export const SIDECAR_PILL_MARKDOWN = `[Computer Use 小窗](sidecar://${SIDECAR_ID}/)`;
 
-export const READ_ONLY_DESKTOP_TOOLS = new Set(["list_apps", "get_app_state", "query", "verify_state"]);
+export const READ_ONLY_DESKTOP_TOOLS = new Set(["list_apps", "get_app_state", "query", "verify_state", "ocr_window"]);
 
 /**
  * Strict read-only / auto-replayable classification:
- * Only `list_apps`, `verify_state`, or `get_app_state` / `query` with `allow_launch !== true` AND explicit
+ * Only `list_apps`, `verify_state`, `ocr_window`, or `get_app_state` / `query` with `allow_launch !== true` AND explicit
  * `allow_renderer_wake === false` (or `get_app_state` with `include_ax === false`), are purely
  * side-effect-free and safe to auto-replay on transient disconnect.
  */
 export function isStrictlyReadOnlyToolCall(name, args = {}) {
-  if (name === "list_apps" || name === "verify_state") return true;
+  if (name === "list_apps" || name === "verify_state" || name === "ocr_window") return true;
   if (!READ_ONLY_DESKTOP_TOOLS.has(name)) return false;
   if (args?.allow_launch === true) return false;
   if (args?.allow_renderer_wake === false) return true;

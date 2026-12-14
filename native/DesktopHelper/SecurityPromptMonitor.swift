@@ -216,10 +216,11 @@ final class SecurityPromptMonitor {
     }
   }
 
-  func probe() -> SecurityPromptStatePayload {
+  func probe(record: Bool = true) -> SecurityPromptStatePayload {
     return monitorQueue.sync {
-      let state = scanLocked()
-      updatePushedStateSilentlyLocked(state)
+      // A private OCR check must not consume the next takeover notification.
+      let state = scanLocked(advanceSequence: record)
+      if record { updatePushedStateSilentlyLocked(state) }
       return state
     }
   }
@@ -314,8 +315,8 @@ final class SecurityPromptMonitor {
     }
   }
 
-  private func scanLocked() -> SecurityPromptStatePayload {
-    seq &+= 1
+  private func scanLocked(advanceSequence: Bool = true) -> SecurityPromptStatePayload {
+    if advanceSequence { seq &+= 1 }
     let currentSeq = seq
     let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
 

@@ -395,6 +395,20 @@ export class SecurityPromptGuard {
     }
   }
 
+  // OCR is stricter than target-specific write permits: even another app's
+  // prompt blocks it. A private probe must not replace a writer's cached permit.
+  assertOcrSafe(raw, generation) {
+    const state = validateSecurityPromptState(raw);
+    if (!this.#helperConnected || !this.#helperCapable || generation !== this.#helperGeneration ||
+        state?.status !== "complete" || state.seq < (this.#helperState?.seq ?? 0)) {
+      throw makeSecurityPromptUnverifiedError();
+    }
+    const now = this.#nowMs();
+    if (state.entries.length || this.#recentProtectedStates.some(
+      hit => now - hit.state.receivedAtMs <= this.#ttlMs
+    )) throw makeSecurityPromptProtectedError();
+  }
+
   async prepareDispatchPermit(target = {}, options = {}) {
     const ttlMs =
       Number.isFinite(Number(options.ttlMs)) && Number(options.ttlMs) > 0

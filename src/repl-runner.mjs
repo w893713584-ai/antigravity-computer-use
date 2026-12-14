@@ -188,6 +188,11 @@ export class StrictReplSessionManager {
     return { tools: getReplToolDefinitions({ host }) };
   }
 
+  // A sibling of js/js_reset: no change to the signed JSC bootstrap or persistent bindings.
+  async ocr(args, { signal } = {}) {
+    return this.#broker.executeToolCall("ocr_window", args, { source: "ai-repl", signal });
+  }
+
   #pruneDisconnectedSessions() {
     const now = Date.now();
     const IDLE_TTL_MS = 30 * 60 * 1000;

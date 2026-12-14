@@ -173,6 +173,8 @@ function compileDesktopHelperSlice({ arch, sdkPath, sourceFiles, outBin }) {
       "-framework",
       "ScreenCaptureKit",
       "-framework",
+      "Vision",
+      "-framework",
       "VideoToolbox",
       "-framework",
       "CoreMedia",
