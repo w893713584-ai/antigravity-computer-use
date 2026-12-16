@@ -6107,6 +6107,18 @@ export class ComputerUseBrokerServer {
           reply({ error: { code: -32602, message: "Invalid previewScope" } });
           return;
         }
+        const probePermissions = params?.probePermissions === true;
+        let permissionsReport = null;
+        if (probePermissions) {
+          if (
+            this.desktopHelperClient?.available &&
+            typeof this.desktopHelperClient.probe === "function"
+          ) {
+            await this.desktopHelperClient.probe().catch(() => null);
+          }
+          await this.#refreshPermissionsQuietly().catch(() => {});
+          permissionsReport = await this.getPermissionsReport().catch(() => null);
+        }
         const helperDiag =
           typeof this.desktopHelperClient?.getDiagnostics === "function"
             ? this.desktopHelperClient.getDiagnostics()
@@ -6127,6 +6139,7 @@ export class ComputerUseBrokerServer {
             helperPath,
             helperConnected,
             ...(scoped.scope ? { previewScope: scoped.scope } : {}),
+            ...(permissionsReport ? { permissionsReport } : {}),
           },
         });
         return;

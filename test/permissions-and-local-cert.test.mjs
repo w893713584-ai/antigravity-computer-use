@@ -13,6 +13,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { promisify } from "node:util";
+import { BrokerRpcClient } from "../src/broker-client.mjs";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
 import {
   DESKTOP_HELPER_BIN_PATH,
@@ -1702,6 +1703,353 @@ test("P1-3: parseCodesignOutput reports unknown on empty/unparseable metadata an
     });
     assert.equal(fieldLeakLogs.join("\n").includes("SUPERSECRET"), false);
     assert.equal(JSON.stringify(fieldLeakRes).includes(fieldSecret), false);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("Block 2 (P1): sidecar/info probePermissions triggers resident probe on demand and runPermissionGuide prints multi-subject final report", async (t) => {
+  const work = mkdtempSync(path.join("/tmp", "cua-p1-perm-b2-"));
+  const helperRoot = path.join(work, "runtime");
+  const { helperAppPath } = createSyntheticHelperBundle(path.join(helperRoot, "native-runtime"));
+  const validSign = async () => ({
+    valid: true,
+    adhoc: false,
+    signingMode: "local_cert",
+    identifier: "io.codexstyle.cua.desktop-helper.dev",
+    teamId: null,
+    authorities: [DEFAULT_LOCAL_CODESIGN_IDENTITY],
+    cdhash: "abcd1234",
+  });
+
+  try {
+    await t.test("13+14: live Broker sidecar/info({ probePermissions: true }) calls helper.probe() while default sidecar/info skips it, and distinguishes fresh vs resident capabilities", async () => {
+      const sock = path.join(work, "b2-live.sock");
+      let probeCalls = 0;
+      let residentCaps = {
+        screenRecordingPreflight: false,
+        inputMonitoringPreflight: false,
+        accessibilityTrusted: false,
+        mouseTapActive: false,
+        keyTapActive: false,
+        hotkeyActive: false,
+        fallbackReason: "input_monitoring_not_granted",
+      };
+      let helperAvailable = true;
+      let probeShouldThrow = false;
+      const fakeHelper = {
+        appPath: helperAppPath,
+        get available() {
+          return helperAvailable;
+        },
+        async start() {
+          return this.getDiagnostics();
+        },
+        getDiagnostics() {
+          return {
+            available: helperAvailable,
+            videoAvailable: helperAvailable && residentCaps.screenRecordingPreflight,
+            authenticated: helperAvailable,
+            pid: helperAvailable ? 54321 : null,
+            appPath: helperAppPath,
+            bundleId: "io.codexstyle.cua.desktop-helper.dev",
+            reason: helperAvailable ? null : "helper_disconnected",
+            capabilities: { ...residentCaps },
+          };
+        },
+        async probe() {
+          probeCalls += 1;
+          if (probeShouldThrow) {
+            throw new Error("probe_timed_out");
+          }
+          return this.getDiagnostics();
+        },
+        async setTakeoverTargets() {
+          return true;
+        },
+        async resetTakeoverLatch() {
+          return true;
+        },
+        async close() {},
+      };
+      const fakePeer = {
+        child: null,
+        isConnected: false,
+        async callTool() {
+          return { content: [{ type: "text", text: "[]" }] };
+        },
+        async close() {},
+      };
+      const broker = new ComputerUseBrokerServer({
+        webPort: 0,
+        uiToken: "SECRET_B2_TOKEN_DO_NOT_LEAK",
+        socketPath: sock,
+        actionPeer: fakePeer,
+        streamPeer: fakePeer,
+        axBridge: {
+          pid: null,
+          async checkPermissions() {
+            return { platform: "darwin", accessibility: true, screenRecording: true };
+          },
+          async close() {},
+        },
+        desktopHelperClient: fakeHelper,
+        permissionsFn: async () => ({ platform: "darwin", accessibility: true, screenRecording: true }),
+        focusController: {
+          async getFrontmostApp() {
+            return null;
+          },
+          async restoreFrontmostApp() {
+            return true;
+          },
+          sweepDelaysMs: [],
+        },
+      });
+      await broker.start();
+
+      const client = new BrokerRpcClient({ socketPath: sock, autoSpawn: false, enableFallback: false });
+      try {
+        // Default sidecar/info must NOT invoke helper.probe() or attach permissionsReport
+        const defaultInfo = await client.request("sidecar/info", {});
+        assert.equal(probeCalls, 0);
+        assert.equal(defaultInfo.permissionsReport, undefined);
+
+        // Explicit probePermissions: true invokes helper.probe() once and attaches permissionsReport
+        const probedInfo = await client.request("sidecar/info", { probePermissions: true });
+        assert.equal(probeCalls, 1);
+        assert.equal(probedInfo.permissionsReport.version, 2);
+        assert.equal(probedInfo.permissionsReport.components.desktopHelper.status, "baseline");
+
+        // 14a: Fresh Helper ✅ vs Resident Helper ❌ -> restartRecommended=true, warns to restart, never kills Broker
+        const staleLogs = [];
+        const resStale = await runPermissionGuide({
+          platform: "darwin",
+          helperAppPath,
+          socketPath: sock,
+          register: false,
+          open: false,
+          log: (l) => staleLogs.push(String(l)),
+          inspectCodesignFn: validSign,
+          desktopHelperClientFactory: makeFakeHelperClientFactory({
+            getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+          }),
+        });
+        assert.equal(resStale.ok, true);
+        assert.equal(probeCalls, 2);
+        assert.equal(resStale.brokerReport.online, true);
+        assert.equal(resStale.brokerReport.state, "restart_required");
+        assert.equal(resStale.brokerReport.restartRecommended, true);
+        const staleText = staleLogs.join("\n");
+        assert.match(staleText, /尚未刷新缓存|重启 Broker/);
+        assert.match(staleText, /Open Computer Use\.app/);
+        assert.match(staleText, /当前宿主/);
+        assert.equal(staleText.includes("SECRET_B2_TOKEN_DO_NOT_LEAK"), false);
+        assert.equal(JSON.stringify(resStale).includes("SECRET_B2_TOKEN_DO_NOT_LEAK"), false);
+
+        // 14b: Resident preflight ✅ but mouseTap/keyTap inactive -> state="tap_inactive", warns
+        residentCaps = {
+          screenRecordingPreflight: true,
+          inputMonitoringPreflight: true,
+          accessibilityTrusted: true,
+          mouseTapActive: false,
+          keyTapActive: false,
+          hotkeyActive: false,
+          fallbackReason: "event_tap_failed",
+        };
+        const tapLogs = [];
+        const resTapInactive = await runPermissionGuide({
+          platform: "darwin",
+          helperAppPath,
+          socketPath: sock,
+          register: false,
+          open: false,
+          log: (l) => tapLogs.push(String(l)),
+          inspectCodesignFn: validSign,
+          desktopHelperClientFactory: makeFakeHelperClientFactory({
+            getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+          }),
+        });
+        assert.equal(resTapInactive.brokerReport.state, "tap_inactive");
+        assert.equal(resTapInactive.brokerReport.restartRecommended, true);
+        assert.match(tapLogs.join("\n"), /事件监听未就绪/);
+
+        // 14c: Resident preflight ✅ & taps active -> synced_enhanced, no restart needed
+        residentCaps = {
+          screenRecordingPreflight: true,
+          inputMonitoringPreflight: true,
+          accessibilityTrusted: true,
+          mouseTapActive: true,
+          keyTapActive: true,
+          hotkeyActive: true,
+          fallbackReason: null,
+        };
+        const syncedLogs = [];
+        const resSynced = await runPermissionGuide({
+          platform: "darwin",
+          helperAppPath,
+          socketPath: sock,
+          register: false,
+          open: false,
+          log: (l) => syncedLogs.push(String(l)),
+          inspectCodesignFn: validSign,
+          desktopHelperClientFactory: makeFakeHelperClientFactory({
+            getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+          }),
+        });
+        assert.equal(resSynced.brokerReport.state, "synced_enhanced");
+        assert.equal(resSynced.brokerReport.restartRecommended, false);
+        assert.match(syncedLogs.join("\n"), /无需重启/);
+
+        // 13b: sidecar/info({ probePermissions: true }) degrades safely when helper.probe() throws or helper is unavailable
+        probeShouldThrow = true;
+        const throwProbeInfo = await client.request("sidecar/info", { probePermissions: true });
+        assert.equal(throwProbeInfo.permissionsReport.version, 2);
+        assert.equal(throwProbeInfo.permissionsReport.components.desktopHelper.status, "enhanced");
+        probeShouldThrow = false;
+
+        helperAvailable = false;
+        const callsBeforeUnavailable = probeCalls;
+        const unavailProbeInfo = await client.request("sidecar/info", { probePermissions: true });
+        assert.equal(probeCalls, callsBeforeUnavailable, "Unavailable helper must not invoke probe()");
+        assert.equal(unavailProbeInfo.permissionsReport.components.desktopHelper.status, "unavailable");
+      } finally {
+        await client.close();
+        await broker.close();
+      }
+    });
+
+    await t.test("14d+15: Broker offline never spawns, legacy broker & drift & host/OCU degraded report honestly", async () => {
+      // 15a: Default socket under NODE_TEST_CONTEXT skips querying developer's live Broker
+      const resTestCtxSkip = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: false,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+        }),
+      });
+      assert.equal(resTestCtxSkip.brokerReport.offline, true);
+      assert.equal(resTestCtxSkip.brokerReport.skippedInTestContext, true);
+
+      // 15b: Offline socket via real BrokerRpcClient (autoSpawn: false) & via env.AGY_CUA_BROKER_SOCK -> offline without spawning
+      const offlineSock = path.join(work, "nonexistent-b2.sock");
+      const offlineLogs = [];
+      const resOffline = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        socketPath: offlineSock,
+        register: false,
+        open: false,
+        log: (l) => offlineLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+        }),
+      });
+      assert.equal(resOffline.ok, true);
+      assert.equal(resOffline.brokerReport.online, false);
+      assert.equal(resOffline.brokerReport.offline, true);
+      assert.equal(resOffline.brokerReport.skippedInTestContext, undefined);
+      assert.equal(resOffline.brokerReport.state, "offline");
+      assert.match(offlineLogs.join("\n"), /Broker 当前离线（未自动拉起）/);
+
+      const resEnvSock = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        env: { AGY_CUA_BROKER_SOCK: offlineSock },
+        register: false,
+        open: false,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+        }),
+      });
+      assert.equal(resEnvSock.brokerReport.offline, true);
+      assert.equal(resEnvSock.brokerReport.skippedInTestContext, undefined);
+
+      // Drift + degraded host/OCU via injected probeBrokerFn
+      const driftDir = createFakeRuntimeTree(path.join(work, "drift-runtime"), { version: "1.1.6", marker: "old" });
+      const driftedLogs = [];
+      const resDrift = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        expectedRuntimeDir: helperRoot,
+        register: false,
+        open: false,
+        log: (l) => driftedLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+        }),
+        probeBrokerFn: async ({ probePermissions }) => {
+          assert.equal(probePermissions, true);
+          return {
+            brokerPid: 8888,
+            uiToken: "SECRET_DRIFT_TOK",
+            runtimeDir: driftDir,
+            packageVersion: "1.1.6",
+            runtimeFingerprint: "deadbeef".repeat(8),
+            helperPath: path.join(driftDir, "native-runtime", "CUADesktopHelper.app"),
+            helperConnected: true,
+            permissionsReport: {
+              version: 2,
+              hostContext: { host: "paseo", hostAppName: "Paseo.app", standalone: true },
+              components: {
+                ocuAction: { status: "degraded", lastError: "ax_denied" },
+                ocuStream: { status: "unprobed" },
+                jxa: { host: "paseo", hostAppName: "Paseo.app", accessibility: false, screenRecording: false },
+                desktopHelper: {
+                  status: "enhanced",
+                  capabilities: {
+                    accessibilityTrusted: true,
+                    screenRecordingPreflight: true,
+                    inputMonitoringPreflight: true,
+                    mouseTapActive: true,
+                    keyTapActive: true,
+                    hotkeyActive: true,
+                  },
+                },
+              },
+            },
+          };
+        },
+      });
+      assert.equal(resDrift.brokerReport.driftDetected, true);
+      assert.equal(resDrift.brokerReport.driftReasons.runtimeDirMismatch, true);
+      assert.equal(resDrift.brokerReport.driftReasons.helperPathMismatch, true);
+      assert.equal(resDrift.brokerReport.driftReasons.fingerprintDrift, true);
+      const driftOut = driftedLogs.join("\n");
+      assert.match(driftOut, /存在路径或源码漂移/);
+      assert.match(driftOut, /Paseo\.app/);
+      assert.match(driftOut, /❌ 异常 \(ax_denied\)/);
+      assert.equal(driftOut.includes("SECRET_DRIFT_TOK"), false);
+
+      // Legacy broker lacking permissionsReport
+      const legacyLogs = [];
+      const resLegacy = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: false,
+        log: (l) => legacyLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+        }),
+        probeBrokerFn: async () => ({
+          brokerPid: 7777,
+          runtimeDir: helperRoot,
+          helperConnected: true,
+        }),
+      });
+      assert.equal(resLegacy.brokerReport.legacy, true);
+      assert.equal(resLegacy.brokerReport.restartRecommended, true);
+      assert.match(legacyLogs.join("\n"), /旧版本/);
+    });
   } finally {
     rmSync(work, { recursive: true, force: true });
   }

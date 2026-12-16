@@ -488,6 +488,10 @@ export async function runPermissionGuide({
   revealFinderFn = revealPathInFinder,
   inspectCodesignFn = inspectCodesign,
   readPlistBundleIdFn = null,
+  probeBrokerFn = null,
+  socketPath = BROKER_SOCKET_PATH,
+  expectedRuntimeDir = null,
+  installDir = path.join(process.env.HOME || homedir(), ".gemini", "codex-style-computer-use"),
   isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY),
   inputStream = process.stdin,
   outputStream = process.stdout,
@@ -506,6 +510,7 @@ export async function runPermissionGuide({
       repairedKinds: [],
       skippedKinds: [],
       abortedByUser: false,
+      brokerReport: null,
     };
   }
   const normalizedKind = String(kind || "all").trim();
@@ -788,21 +793,25 @@ export async function runPermissionGuide({
   }
 
   const finalStatus = didMutateOrOpen ? await runProbe({ register: false }) : initialStatus;
-  printStatusBlock("\n[最终权限复检结果]", finalStatus, helperAppPath, signingLabel, log);
+  const brokerReport = await probeBrokerRuntimeStatus({
+    finalStatus,
+    helperAppPath,
+    socketPath,
+    expectedRuntimeDir,
+    installDir,
+    probeBrokerFn,
+    env,
+  });
+  printMultiSubjectFinalReport({
+    finalStatus,
+    helperAppPath,
+    signingLabel,
+    brokerReport,
+    abortedByUser,
+    log,
+  });
 
   const ok = Boolean(finalStatus.reliable && finalStatus.missing.length === 0 && !abortedByUser);
-  if (!finalStatus.reliable) {
-    log("\n[未完成] 无法可靠确认 CUADesktopHelper 权限状态，请排查后重跑 npm run permissions:guide。");
-  } else if (abortedByUser) {
-    log(
-      `\n[未完成] 用户已提前退出${finalStatus.missing.length > 0 ? `，仍有未授权项: ${finalStatus.missing.join(", ")}` : ""}。`
-    );
-  } else if (finalStatus.missing.length > 0) {
-    log(`\n[未完成] CUADesktopHelper 仍有未授权项: ${finalStatus.missing.join(", ")}`);
-    log("  • 重新进入闭环引导: npm run permissions:guide");
-  } else {
-    log("\n[完成] CUADesktopHelper 三项系统权限均已生效！");
-  }
 
   return {
     ok,
@@ -815,7 +824,418 @@ export async function runPermissionGuide({
     repairedKinds,
     skippedKinds,
     abortedByUser,
+    brokerReport,
   };
+}
+
+function isOfflineBrokerError(err) {
+  const rawErrMsg = err instanceof Error ? err.message : String(err || "");
+  const errSig = `${err?.code || ""} ${rawErrMsg}`;
+  return Boolean(
+    err?.code === "BROKER_UNAVAILABLE" ||
+      err?.code === "ENOENT" ||
+      err?.code === "ECONNREFUSED" ||
+      err?.code === "ENOTSOCK" ||
+      /ENOENT|ECONNREFUSED|ENOTSOCK|BROKER_UNAVAILABLE/iu.test(errSig)
+  );
+}
+
+function isLegacyMethodError(err) {
+  const rawErrMsg = err instanceof Error ? err.message : String(err || "");
+  return Boolean(
+    err?.rpcCode === -32601 || /Unknown broker method|Method not found/iu.test(rawErrMsg)
+  );
+}
+
+async function querySidecarInfo({
+  socketPath = BROKER_SOCKET_PATH,
+  probePermissions = false,
+  timeoutMs = 2000,
+  previewScope = "doctor-probe",
+  querySidecarInfoFn = null,
+} = {}) {
+  if (typeof querySidecarInfoFn === "function") {
+    try {
+      const rawInfo = await querySidecarInfoFn(
+        probePermissions ? { socketPath, probePermissions: true } : { socketPath }
+      );
+      return { rawInfo, queryError: null };
+    } catch (err) {
+      return { rawInfo: null, queryError: err };
+    }
+  }
+  const client = new BrokerRpcClient({
+    socketPath,
+    autoSpawn: false,
+    enableFallback: false,
+    previewScope,
+  });
+  try {
+    const rawInfo = await client.request(
+      "sidecar/info",
+      probePermissions ? { probePermissions: true } : {},
+      timeoutMs
+    );
+    return { rawInfo, queryError: null };
+  } catch (err) {
+    return { rawInfo: null, queryError: err };
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+async function probeBrokerRuntimeStatus({
+  finalStatus,
+  helperAppPath,
+  socketPath = BROKER_SOCKET_PATH,
+  expectedRuntimeDir = null,
+  installDir = null,
+  probeBrokerFn = null,
+  env = process.env,
+}) {
+  const effectiveSocketPath =
+    socketPath !== BROKER_SOCKET_PATH
+      ? socketPath
+      : env?.AGY_CUA_BROKER_SOCK || process.env.AGY_CUA_BROKER_SOCK || BROKER_SOCKET_PATH;
+  const shouldQueryBroker =
+    typeof probeBrokerFn === "function" ||
+    effectiveSocketPath !== BROKER_SOCKET_PATH ||
+    Boolean(env?.AGY_CUA_BROKER_SOCK || process.env.AGY_CUA_BROKER_SOCK) ||
+    (!process.env.NODE_TEST_CONTEXT && !env?.NODE_TEST_CONTEXT);
+
+  if (!shouldQueryBroker) {
+    return {
+      online: false,
+      offline: true,
+      legacy: false,
+      state: "offline",
+      restartRecommended: false,
+      driftDetected: false,
+      errorCode: "BROKER_OFFLINE",
+      skippedInTestContext: true,
+      pid: null,
+      runtimeDir: null,
+      helperPath: null,
+      helperConnected: false,
+      residentCapabilities: null,
+      components: null,
+    };
+  }
+
+  const { rawInfo, queryError } = await querySidecarInfo({
+    socketPath: effectiveSocketPath,
+    probePermissions: true,
+    timeoutMs: 4500,
+    previewScope: "permissions-check",
+    querySidecarInfoFn: probeBrokerFn,
+  });
+
+  const secretToken = typeof rawInfo?.uiToken === "string" ? rawInfo.uiToken : "";
+  if (queryError) {
+    if (isOfflineBrokerError(queryError)) {
+      return {
+        online: false,
+        offline: true,
+        legacy: false,
+        state: "offline",
+        restartRecommended: false,
+        driftDetected: false,
+        errorCode: "BROKER_OFFLINE",
+        pid: null,
+        runtimeDir: null,
+        helperPath: null,
+        helperConnected: false,
+        residentCapabilities: null,
+        components: null,
+      };
+    }
+    const legacy = isLegacyMethodError(queryError);
+    return {
+      online: legacy,
+      offline: false,
+      legacy,
+      state: legacy ? "legacy_broker" : "probe_error",
+      restartRecommended: legacy,
+      driftDetected: false,
+      errorCode: legacy ? "LEGACY_BROKER" : classifySafeRpcErrorCode(queryError),
+      errorMessage: redactToken(
+        queryError instanceof Error ? queryError.message : String(queryError),
+        secretToken
+      ),
+      pid: null,
+      runtimeDir: null,
+      helperPath: null,
+      helperConnected: false,
+      residentCapabilities: null,
+      components: null,
+    };
+  }
+
+  if (!rawInfo || typeof rawInfo !== "object" || Array.isArray(rawInfo)) {
+    return {
+      online: false,
+      offline: false,
+      legacy: false,
+      state: "probe_error",
+      restartRecommended: false,
+      driftDetected: false,
+      errorCode: "INVALID_RESPONSE",
+      pid: null,
+      runtimeDir: null,
+      helperPath: null,
+      helperConnected: false,
+      residentCapabilities: null,
+      components: null,
+    };
+  }
+
+  const brokerRuntimeCanon = canonicalizeRuntimePath(rawInfo.runtimeDir);
+  const brokerHelperCanon = canonicalizeRuntimePath(rawInfo.helperPath);
+  const helperAppCanon = canonicalizeRuntimePath(helperAppPath);
+  const resolvedInstallCanon = installDir ? canonicalizeRuntimePath(installDir) : null;
+  const expectedDirCanon = expectedRuntimeDir
+    ? canonicalizeRuntimePath(expectedRuntimeDir)
+    : resolvedInstallCanon &&
+        existsSync(resolvedInstallCanon) &&
+        helperAppCanon?.startsWith(`${resolvedInstallCanon}${path.sep}`)
+      ? resolvedInstallCanon
+      : null;
+
+  const runtimeDirMismatch = Boolean(
+    expectedDirCanon && brokerRuntimeCanon && brokerRuntimeCanon !== expectedDirCanon
+  );
+  const helperPathMismatch = Boolean(
+    brokerHelperCanon && helperAppCanon && brokerHelperCanon !== helperAppCanon
+  );
+  const brokerDisk = brokerRuntimeCanon ? inspectRuntimeDirectory(brokerRuntimeCanon) : null;
+  const fingerprintDrift = Boolean(
+    brokerDisk?.exists &&
+      brokerDisk.fingerprint &&
+      rawInfo.runtimeFingerprint &&
+      (rawInfo.runtimeFingerprint !== brokerDisk.fingerprint ||
+        (rawInfo.packageVersion && rawInfo.packageVersion !== brokerDisk.version))
+  );
+  const driftDetected = runtimeDirMismatch || helperPathMismatch || fingerprintDrift;
+
+  const permissionsReport =
+    rawInfo.permissionsReport && typeof rawInfo.permissionsReport === "object"
+      ? redactDiagnosticValue(rawInfo.permissionsReport, secretToken)
+      : null;
+
+  if (!permissionsReport) {
+    return {
+      online: true,
+      offline: false,
+      legacy: true,
+      state: "legacy_broker",
+      restartRecommended: true,
+      driftDetected,
+      errorCode: "LEGACY_BROKER",
+      pid: Number.isInteger(rawInfo.brokerPid) ? rawInfo.brokerPid : null,
+      runtimeDir: brokerRuntimeCanon,
+      helperPath: brokerHelperCanon,
+      helperConnected: Boolean(rawInfo.helperConnected),
+      residentCapabilities: null,
+      components: null,
+    };
+  }
+
+  const components = permissionsReport.components || {};
+  const helperComp = components.desktopHelper || null;
+  const residentConnected = Boolean(
+    rawInfo.helperConnected && helperComp && helperComp.status !== "unavailable"
+  );
+  const rawHelperCaps =
+    helperComp?.capabilities ||
+    (helperComp?.preflight || helperComp?.activeCapabilities
+      ? {
+          accessibilityTrusted: helperComp?.preflight?.accessibility,
+          screenRecordingPreflight: helperComp?.preflight?.screenRecording,
+          inputMonitoringPreflight: helperComp?.preflight?.inputMonitoring,
+          mouseTapActive: helperComp?.activeCapabilities?.mouseTapActive,
+          keyTapActive: helperComp?.activeCapabilities?.keyTapActive,
+          hotkeyActive: helperComp?.activeCapabilities?.hotkeyActive,
+        }
+      : null);
+  const residentCaps = classifyHelperCapabilities(rawHelperCaps);
+  const residentPreflightOk = Boolean(
+    residentConnected &&
+      residentCaps.preflight.accessibility === true &&
+      residentCaps.preflight.screenRecording === true &&
+      residentCaps.preflight.inputMonitoring === true
+  );
+  const residentTapActive = Boolean(
+    residentCaps.active.mouseTapActive && residentCaps.active.keyTapActive
+  );
+  const freshAllGranted = Boolean(finalStatus?.reliable && finalStatus?.missing?.length === 0);
+
+  let state;
+  let restartRecommended = false;
+  if (freshAllGranted) {
+    if (!residentPreflightOk) {
+      state = "restart_required";
+      restartRecommended = true;
+    } else if (!residentTapActive) {
+      state = "tap_inactive";
+      restartRecommended = true;
+    } else {
+      state = "synced_enhanced";
+    }
+  } else {
+    state = residentConnected ? "incomplete" : "helper_disconnected";
+  }
+
+  return redactDiagnosticValue(
+    {
+      online: true,
+      offline: false,
+      legacy: false,
+      state,
+      restartRecommended,
+      driftDetected,
+      driftReasons: {
+        runtimeDirMismatch,
+        helperPathMismatch,
+        fingerprintDrift,
+      },
+      pid: Number.isInteger(rawInfo.brokerPid) ? rawInfo.brokerPid : null,
+      runtimeDir: brokerRuntimeCanon,
+      packageVersion: typeof rawInfo.packageVersion === "string" ? rawInfo.packageVersion : null,
+      runtimeFingerprint:
+        typeof rawInfo.runtimeFingerprint === "string" ? rawInfo.runtimeFingerprint : null,
+      helperPath: brokerHelperCanon,
+      helperConnected: residentConnected,
+      helperStatus: helperComp?.status || "unavailable",
+      residentCapabilities: residentCaps,
+      components,
+      hostContext: permissionsReport.hostContext || null,
+    },
+    secretToken
+  );
+}
+
+function formatOcuComponentStatus(comp) {
+  const status = comp?.status || "unprobed";
+  if (status === "verified") return "✅ 已验证";
+  if (status === "degraded") {
+    return `❌ 异常${comp?.lastError ? ` (${comp.lastError})` : ""}`;
+  }
+  return `⏳ 待实际调用验证 (${status})`;
+}
+
+function formatTriBool(val) {
+  if (val === true) return "✅ 已授权";
+  if (val === false) return "❌ 未授权";
+  return "⚠️ 未确认";
+}
+
+function printMultiSubjectFinalReport({
+  finalStatus,
+  helperAppPath,
+  signingLabel,
+  brokerReport,
+  abortedByUser,
+  log,
+}) {
+  printStatusBlock(
+    "\n[最终权限复检结果 · ① CUADesktopHelper.app（新进程实测）]",
+    finalStatus,
+    helperAppPath,
+    signingLabel,
+    log
+  );
+
+  log("\n[② 在线 Broker 常驻运行态]");
+  if (!brokerReport || brokerReport.offline) {
+    log("  ⏳ Broker 当前离线（未自动拉起），运行态待实际使用时验证。");
+  } else if (brokerReport.legacy) {
+    log(
+      `  ⚠️ Broker 在线 (pid=${brokerReport.pid ?? "unknown"}) 但为旧版本（不支持实时能力探针），请重启 Broker 或宿主（Paseo / Antigravity）。`
+    );
+  } else if (!brokerReport.online) {
+    log(`  ⚠️ 无法探测运行中 Broker (${brokerReport.errorCode || "RPC_ERROR"})。`);
+  } else {
+    const tap = brokerReport.residentCapabilities?.active || {};
+    if (brokerReport.state === "restart_required") {
+      log(
+        `  ⚠️ 新授权已生效，但后台常驻 Helper 尚未刷新缓存 (pid=${brokerReport.pid ?? "unknown"}, status=${brokerReport.helperStatus})；请重启 Broker 或重启宿主（Paseo / Antigravity）。`
+      );
+    } else if (brokerReport.state === "tap_inactive") {
+      log(
+        `  ⚠️ 常驻 Helper 预检已通过，但事件监听未就绪 (mouseTap=${Boolean(tap.mouseTapActive)}, keyTap=${Boolean(tap.keyTapActive)})，建议检查/重启 Helper 或 Broker。`
+      );
+    } else if (brokerReport.state === "synced_enhanced") {
+      log(
+        `  ✅ 常驻 Helper 已同步并激活监听 (pid=${brokerReport.pid ?? "unknown"}, mouseTap=${Boolean(tap.mouseTapActive)}, keyTap=${Boolean(tap.keyTapActive)})，无需重启。`
+      );
+    } else {
+      log(
+        `  • 状态=${brokerReport.helperStatus} · connected=${brokerReport.helperConnected} · mouseTap=${Boolean(tap.mouseTapActive)} · keyTap=${Boolean(tap.keyTapActive)}`
+      );
+    }
+    if (brokerReport.driftDetected) {
+      log(
+        "  ⚠️ 检测到运行中 Broker 存在路径或源码漂移，建议运行 npm run permissions:guide -- --doctor 查看详情。"
+      );
+    }
+  }
+
+  const comps = brokerReport?.components || null;
+  log("\n[③ Open Computer Use.app]");
+  if (!comps) {
+    log("  ⏳ Broker 离线或为旧版，未返回组件报告，状态待实际运行时验证。");
+  } else {
+    log(`  • 动作执行 (ocuAction): ${formatOcuComponentStatus(comps.ocuAction)}`);
+    log(`  • 屏幕流 (ocuStream): ${formatOcuComponentStatus(comps.ocuStream)}`);
+  }
+
+  log("\n[④ 当前宿主（JXA）]");
+  if (!comps?.jxa) {
+    log("  ⏳ Broker 离线或为旧版，未返回宿主报告，宿主权限待运行时验证。");
+  } else {
+    const jxa = comps.jxa;
+    log(
+      `  • 宿主进程: ${jxa.hostAppName || jxa.host || "unknown"} · 辅助功能=${formatTriBool(jxa.accessibility)} · 录屏=${formatTriBool(jxa.screenRecording)}`
+    );
+  }
+
+  const ocuDegraded =
+    comps?.ocuAction?.status === "degraded" || comps?.ocuStream?.status === "degraded";
+  const ocuUnprobed =
+    comps &&
+    (comps.ocuAction?.status === "unprobed" || comps.ocuStream?.status === "unprobed");
+  const jxaDenied = comps?.jxa?.accessibility === false;
+
+  if (!finalStatus.reliable) {
+    log("\n[未完成] 无法可靠确认 CUADesktopHelper 权限状态，请排查后重跑 npm run permissions:guide。");
+  } else if (abortedByUser) {
+    log(
+      `\n[未完成] 用户已提前退出${finalStatus.missing.length > 0 ? `，仍有未授权项: ${finalStatus.missing.join(", ")}` : ""}。`
+    );
+  } else if (finalStatus.missing.length > 0) {
+    log(`\n[未完成] CUADesktopHelper 仍有未授权项: ${finalStatus.missing.join(", ")}`);
+    log("  • 重新进入闭环引导: npm run permissions:guide");
+  } else if (brokerReport?.restartRecommended || brokerReport?.driftDetected) {
+    log(
+      "\n[完成（需重启刷新常驻运行态）] CUADesktopHelper 新进程三项系统权限已生效；请按上方提示重启 Broker 或宿主后再使用。"
+    );
+  } else if (brokerReport?.offline) {
+    log(
+      "\n[完成（运行态待验证）] CUADesktopHelper 新进程三项系统权限已生效；Broker 当前离线，将在下次使用时自动启用。"
+    );
+  } else if (!brokerReport?.online) {
+    log(
+      "\n[完成（运行态未确认）] CUADesktopHelper 新进程三项系统权限已生效；在线 Broker 探测异常，建议运行 npm run permissions:guide -- --doctor。"
+    );
+  } else if (jxaDenied || ocuDegraded) {
+    log(
+      "\n[部分未就绪] CUADesktopHelper 三项系统权限已生效，但宿主或 Open Computer Use.app 仍存在未就绪/异常项，请按上方明细处理。"
+    );
+  } else {
+    log(
+      `\n[完成] CUADesktopHelper 新进程与在线 Broker 常驻能力均已就绪！${ocuUnprobed ? "（Open Computer Use.app 状态将在首次实际调用时验证）" : ""}`
+    );
+  }
 }
 
 function redactToken(text, token) {
@@ -927,29 +1347,13 @@ export async function runDoctor({
     }
   }
 
-  let rawInfo = null;
-  let queryError = null;
-  if (typeof querySidecarInfoFn === "function") {
-    try {
-      rawInfo = await querySidecarInfoFn({ socketPath });
-    } catch (err) {
-      queryError = err;
-    }
-  } else {
-    const client = new BrokerRpcClient({
-      socketPath,
-      autoSpawn: false,
-      enableFallback: false,
-      previewScope: "doctor-probe",
-    });
-    try {
-      rawInfo = await client.request("sidecar/info", {}, 2000);
-    } catch (err) {
-      queryError = err;
-    } finally {
-      await client.close().catch(() => {});
-    }
-  }
+  const { rawInfo, queryError } = await querySidecarInfo({
+    socketPath,
+    probePermissions: false,
+    timeoutMs: 2000,
+    previewScope: "doctor-probe",
+    querySidecarInfoFn,
+  });
 
   const secretToken = typeof rawInfo?.uiToken === "string" ? rawInfo.uiToken : "";
   const brokerState = {
@@ -967,22 +1371,12 @@ export async function runDoctor({
 
   if (queryError) {
     const rawErrMsg = queryError instanceof Error ? queryError.message : String(queryError);
-    const errSig = `${queryError?.code || ""} ${rawErrMsg}`;
-    if (
-      queryError?.code === "BROKER_UNAVAILABLE" ||
-      queryError?.code === "ENOENT" ||
-      queryError?.code === "ECONNREFUSED" ||
-      queryError?.code === "ENOTSOCK" ||
-      /ENOENT|ECONNREFUSED|ENOTSOCK|BROKER_UNAVAILABLE/iu.test(errSig)
-    ) {
+    if (isOfflineBrokerError(queryError)) {
       issues.push({
         code: "BROKER_OFFLINE",
         message: `Broker 未运行 (${redactToken(socketPath, secretToken)})。`,
       });
-    } else if (
-      queryError?.rpcCode === -32601 ||
-      /Unknown broker method|Method not found/iu.test(rawErrMsg)
-    ) {
+    } else if (isLegacyMethodError(queryError)) {
       brokerState.online = true;
       brokerState.legacy = true;
       issues.push({
