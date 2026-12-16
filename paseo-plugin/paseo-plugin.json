@@ -2,6 +2,10 @@
   "id": "computer-use-background",
   "name": "Background Computer Use",
   "description": "Non-intrusive background macOS desktop automation with a per-agent live preview panel and human takeover controls.",
+  "media": [
+    "docs/images/panel.png",
+    "docs/images/settings.png"
+  ],
   "translations": {
     "zh-CN": {
       "name": "后台无感 Computer Use",

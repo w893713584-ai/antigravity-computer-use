@@ -341,7 +341,7 @@ export function ComputerUsePanel({
                     fontWeight: "600",
                   }}
                 >
-                  重试
+                  Retry
                 </Text>
               </Pressable>
               <Pressable
@@ -351,7 +351,7 @@ export function ComputerUsePanel({
                 style={styles.btn}
               >
                 <Icon name="Shield" size={13} color={theme.colors.foreground} />
-                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>检查权限</Text>
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>Check Permissions</Text>
               </Pressable>
             </View>
           </View>

@@ -103,7 +103,7 @@ export function mountLivePreviewIframe(
         if (!destroyed && !readyReceived && !isHidden) {
           emitDiagnostic({
             kind: "ready_timeout",
-            message: "实时小窗初始化超时（5s 未收到页面就绪信号）。可点击「重试」或检查权限。",
+            message: "Live mini-window initialization timed out (no ready signal within 5s). Click Retry or check permissions.",
           });
         }
       }, readyMs);
@@ -115,7 +115,7 @@ export function mountLivePreviewIframe(
         if (!destroyed && !stateReceived && !isHidden) {
           emitDiagnostic({
             kind: "state_timeout",
-            message: "小窗鉴权或会话状态同步超时（Token 可能失效或 Broker 忙）。可点击「重试」或检查权限。",
+            message: "Mini-window auth or session sync timed out (invalid token or busy broker). Click Retry or check permissions.",
           });
         }
       }, stateMs);
@@ -127,7 +127,7 @@ export function mountLivePreviewIframe(
         if (!destroyed && hasTarget && !isPaused && !isHidden && !frameReceived) {
           emitDiagnostic({
             kind: "frame_timeout",
-            message: "暂未收到后台窗口首帧画面。可点击「重试」或检查「录屏与系统录音」权限。",
+            message: "No frame received from the background window yet. Click Retry or check Screen Recording permission.",
           });
         }
       }, frameMs);
@@ -138,7 +138,7 @@ export function mountLivePreviewIframe(
     if (destroyed) return;
     emitDiagnostic({
       kind: "load_error",
-      message: "本地实时小窗加载失败，请点击「重试」或检查权限。",
+      message: "Failed to load the local live mini-window. Click Retry or check permissions.",
     });
   };
 

@@ -99,13 +99,13 @@ export function createCuaTimelineMessage(
             <Pressable
               key={`cua-${index}`}
               accessibilityRole="button"
-              accessibilityLabel={`${seg.label} — 在右侧小窗打开`}
+              accessibilityLabel={`${seg.label} — Open in Side Panel`}
               onPress={() => handleOpen(seg.scope)}
               style={styles.linkButton}
             >
               <Icon name="Monitor" size={14} color={theme.colors.accent} />
               <Text style={styles.linkLabel}>{seg.label}</Text>
-              <Text style={styles.linkHint}>右侧小窗</Text>
+              <Text style={styles.linkHint}>Side Panel</Text>
             </Pressable>
           );
         })}

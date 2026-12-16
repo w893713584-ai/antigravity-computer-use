@@ -12,6 +12,7 @@
     "paseo-plugin.json",
     "OVERVIEW.md",
     "OVERVIEW.zh-CN.md",
+    "docs/",
     "icon.svg",
     "index.client.tsx",
     "index.server.ts",
