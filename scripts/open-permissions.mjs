@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 
-import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { BrokerRpcClient } from "../src/broker-client.mjs";
 import {
   BROKER_SOCKET_PATH,
@@ -20,13 +18,16 @@ import {
 } from "../src/constants.mjs";
 import { DesktopHelperClient } from "../src/desktop-helper-client.mjs";
 import {
+  classifyHelperCapabilities,
+  isValidMacOsBundleId,
   MACOS_PERMISSION_KINDS,
   MACOS_PERMISSION_SPECS,
   openMacOsPermissionSettings,
+  resetMacOsPermissionEntry,
+  revealPathInFinder,
 } from "../src/macos-permissions.mjs";
-import { inspectCodesign } from "../src/native-distribution.mjs";
+import { inspectCodesign, inspectInfoPlist } from "../src/native-distribution.mjs";
 
-const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = PROJECT_ROOT || path.resolve(__dirname, "..");
 
@@ -66,13 +67,55 @@ export function resolveDesktopHelperAppPath({
   return repoApp;
 }
 
+function resolveSigningMode(signInfo) {
+  if (["adhoc", "local_cert", "developer_id", "unknown"].includes(signInfo?.signingMode)) {
+    return signInfo.signingMode;
+  }
+  if (signInfo?.adhoc) return "adhoc";
+  if (signInfo?.teamId) return "developer_id";
+  if (Array.isArray(signInfo?.authorities) && signInfo.authorities.length > 0) return "local_cert";
+  return "unknown";
+}
+
+function buildUnreliableProbeResult({
+  probeError,
+  bundleId = null,
+  viaLaunchServices = true,
+  registerStatus = "skipped",
+  registerError = null,
+}) {
+  return {
+    ok: false,
+    reliable: false,
+    viaLaunchServices,
+    registered: false,
+    registerStatus,
+    registerError,
+    bundleId,
+    probeError: probeError || "helper_unavailable",
+    accessibility: null,
+    screenRecording: null,
+    inputMonitoring: null,
+    capabilities: null,
+    activeCapabilities: null,
+    missing: [],
+    unknownKinds: [...MACOS_PERMISSION_KINDS],
+  };
+}
+
 export async function probeOrRegisterHelperPermissions({
   helperAppPath = null,
   helperBinPath,
   register = true,
+  requestKind = "all",
   execFileAsyncFn = null,
   desktopHelperClientFactory = null,
+  platform = process.platform,
 } = {}) {
+  const normalizedRequestKind = String(requestKind || "all").trim();
+  if (normalizedRequestKind !== "all" && !MACOS_PERMISSION_SPECS[normalizedRequestKind]) {
+    throw new Error(`不支持的权限类型: ${normalizedRequestKind}`);
+  }
   if (!helperBinPath || !existsSync(helperBinPath)) {
     throw new Error(`未找到 CUADesktopHelper 可执行文件: ${helperBinPath || "(empty)"}`);
   }
@@ -82,64 +125,353 @@ export async function probeOrRegisterHelperPermissions({
       ? path.resolve(helperBinPath, "..", "..", "..")
       : null);
 
-  // On macOS, probe/register via LaunchServices (`DesktopHelperClient`) so TCC evaluates
-  // `CUADesktopHelper.app`'s own bundle identity rather than inheriting the calling shell/host.
-  if (!execFileAsyncFn && process.platform === "darwin" && resolvedAppPath && existsSync(resolvedAppPath)) {
-    const client =
-      typeof desktopHelperClientFactory === "function"
-        ? desktopHelperClientFactory({ appPath: resolvedAppPath, binPath: helperBinPath })
-        : new DesktopHelperClient({
-            appPath: resolvedAppPath,
-            binPath: helperBinPath,
-            autoRestart: false,
-          });
-    try {
-      let diag = await client.start();
-      if (diag?.available) {
-        if (register && typeof client.requestPermission === "function") {
-          try {
-            await client.requestPermission("all");
-          } catch {}
-          diag = client.getDiagnostics();
-        }
-        const caps = diag?.capabilities || {};
-        const accessibility = Boolean(caps.accessibilityTrusted);
-        const screenRecording = Boolean(caps.screenRecordingPreflight);
-        const inputMonitoring = Boolean(
-          caps.inputMonitoringPreflight || caps.mouseTapActive || caps.keyTapActive
-        );
-        const statusMap = { accessibility, screenRecording, inputMonitoring };
-        return {
-          ok: true,
-          registered: Boolean(register),
-          viaLaunchServices: true,
-          accessibility,
-          screenRecording,
-          inputMonitoring,
-          missing: MACOS_PERMISSION_KINDS.filter((k) => !statusMap[k]),
-        };
-      }
-    } catch {
-      // Fall back to direct binary invocation if LaunchServices handshake fails
-    } finally {
-      await client.close().catch(() => {});
-    }
+  if (typeof execFileAsyncFn === "function") {
+    const flag = register ? "--register-permissions" : "--check-permissions";
+    const { stdout } = await execFileAsyncFn(helperBinPath, [flag], { timeout: 8000 });
+    const parsed = JSON.parse(String(stdout || "").trim() || "{}");
+    const reliable = parsed?.reliable !== false;
+    const toVal = (k) => (reliable ? Boolean(parsed?.[k]) : parsed?.[k] ?? null);
+    const accessibility = toVal("accessibility");
+    const screenRecording = toVal("screenRecording");
+    const inputMonitoring = toVal("inputMonitoring");
+    const statusMap = { accessibility, screenRecording, inputMonitoring };
+    return {
+      ok: Boolean(parsed?.ok) && reliable,
+      reliable,
+      viaLaunchServices: false,
+      registered: reliable && Boolean(parsed?.registered ?? register),
+      registerStatus: parsed?.registerStatus || (register ? "ok" : "skipped"),
+      registerError: parsed?.registerError || null,
+      bundleId: parsed?.bundleId || null,
+      probeError: parsed?.probeError || null,
+      accessibility,
+      screenRecording,
+      inputMonitoring,
+      capabilities: parsed?.capabilities || null,
+      activeCapabilities: parsed?.activeCapabilities || null,
+      missing: reliable
+        ? Array.isArray(parsed?.missing)
+          ? parsed.missing
+          : MACOS_PERMISSION_KINDS.filter((k) => !statusMap[k])
+        : [],
+      unknownKinds: reliable
+        ? []
+        : Array.isArray(parsed?.unknownKinds)
+          ? parsed.unknownKinds
+          : [...MACOS_PERMISSION_KINDS],
+    };
   }
 
-  const execFn = execFileAsyncFn || execFileAsync;
-  const flag = register ? "--register-permissions" : "--check-permissions";
-  const { stdout } = await execFn(helperBinPath, [flag], { timeout: 8000 });
-  const parsed = JSON.parse(String(stdout || "").trim() || "{}");
+  if (platform !== "darwin") {
+    return buildUnreliableProbeResult({ probeError: "non_darwin", viaLaunchServices: false });
+  }
+
+  // On macOS, probe/register ONLY via LaunchServices (`DesktopHelperClient`) so TCC evaluates
+  // `CUADesktopHelper.app`'s own bundle identity; never fall back to direct binary execution.
+  if (!resolvedAppPath || !existsSync(resolvedAppPath)) {
+    return buildUnreliableProbeResult({ probeError: "helper_app_bundle_missing" });
+  }
+
+  const client =
+    typeof desktopHelperClientFactory === "function"
+      ? desktopHelperClientFactory({ appPath: resolvedAppPath, binPath: helperBinPath })
+      : new DesktopHelperClient({
+          appPath: resolvedAppPath,
+          binPath: helperBinPath,
+          autoRestart: false,
+        });
+
+  try {
+    let diag = await client.start();
+    if (!diag?.available) {
+      return buildUnreliableProbeResult({
+        probeError: diag?.reason || "helper_unavailable",
+        bundleId: diag?.bundleId || null,
+      });
+    }
+
+    let registerStatus = "skipped";
+    let registerError = null;
+    if (register && typeof client.requestPermission === "function") {
+      try {
+        await client.requestPermission(normalizedRequestKind);
+        registerStatus = "ok";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        registerStatus = /timeout|timed out/iu.test(msg) ? "timeout" : "failed";
+        registerError = msg;
+      }
+      diag = typeof client.getDiagnostics === "function" ? client.getDiagnostics() : diag;
+      if (!diag?.available) {
+        return buildUnreliableProbeResult({
+          probeError: diag?.reason || registerError || "helper_unavailable",
+          bundleId: diag?.bundleId || null,
+          registerStatus,
+          registerError,
+        });
+      }
+    }
+
+    const caps = diag?.capabilities || {};
+    const classified = classifyHelperCapabilities(caps);
+    const accessibility = Boolean(classified.preflight.accessibility);
+    const screenRecording = Boolean(classified.preflight.screenRecording);
+    const inputMonitoring = Boolean(classified.preflight.inputMonitoring);
+    const statusMap = { accessibility, screenRecording, inputMonitoring };
+    return {
+      ok: true,
+      reliable: true,
+      viaLaunchServices: true,
+      registered: registerStatus === "ok",
+      registerStatus,
+      registerError,
+      bundleId: diag?.bundleId || null,
+      probeError: null,
+      accessibility,
+      screenRecording,
+      inputMonitoring,
+      capabilities: { ...caps },
+      activeCapabilities: classified.active,
+      missing: MACOS_PERMISSION_KINDS.filter((k) => !statusMap[k]),
+      unknownKinds: [],
+    };
+  } catch (err) {
+    return buildUnreliableProbeResult({
+      probeError: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    await client.close?.().catch(() => {});
+  }
+}
+
+async function defaultReadPlistBundleId(appPath) {
+  const plist = await inspectInfoPlist(appPath);
+  return typeof plist?.CFBundleIdentifier === "string" ? plist.CFBundleIdentifier.trim() : null;
+}
+
+export async function verifyHelperIdentityForReset({
+  helperAppPath,
+  probedBundleId = null,
+  requireProbedBundleId = false,
+  inspectCodesignFn = inspectCodesign,
+  readPlistBundleIdFn = null,
+} = {}) {
+  const canonicalAppPath = canonicalizeRuntimePath(helperAppPath);
+  if (!canonicalAppPath || !canonicalAppPath.endsWith(".app") || !existsSync(canonicalAppPath)) {
+    return { ok: false, reason: "invalid_helper_bundle_path", bundleId: null, appPath: canonicalAppPath };
+  }
+  const helperBinPath = path.join(canonicalAppPath, "Contents", "MacOS", "CUADesktopHelper");
+  if (!existsSync(helperBinPath)) {
+    return { ok: false, reason: "helper_binary_missing", bundleId: null, appPath: canonicalAppPath };
+  }
+  const readPlist =
+    typeof readPlistBundleIdFn === "function" ? readPlistBundleIdFn : defaultReadPlistBundleId;
+  const rawPlistId = await readPlist(canonicalAppPath);
+  const plistBundleId = typeof rawPlistId === "string" ? rawPlistId.trim() : "";
+  if (!isValidMacOsBundleId(plistBundleId)) {
+    return { ok: false, reason: "invalid_plist_bundle_id", bundleId: null, appPath: canonicalAppPath };
+  }
+  const signInfo = await inspectCodesignFn(canonicalAppPath);
+  if (!signInfo?.valid) {
+    return {
+      ok: false,
+      reason: "invalid_codesign",
+      bundleId: plistBundleId,
+      appPath: canonicalAppPath,
+      error: signInfo?.error || "codesign_verify_failed",
+    };
+  }
+  const signedId = typeof signInfo.identifier === "string" ? signInfo.identifier.trim() : "";
+  if (!signedId || signedId !== plistBundleId) {
+    return {
+      ok: false,
+      reason: "codesign_identifier_mismatch",
+      bundleId: plistBundleId,
+      signedIdentifier: signedId || null,
+      appPath: canonicalAppPath,
+    };
+  }
+  const cleanProbed = typeof probedBundleId === "string" ? probedBundleId.trim() : "";
+  if (requireProbedBundleId && !cleanProbed) {
+    return {
+      ok: false,
+      reason: "missing_probed_bundle_id",
+      bundleId: plistBundleId,
+      appPath: canonicalAppPath,
+    };
+  }
+  if (cleanProbed && cleanProbed !== plistBundleId) {
+    return {
+      ok: false,
+      reason: "probed_bundle_id_mismatch",
+      bundleId: plistBundleId,
+      probedBundleId: cleanProbed,
+      appPath: canonicalAppPath,
+    };
+  }
   return {
-    ok: Boolean(parsed?.ok),
-    registered: Boolean(parsed?.registered),
-    accessibility: Boolean(parsed?.accessibility),
-    screenRecording: Boolean(parsed?.screenRecording),
-    inputMonitoring: Boolean(parsed?.inputMonitoring),
-    missing: Array.isArray(parsed?.missing)
-      ? parsed.missing
-      : MACOS_PERMISSION_KINDS.filter((k) => !parsed?.[k]),
+    ok: true,
+    bundleId: plistBundleId,
+    appPath: canonicalAppPath,
+    signingMode: resolveSigningMode(signInfo),
   };
+}
+
+function formatPermissionStatusLine(kind, value) {
+  const icon = value === true ? "✅" : value === false ? "❌" : "⚠️";
+  const text = value === true ? "已授权" : value === false ? "未授权" : "无法可靠判断";
+  return `  ${icon} ${CLI_LABELS_ZH[kind]}: ${text}`;
+}
+
+function printStatusBlock(title, status, helperAppPath, signingLabel, log) {
+  log(title);
+  log(`  Helper 路径: ${helperAppPath}`);
+  log(`  签名模式: ${signingLabel}`);
+  for (const k of MACOS_PERMISSION_KINDS) {
+    log(formatPermissionStatusLine(k, status?.[k]));
+  }
+  if (!status?.reliable) {
+    log(
+      `  ⚠️ 探测状态不可靠 (${status?.probeError || "helper_unavailable"})：已禁用自动清理，请排查应用路径/签名后重试。`
+    );
+  }
+}
+
+function normalizeItemAction(raw) {
+  if (typeof raw === "boolean") return raw ? "enter" : "q";
+  if (raw === null || raw === undefined) return "q";
+  const clean = String(raw).trim().toLowerCase();
+  if (clean === "" || clean === "enter" || clean === "retry" || clean === "recheck") return "enter";
+  if (clean === "r" || clean === "reset" || clean === "repair") return "r";
+  if (clean === "f" || clean === "finder") return "f";
+  if (clean === "s" || clean === "skip") return "s";
+  if (clean === "q" || clean === "quit" || clean === "exit") return "q";
+  return "invalid";
+}
+
+function normalizeResetConfirm(raw) {
+  if (raw === true) return true;
+  if (typeof raw !== "string") return false;
+  const clean = raw.trim().toLowerCase();
+  return clean === "y" || clean === "yes";
+}
+
+function logManualRemovalInstructions(helperAppPath, log, detail = "") {
+  if (detail) log(`  ⚠️ ${detail}`);
+  log("  请改为手动处理：");
+  log("    1) 在系统设置该权限列表选中旧的 CUADesktopHelper，点击左下角「−」移出；");
+  log(`    2) 按 F 在 Finder 定位（或点「+」后按 ⌘⇧G 粘贴路径 ${helperAppPath}）拖入重新添加并勾选。`);
+}
+
+async function handleExplicitRepairAction({
+  currentKind,
+  label,
+  spec,
+  helperAppPath,
+  initialBundleId,
+  latestStatus,
+  register,
+  open,
+  runProbe,
+  askAction,
+  openSettingsFn,
+  resetPermissionFn,
+  inspectCodesignFn,
+  readPlistBundleIdFn,
+  openedKinds,
+  repairedKinds,
+  log,
+}) {
+  if (!latestStatus.reliable) {
+    log("  ⚠️ 当前探测状态不可靠，已禁止执行 tccutil reset，请先按 Enter 重试或按 F 定位排查。");
+    return { status: latestStatus, grantedNow: false };
+  }
+  const recheck = await runProbe({ register: false });
+  if (!recheck.reliable || recheck[currentKind] === null) {
+    log("  ⚠️ 复检状态不可靠，已取消清理旧授权，请按 Enter 重试或按 F 定位。");
+    return { status: recheck, grantedNow: false };
+  }
+  if (recheck[currentKind] === true) {
+    log(`  ✅ 检测到「${label}」已经生效，已自动取消 reset！`);
+    return { status: recheck, grantedNow: true };
+  }
+
+  const identity = await verifyHelperIdentityForReset({
+    helperAppPath,
+    probedBundleId: recheck.bundleId || initialBundleId,
+    requireProbedBundleId: Boolean(recheck.viaLaunchServices),
+    inspectCodesignFn,
+    readPlistBundleIdFn,
+  });
+  if (!identity.ok) {
+    logManualRemovalInstructions(
+      helperAppPath,
+      log,
+      `Helper 身份或签名校验未通过 (${identity.reason})，已禁止自动重置。`
+    );
+    return { status: recheck, grantedNow: false };
+  }
+
+  const confirmed = normalizeResetConfirm(
+    await askAction({
+      phase: "confirm_reset",
+      kind: currentKind,
+      label,
+      tccService: spec.tccService,
+      bundleId: identity.bundleId,
+      helperAppPath,
+      status: recheck,
+    })
+  );
+  if (!confirmed) {
+    log(`  已取消清理「${label}」旧授权，保留当前状态。`);
+    return { status: recheck, grantedNow: false };
+  }
+
+  // Re-probe right after confirmation so granting the switch during y/N cannot be wiped by reset.
+  const postConfirmCheck = await runProbe({ register: false });
+  if (!postConfirmCheck.reliable || postConfirmCheck[currentKind] === null) {
+    log("  ⚠️ 确认后复检状态不可靠，已取消清理旧授权，请按 Enter 重试或按 F 定位。");
+    return { status: postConfirmCheck, grantedNow: false };
+  }
+  if (postConfirmCheck[currentKind] === true) {
+    log(`  ✅ 检测到「${label}」在确认期间已经生效，已自动取消 reset！`);
+    return { status: postConfirmCheck, grantedNow: true };
+  }
+  if (postConfirmCheck.bundleId && postConfirmCheck.bundleId !== identity.bundleId) {
+    logManualRemovalInstructions(
+      helperAppPath,
+      log,
+      `Helper Bundle ID 在确认期间发生变化 (${postConfirmCheck.bundleId})，已禁止自动重置。`
+    );
+    return { status: postConfirmCheck, grantedNow: false };
+  }
+
+  const resetRes = await resetPermissionFn(currentKind, identity.bundleId);
+  if (!resetRes?.ok) {
+    logManualRemovalInstructions(
+      helperAppPath,
+      log,
+      `tccutil reset 执行失败 (${resetRes?.error || "unknown"})。`
+    );
+    return { status: recheck, grantedNow: false };
+  }
+
+  repairedKinds.push(currentKind);
+  log(
+    `  ✅ 已清理「${label}」旧授权记录 (${spec.tccService} / ${identity.bundleId})，正在重新登记并打开设置页...`
+  );
+  let nextStatus = recheck;
+  if (register) {
+    nextStatus = await runProbe({ register: true, requestKind: currentKind });
+  }
+  if (open) {
+    const reopenRes = await openSettingsFn(currentKind);
+    if (reopenRes?.ok) {
+      openedKinds.push(currentKind);
+    }
+  }
+  return { status: nextStatus, grantedNow: nextStatus[currentKind] === true };
 }
 
 export async function runPermissionGuide({
@@ -148,9 +480,17 @@ export async function runPermissionGuide({
   open = true,
   helperAppPath = resolveDesktopHelperAppPath(),
   execFileAsyncFn = null,
+  desktopHelperClientFactory = null,
   openSettingsFn = openMacOsPermissionSettings,
   promptNextFn = null,
+  promptActionFn = null,
+  resetPermissionFn = resetMacOsPermissionEntry,
+  revealFinderFn = revealPathInFinder,
+  inspectCodesignFn = inspectCodesign,
+  readPlistBundleIdFn = null,
   isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY),
+  inputStream = process.stdin,
+  outputStream = process.stdout,
   log = console.log,
   platform = process.platform,
   env = process.env,
@@ -158,7 +498,15 @@ export async function runPermissionGuide({
 } = {}) {
   if (platform !== "darwin") {
     log("[permissions] 当前系统不是 macOS，无需配置 TCC 权限。");
-    return { ok: false, reason: "non_darwin", openedKinds: [] };
+    return {
+      ok: false,
+      reason: "non_darwin",
+      helperAppPath,
+      openedKinds: [],
+      repairedKinds: [],
+      skippedKinds: [],
+      abortedByUser: false,
+    };
   }
   const normalizedKind = String(kind || "all").trim();
   if (normalizedKind !== "all" && !MACOS_PERMISSION_SPECS[normalizedKind]) {
@@ -166,19 +514,33 @@ export async function runPermissionGuide({
   }
 
   const helperBinPath = path.join(helperAppPath, "Contents", "MacOS", "CUADesktopHelper");
-  const status = await probeOrRegisterHelperPermissions({
-    helperAppPath,
-    helperBinPath,
-    register,
-    execFileAsyncFn,
-  });
+  const runProbe = ({ register: reg = false, requestKind = "all" } = {}) =>
+    probeOrRegisterHelperPermissions({
+      helperAppPath,
+      helperBinPath,
+      register: reg,
+      requestKind,
+      execFileAsyncFn,
+      desktopHelperClientFactory,
+      platform,
+    });
 
-  log("\n[macOS 权限检测结果]");
-  log(`  Helper 路径: ${helperAppPath}`);
-  for (const k of MACOS_PERMISSION_KINDS) {
-    const ok = Boolean(status[k]);
-    log(`  ${ok ? "✅" : "❌"} ${CLI_LABELS_ZH[k]}: ${ok ? "已授权" : "未授权"}`);
+  let signingLabel = "missing";
+  if (existsSync(helperAppPath)) {
+    try {
+      const signInfo = await inspectCodesignFn(helperAppPath);
+      const mode = resolveSigningMode(signInfo);
+      signingLabel = signInfo?.valid ? mode : `invalid (${mode})`;
+    } catch {
+      signingLabel = "unknown";
+    }
   }
+
+  const initialStatus = await runProbe({ register: false });
+  let latestStatus = initialStatus;
+
+  printStatusBlock("\n[macOS 权限检测结果]", initialStatus, helperAppPath, signingLabel, log);
+
   const hostCtx = detectBrokerHostContext(env);
   if (hostCtx.host === "paseo" || paseoInstalled) {
     log("\n[Paseo 独立运行权限提醒]");
@@ -188,49 +550,271 @@ export async function runPermissionGuide({
 
   const targetKinds =
     normalizedKind === "all"
-      ? MACOS_PERMISSION_KINDS.filter((k) => !status[k])
+      ? MACOS_PERMISSION_KINDS.filter((k) => initialStatus[k] !== true)
       : [normalizedKind];
 
   const openedKinds = [];
-  if (open && targetKinds.length > 0) {
-    const first = targetKinds[0];
-    const firstRes = await openSettingsFn(first);
-    if (firstRes?.ok) {
-      openedKinds.push(first);
-      log(`\n[已打开系统设置] ${CLI_LABELS_ZH[first]}`);
-    } else {
-      log(`\n[打开设置失败] ${CLI_LABELS_ZH[first]}: ${firstRes?.error || "unknown"}`);
-    }
+  const repairedKinds = [];
+  const skippedKinds = [];
+  const registeredKinds = new Set();
+  let abortedByUser = false;
+  let didMutateOrOpen = false;
 
-    const remaining = targetKinds.slice(1);
-    if (remaining.length > 0) {
-      if (isTty && typeof promptNextFn === "function") {
-        for (const nextKind of remaining) {
-          const shouldContinue = await promptNextFn(nextKind, CLI_LABELS_ZH[nextKind]);
-          if (!shouldContinue) break;
-          const res = await openSettingsFn(nextKind);
-          if (res?.ok) {
-            openedKinds.push(nextKind);
-            log(`[已打开系统设置] ${CLI_LABELS_ZH[nextKind]}`);
+  let rl = null;
+  let rlClosed = false;
+  let rlAbort = null;
+  const closeRl = () => {
+    if (!rl) return;
+    try {
+      rl.close();
+    } catch {}
+    rl = null;
+  };
+  const askAction = async (ctx) => {
+    if (typeof promptActionFn === "function") {
+      return promptActionFn(ctx);
+    }
+    if (typeof promptNextFn === "function") {
+      if (ctx.phase === "confirm_reset") return false;
+      const cont = await promptNextFn(ctx.kind, ctx.label, ctx);
+      return cont ? "enter" : "q";
+    }
+    if (!rl && !rlClosed) {
+      rl = readline.createInterface({ input: inputStream, output: outputStream });
+      rl.once("close", () => {
+        rlClosed = true;
+        rlAbort?.abort();
+      });
+      rl.once("SIGINT", () => {
+        rlClosed = true;
+        rlAbort?.abort();
+        closeRl();
+      });
+    }
+    if (rlClosed || rl?.closed || !rl) {
+      return ctx.phase === "confirm_reset" ? "n" : "q";
+    }
+    const ac = new AbortController();
+    rlAbort = ac;
+    try {
+      const promptText =
+        ctx.phase === "confirm_reset"
+          ? `\n⚠️ 将仅清理「${ctx.label}」旧授权记录 (tccutil reset ${ctx.tccService} ${ctx.bundleId})，随后需重新勾选。确认继续？(y/N): `
+          : `\n请勾选「${ctx.label}」后按 Enter 复检（R=清理该项旧授权修复 / F=在Finder定位拖入 / S=跳过 / Q=退出）: `;
+      return await rl.question(promptText, { signal: ac.signal });
+    } catch {
+      return ctx.phase === "confirm_reset" ? "n" : "q";
+    } finally {
+      if (rlAbort === ac) rlAbort = null;
+    }
+  };
+
+  try {
+    if (targetKinds.length > 0) {
+      if (!open) {
+        if (register && latestStatus.reliable !== false) {
+          for (const k of targetKinds) {
+            if (latestStatus[k] !== true) {
+              latestStatus = await runProbe({ register: true, requestKind: k });
+              didMutateOrOpen = true;
+            }
+          }
+        }
+        const pendingRem = targetKinds.filter((k) => latestStatus[k] !== true);
+        if (pendingRem.length > 0) {
+          log("\n[其余待开启权限页面]");
+          for (const rem of pendingRem) {
+            log(`  • ${CLI_LABELS_ZH[rem]} -> npm run permissions:guide -- --kind ${rem}`);
+          }
+        }
+      } else if (!isTty) {
+        const first = targetKinds[0];
+        if (register && latestStatus.reliable !== false && latestStatus[first] !== true) {
+          latestStatus = await runProbe({ register: true, requestKind: first });
+          didMutateOrOpen = true;
+        }
+        const firstRes = await openSettingsFn(first);
+        didMutateOrOpen = true;
+        if (firstRes?.ok) {
+          openedKinds.push(first);
+          log(`\n[已打开系统设置] ${CLI_LABELS_ZH[first]}`);
+        } else {
+          log(`\n[打开设置失败] ${CLI_LABELS_ZH[first]}: ${firstRes?.error || "unknown"}`);
+        }
+        const remaining = targetKinds.slice(1);
+        if (remaining.length > 0) {
+          log("\n[其余待开启权限页面]");
+          for (const rem of remaining) {
+            log(`  • ${CLI_LABELS_ZH[rem]} -> npm run permissions:guide -- --kind ${rem}`);
           }
         }
       } else {
-        log("\n[其余待开启权限页面]");
-        for (const rem of remaining) {
-          log(`  • ${CLI_LABELS_ZH[rem]} -> npm run permissions:guide -- --kind ${rem}`);
+        for (const currentKind of targetKinds) {
+          if (abortedByUser) break;
+          const label = CLI_LABELS_ZH[currentKind];
+          const spec = MACOS_PERMISSION_SPECS[currentKind];
+
+          if (register && latestStatus.reliable !== false && latestStatus[currentKind] !== true) {
+            registeredKinds.add(currentKind);
+            latestStatus = await runProbe({ register: true, requestKind: currentKind });
+            didMutateOrOpen = true;
+            if (latestStatus.registerStatus === "timeout" || latestStatus.registerStatus === "failed") {
+              log(
+                `\n[提示] 请求系统登记「${label}」未即时返回 (${latestStatus.registerStatus})，这不代表拒绝；请在设置页确认开关后按 Enter 复检。`
+              );
+            }
+          }
+
+          const openRes = await openSettingsFn(currentKind);
+          didMutateOrOpen = true;
+          if (openRes?.ok) {
+            openedKinds.push(currentKind);
+            log(`\n[已打开系统设置] ${label}`);
+            log(`  提示：如列表未出现开关，可按 F 在 Finder 定位后拖入 (${helperAppPath})`);
+          } else {
+            log(`\n[打开设置失败] ${label}: ${openRes?.error || "unknown"}`);
+          }
+
+          if (latestStatus[currentKind] === true) {
+            log(`  ✅ ${label} 已授权`);
+            continue;
+          }
+
+          while (latestStatus[currentKind] !== true) {
+            const action = normalizeItemAction(
+              await askAction({
+                phase: "item",
+                kind: currentKind,
+                label,
+                tccService: spec.tccService,
+                helperAppPath,
+                status: latestStatus,
+              })
+            );
+
+            if (action === "invalid") {
+              log("  无效输入，请直接按 Enter 复检，或输入 R / F / S / Q。");
+              continue;
+            }
+            if (action === "s") {
+              skippedKinds.push(currentKind);
+              log(`  ⏭️ 已跳过「${label}」，将在最终汇总中标记为未完成。`);
+              break;
+            }
+            if (action === "q") {
+              abortedByUser = true;
+              log("\n[退出] 已提前结束交互引导，正在执行最终三项复检...");
+              break;
+            }
+            if (action === "f") {
+              const rev = await revealFinderFn(helperAppPath);
+              if (rev?.ok) {
+                log(
+                  `  已在 Finder 定位: ${rev.path}\n  请直接将选中的 CUADesktopHelper.app 拖进设置列表并打开开关，然后按 Enter 复检。`
+                );
+              } else {
+                log(
+                  `  无法在 Finder 定位 (${rev?.error || "unknown"})，请在设置页点「+」后按 ⌘⇧G 粘贴路径: ${helperAppPath}`
+                );
+              }
+              continue;
+            }
+            if (action === "enter") {
+              latestStatus = await runProbe({ register: false });
+              didMutateOrOpen = true;
+              if (latestStatus[currentKind] === true) {
+                log(`  ✅ ${label} 已生效！`);
+                break;
+              }
+              if (
+                register &&
+                latestStatus.reliable &&
+                latestStatus[currentKind] === false &&
+                !registeredKinds.has(currentKind)
+              ) {
+                registeredKinds.add(currentKind);
+                latestStatus = await runProbe({ register: true, requestKind: currentKind });
+                if (latestStatus[currentKind] === true) {
+                  log(`  ✅ ${label} 已生效！`);
+                  break;
+                }
+              }
+              if (!latestStatus.reliable) {
+                log(
+                  `  ⚠️ 复检未能可靠连接 Helper (${latestStatus.probeError || "helper_unavailable"})，请按 Enter 重试或按 F 定位。`
+                );
+              } else {
+                log(
+                  `  ❌ ${label} 仍未生效。请核对开关对应的是当前目录下的 CUADesktopHelper.app；若开关看似已开可按 R 清理旧授权，找不到开关可按 F 拖入。`
+                );
+              }
+              continue;
+            }
+            if (action === "r") {
+              const repairOut = await handleExplicitRepairAction({
+                currentKind,
+                label,
+                spec,
+                helperAppPath,
+                initialBundleId: initialStatus.bundleId,
+                latestStatus,
+                register,
+                open,
+                runProbe,
+                askAction,
+                openSettingsFn,
+                resetPermissionFn,
+                inspectCodesignFn,
+                readPlistBundleIdFn,
+                openedKinds,
+                repairedKinds,
+                log,
+              });
+              latestStatus = repairOut.status;
+              didMutateOrOpen = true;
+              if (repairOut.grantedNow) break;
+              if (rlClosed) {
+                abortedByUser = true;
+                log("\n[退出] 输入流已结束，正在执行最终三项复检...");
+                break;
+              }
+            }
+          }
         }
       }
     }
-  } else if (targetKinds.length === 0) {
-    log("\n[完成] 三项系统权限均已生效！");
+  } finally {
+    closeRl();
+  }
+
+  const finalStatus = didMutateOrOpen ? await runProbe({ register: false }) : initialStatus;
+  printStatusBlock("\n[最终权限复检结果]", finalStatus, helperAppPath, signingLabel, log);
+
+  const ok = Boolean(finalStatus.reliable && finalStatus.missing.length === 0 && !abortedByUser);
+  if (!finalStatus.reliable) {
+    log("\n[未完成] 无法可靠确认 CUADesktopHelper 权限状态，请排查后重跑 npm run permissions:guide。");
+  } else if (abortedByUser) {
+    log(
+      `\n[未完成] 用户已提前退出${finalStatus.missing.length > 0 ? `，仍有未授权项: ${finalStatus.missing.join(", ")}` : ""}。`
+    );
+  } else if (finalStatus.missing.length > 0) {
+    log(`\n[未完成] CUADesktopHelper 仍有未授权项: ${finalStatus.missing.join(", ")}`);
+    log("  • 重新进入闭环引导: npm run permissions:guide");
+  } else {
+    log("\n[完成] CUADesktopHelper 三项系统权限均已生效！");
   }
 
   return {
-    ok: true,
+    ok,
     helperAppPath,
-    status,
+    initialStatus,
+    finalStatus,
+    status: finalStatus,
     targetKinds,
     openedKinds,
+    repairedKinds,
+    skippedKinds,
+    abortedByUser,
   };
 }
 
@@ -517,18 +1101,7 @@ export async function runDoctor({
       });
     } else {
       const signInfo = await inspectCodesignFn(targetHelperAppPath);
-      let signingMode = signInfo?.signingMode;
-      if (!["adhoc", "local_cert", "developer_id", "unknown"].includes(signingMode)) {
-        if (signInfo?.adhoc) {
-          signingMode = "adhoc";
-        } else if (signInfo?.teamId) {
-          signingMode = "developer_id";
-        } else if (Array.isArray(signInfo?.authorities) && signInfo.authorities.length > 0) {
-          signingMode = "local_cert";
-        } else {
-          signingMode = "unknown";
-        }
-      }
+      const signingMode = resolveSigningMode(signInfo);
       helperSignature = {
         checked: true,
         appPath: canonicalizeRuntimePath(targetHelperAppPath) || targetHelperAppPath,
@@ -655,25 +1228,11 @@ if (isMainModule(import.meta.url)) {
       process.exit(1);
     });
   } else {
-    const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    const promptNextFn = interactive
-      ? async (_nextKind, label) => {
-          const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-          try {
-            const answer = await rl.question(`\n勾选完成后按 Enter 跳转下一项「${label}」（输入 q 退出）: `);
-            return answer.trim().toLowerCase() !== "q";
-          } finally {
-            rl.close();
-          }
-        }
-      : null;
-
     runPermissionGuide({
       kind,
       register,
       open,
-      isTty: interactive,
-      promptNextFn,
+      isTty: Boolean(process.stdin.isTTY && process.stdout.isTTY),
     }).catch((err) => {
       console.error(`[permissions] 失败: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(1);

@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { promisify } from "node:util";
 import { ComputerUseBrokerServer } from "../src/broker-sidecar.mjs";
@@ -21,9 +22,14 @@ import {
 } from "../src/constants.mjs";
 import {
   MACOS_PERMISSION_KINDS,
+  MACOS_PERMISSION_SPECS,
+  classifyHelperCapabilities,
   collectMissingPermissions,
   getPermissionSettingsUrl,
+  isValidMacOsBundleId,
   openMacOsPermissionSettings,
+  resetMacOsPermissionEntry,
+  revealPathInFinder,
 } from "../src/macos-permissions.mjs";
 import {
   DEFAULT_LOCAL_CODESIGN_IDENTITY,
@@ -33,7 +39,14 @@ import {
   resolveCodesignIdentity,
   verifyNativeAppBundle,
 } from "../src/native-distribution.mjs";
-import { parseCliArgs, runDoctor, runPermissionGuide } from "../scripts/open-permissions.mjs";
+import {
+  parseCliArgs,
+  probeOrRegisterHelperPermissions,
+  runDoctor,
+  runPermissionGuide,
+  verifyHelperIdentityForReset,
+} from "../scripts/open-permissions.mjs";
+import { runInstallPostPermissionStep } from "../scripts/install-agy.mjs";
 import {
   generateLocalCodesignArtifacts,
   setupLocalCodesignCertificate,
@@ -41,12 +54,15 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-test("macos-permissions maps all 3 TCC panes, invokes open safely, and collects missing items", async () => {
+test("macos-permissions maps all 3 TCC panes, validates bundle IDs, resets single entries, reveals Finder, and collects missing items", async () => {
   assert.deepEqual(MACOS_PERMISSION_KINDS, [
     "accessibility",
     "screenRecording",
     "inputMonitoring",
   ]);
+  assert.equal(MACOS_PERMISSION_SPECS.accessibility.tccService, "Accessibility");
+  assert.equal(MACOS_PERMISSION_SPECS.screenRecording.tccService, "ScreenCapture");
+  assert.equal(MACOS_PERMISSION_SPECS.inputMonitoring.tccService, "ListenEvent");
   assert.equal(
     getPermissionSettingsUrl("accessibility"),
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
@@ -60,6 +76,71 @@ test("macos-permissions maps all 3 TCC panes, invokes open safely, and collects 
     "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
   );
   assert.equal(getPermissionSettingsUrl("unknown"), null);
+
+  // Strict reverse-DNS bundle ID validation
+  assert.equal(isValidMacOsBundleId("io.codexstyle.cua.desktop-helper.dev"), true);
+  assert.equal(isValidMacOsBundleId("com.example.app"), true);
+  for (const badId of ["", "  ", "io.codexstyle.*", "com.example.app ", "com.example..app", "single", "com.example/app", "com.example_app"]) {
+    assert.equal(isValidMacOsBundleId(badId), false, `Expected invalid bundle ID: ${JSON.stringify(badId)}`);
+  }
+
+  // resetMacOsPermissionEntry guards & single-entry invocation
+  assert.equal((await resetMacOsPermissionEntry("accessibility", "com.example.app", { platform: "linux" })).error, "non_darwin");
+  assert.equal((await resetMacOsPermissionEntry("all", "com.example.app", { platform: "darwin" })).error, "unsupported_permission_kind");
+  assert.equal((await resetMacOsPermissionEntry("accessibility", "com.example.*", { platform: "darwin" })).error, "invalid_bundle_id");
+
+  const resetCalls = [];
+  const resetOk = await resetMacOsPermissionEntry("inputMonitoring", "io.codexstyle.cua.desktop-helper.dev", {
+    platform: "darwin",
+    execFileFn: async (bin, args, opts) => {
+      resetCalls.push({ bin, args, opts });
+    },
+  });
+  assert.equal(resetOk.ok, true);
+  assert.equal(resetOk.tccService, "ListenEvent");
+  assert.deepEqual(resetCalls.map((c) => [c.bin, ...c.args]), [
+    ["/usr/bin/tccutil", "reset", "ListenEvent", "io.codexstyle.cua.desktop-helper.dev"],
+  ]);
+
+  const resetFail = await resetMacOsPermissionEntry("screenRecording", "io.codexstyle.cua.desktop-helper.dev", {
+    platform: "darwin",
+    execFileFn: async () => {
+      const e = new Error("cmd failed");
+      e.stderr = "tccutil: No such bundle identifier";
+      throw e;
+    },
+  });
+  assert.equal(resetFail.ok, false);
+  assert.match(resetFail.error, /No such bundle identifier/);
+
+  // revealPathInFinder
+  assert.equal((await revealPathInFinder("/tmp/a", { platform: "linux" })).error, "non_darwin");
+  assert.equal((await revealPathInFinder("   ", { platform: "darwin" })).error, "invalid_path");
+  const revealCalls = [];
+  const revealOk = await revealPathInFinder("/tmp/CUADesktopHelper.app", {
+    platform: "darwin",
+    execFileFn: async (bin, args, opts) => {
+      revealCalls.push({ bin, args, opts });
+    },
+  });
+  assert.equal(revealOk.ok, true);
+  assert.deepEqual(revealCalls.map((c) => [c.bin, ...c.args]), [
+    ["/usr/bin/open", "-R", path.resolve("/tmp/CUADesktopHelper.app")],
+  ]);
+
+  // classifyHelperCapabilities separates preflight from active taps
+  const classified = classifyHelperCapabilities({
+    accessibilityTrusted: true,
+    screenRecordingPreflight: true,
+    inputMonitoringPreflight: false,
+    mouseTapActive: true,
+    keyTapActive: false,
+    hotkeyActive: true,
+  });
+  assert.deepEqual(classified, {
+    preflight: { accessibility: true, screenRecording: true, inputMonitoring: false },
+    active: { mouseTapActive: true, keyTapActive: false, hotkeyActive: true },
+  });
 
   const nonDarwin = await openMacOsPermissionSettings("accessibility", { platform: "linux" });
   assert.equal(nonDarwin.ok, false);
@@ -364,126 +445,791 @@ test("setup-local-codesign-cert generates valid Code Signing X.509/PKCS12 in /tm
   }
 });
 
-test("open-permissions CLI helper probes binary, opens only missing panes, and respects flags", async () => {
-  const fakeAppRoot = mkdtempSync(path.join(tmpdir(), "cua-open-perm-"));
-  const helperAppPath = path.join(fakeAppRoot, "CUADesktopHelper.app");
+function createSyntheticHelperBundle(rootDir, {
+  bundleId = "io.codexstyle.cua.desktop-helper.dev",
+  name = "CUADesktopHelper.app",
+} = {}) {
+  const helperAppPath = path.join(rootDir, name);
   const helperBin = path.join(helperAppPath, "Contents", "MacOS", "CUADesktopHelper");
   mkdirSync(path.dirname(helperBin), { recursive: true });
-  writeFileSync(helperBin, "#!/bin/sh\n", { mode: 0o755 });
+  writeFileSync(helperBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  if (bundleId !== null) {
+    writeFileSync(
+      path.join(helperAppPath, "Contents", "Info.plist"),
+      `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>${bundleId}</string>
+  <key>CFBundleExecutable</key><string>CUADesktopHelper</string>
+</dict></plist>`
+    );
+  }
+  return { helperAppPath, helperBin };
+}
+
+function makeFakeHelperClientFactory({
+  getState,
+  onRequest = null,
+  available = true,
+  reason = null,
+  bundleId = "io.codexstyle.cua.desktop-helper.dev",
+  throwOnStart = null,
+} = {}) {
+  return () => {
+    let diagCapabilities = null;
+    const buildDiag = () => {
+      const s = typeof getState === "function" ? getState() : {};
+      diagCapabilities = {
+        accessibilityTrusted: Boolean(s.accessibility),
+        screenRecordingPreflight: Boolean(s.screenRecording),
+        inputMonitoringPreflight: Boolean(s.inputMonitoring),
+        mouseTapActive: Boolean(s.mouseTapActive),
+        keyTapActive: Boolean(s.keyTapActive),
+        hotkeyActive: Boolean(s.hotkeyActive),
+      };
+      return {
+        available,
+        reason,
+        bundleId,
+        capabilities: diagCapabilities,
+      };
+    };
+    return {
+      async start() {
+        if (throwOnStart) throw throwOnStart;
+        return buildDiag();
+      },
+      getDiagnostics() {
+        return buildDiag();
+      },
+      async requestPermission(reqKind) {
+        if (onRequest) await onRequest(reqKind);
+        return { granted: false, kind: reqKind, capabilities: diagCapabilities };
+      },
+      async close() {},
+    };
+  };
+}
+
+test("open-permissions CLI helper probes via LaunchServices without bare binary fallback and runs closed-loop TTY verification", async (t) => {
+  const fakeAppRoot = mkdtempSync(path.join(tmpdir(), "cua-open-perm-"));
+  const { helperAppPath, helperBin } = createSyntheticHelperBundle(fakeAppRoot);
+  const validSign = async () => ({
+    valid: true,
+    adhoc: false,
+    signingMode: "local_cert",
+    identifier: "io.codexstyle.cua.desktop-helper.dev",
+    teamId: null,
+    authorities: [DEFAULT_LOCAL_CODESIGN_IDENTITY],
+    cdhash: "abcd1234",
+  });
 
   try {
-    const execCalls = [];
-    const opened = [];
-    const res1 = await runPermissionGuide({
-      platform: "darwin",
-      helperAppPath,
-      register: true,
-      open: true,
-      isTty: false,
-      log: () => {},
-      execFileAsyncFn: async (bin, args) => {
-        execCalls.push([bin, ...args]);
-        return {
+    await t.test("01: all 3 granted runs 0 register, 0 open, 0 reset", async () => {
+      const allGreenReqs = [];
+      const allGreenOpened = [];
+      const resAllGreen = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: true,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: true, inputMonitoring: true }),
+          onRequest: (k) => allGreenReqs.push(k),
+        }),
+        openSettingsFn: async (k) => {
+          allGreenOpened.push(k);
+          return { ok: true, kind: k };
+        },
+        promptActionFn: async () => {
+          throw new Error("Should not prompt when all 3 are already granted");
+        },
+      });
+      assert.equal(resAllGreen.ok, true);
+      assert.deepEqual(allGreenReqs, []);
+      assert.deepEqual(allGreenOpened, []);
+      assert.deepEqual(resAllGreen.targetKinds, []);
+    });
+
+    await t.test("02: only the last permission missing waits for Enter recheck before finishing", async () => {
+      let lastItemState = { accessibility: true, screenRecording: true, inputMonitoring: false };
+      const lastItemReqs = [];
+      const lastItemPrompts = [];
+      const resLastOnly = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: true,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => lastItemState,
+          onRequest: (k) => lastItemReqs.push(k),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        promptActionFn: async (ctx) => {
+          lastItemPrompts.push(ctx);
+          lastItemState = { ...lastItemState, inputMonitoring: true };
+          return "";
+        },
+      });
+      assert.equal(resLastOnly.ok, true);
+      assert.deepEqual(lastItemReqs, ["inputMonitoring"]);
+      assert.equal(lastItemPrompts.length, 1);
+      assert.equal(lastItemPrompts[0].kind, "inputMonitoring");
+      assert.equal(resLastOnly.finalStatus.inputMonitoring, true);
+    });
+
+    await t.test("03+04: missing permissions register individually, stay on item if still false, and run final check", async () => {
+      let fullState = {
+        accessibility: false,
+        screenRecording: false,
+        inputMonitoring: false,
+        mouseTapActive: true, // active tap must NOT mask inputMonitoringPreflight === false
+      };
+      const fullReqs = [];
+      const fullOpened = [];
+      const promptLog = [];
+      let axAttempts = 0;
+      let probeCalls = 0;
+      const resAllMissing = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: true,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: () => {
+          probeCalls += 1;
+          return makeFakeHelperClientFactory({
+            getState: () => fullState,
+            onRequest: (k) => fullReqs.push(k),
+          })();
+        },
+        openSettingsFn: async (k) => {
+          fullOpened.push(k);
+          return { ok: true, kind: k };
+        },
+        promptActionFn: async (ctx) => {
+          promptLog.push(ctx.kind);
+          if (ctx.kind === "accessibility") {
+            axAttempts += 1;
+            if (axAttempts === 1) return "";
+            fullState = { ...fullState, accessibility: true };
+            return "";
+          }
+          if (ctx.kind === "screenRecording") {
+            fullState = { ...fullState, screenRecording: true };
+            return "";
+          }
+          if (ctx.kind === "inputMonitoring") {
+            fullState = { ...fullState, inputMonitoring: true };
+            return "";
+          }
+          return "";
+        },
+      });
+      assert.equal(resAllMissing.ok, true);
+      assert.deepEqual(fullReqs, ["accessibility", "screenRecording", "inputMonitoring"]);
+      assert.deepEqual(fullOpened, ["accessibility", "screenRecording", "inputMonitoring"]);
+      assert.deepEqual(promptLog, ["accessibility", "accessibility", "screenRecording", "inputMonitoring"]);
+      assert.equal(probeCalls >= 9, true);
+    });
+
+    await t.test("05: [S] skip and [Q] quit preserve ok=false and never claim completion", async () => {
+      const skipLogs = [];
+      const resSkip = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: true,
+        isTty: true,
+        log: (l) => skipLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: false, screenRecording: true, inputMonitoring: false }),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        promptActionFn: async (ctx) => (ctx.kind === "accessibility" ? "s" : "q"),
+      });
+      assert.equal(resSkip.ok, false);
+      assert.deepEqual(resSkip.skippedKinds, ["accessibility"]);
+      assert.equal(resSkip.abortedByUser, true);
+      assert.equal(skipLogs.join("\n").includes("三项系统权限均已生效"), false);
+    });
+
+    await t.test("M1: default readline handles normal Enter and EOF/close abort without skipping final recheck", async () => {
+      // 1) Normal Enter via PassThrough inputStream -> completes cleanly
+      let rlEnterState = { accessibility: true, screenRecording: true, inputMonitoring: false };
+      const inOk = new PassThrough();
+      const outOk = new PassThrough();
+      let enterProbes = 0;
+      const resRlOk = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: true,
+        isTty: true,
+        inputStream: inOk,
+        outputStream: outOk,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: () => {
+          enterProbes += 1;
+          return makeFakeHelperClientFactory({ getState: () => rlEnterState })();
+        },
+        openSettingsFn: async (k) => {
+          setImmediate(() => {
+            rlEnterState = { ...rlEnterState, inputMonitoring: true };
+            inOk.write("\n");
+          });
+          return { ok: true, kind: k };
+        },
+      });
+      assert.equal(resRlOk.ok, true);
+      assert.equal(resRlOk.abortedByUser, false);
+      assert.equal(enterProbes >= 3, true);
+
+      // 2) Immediate EOF (like Ctrl-D / empty piped stdin) -> aborts cleanly and STILL runs final recheck
+      const inEof = new PassThrough();
+      const outEof = new PassThrough();
+      const eofLogs = [];
+      let eofProbes = 0;
+      const resEof = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: true,
+        isTty: true,
+        inputStream: inEof,
+        outputStream: outEof,
+        log: (l) => eofLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: () => {
+          eofProbes += 1;
+          return makeFakeHelperClientFactory({
+            getState: () => ({ accessibility: false, screenRecording: true, inputMonitoring: true }),
+          })();
+        },
+        openSettingsFn: async (k) => {
+          setImmediate(() => inEof.end());
+          return { ok: true, kind: k };
+        },
+      });
+      assert.equal(resEof.ok, false);
+      assert.equal(resEof.abortedByUser, true);
+      assert.equal(eofProbes, 2, "Must run both initial check and mandatory final check on EOF");
+      assert.match(eofLogs.join("\n"), /最终权限复检结果/);
+    });
+
+    await t.test("06: [F] reveals bundle in Finder and stays on current item", async () => {
+      let finderState = { accessibility: true, screenRecording: false, inputMonitoring: true };
+      const revealed = [];
+      let finderPrompts = 0;
+      const resFinder = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => finderState,
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        revealFinderFn: async (p) => {
+          revealed.push(p);
+          return { ok: true, path: p };
+        },
+        promptActionFn: async () => {
+          finderPrompts += 1;
+          if (finderPrompts === 1) return "f";
+          finderState = { ...finderState, screenRecording: true };
+          return "";
+        },
+      });
+      assert.equal(resFinder.ok, true);
+      assert.deepEqual(revealed, [helperAppPath]);
+      assert.equal(finderPrompts, 2);
+    });
+
+    await t.test("07+07b+08+L1: [R] explicit single-item repair, decline confirm, auto-cancel before and after confirm", async () => {
+      // 07: Full confirmed repair
+      let repairState = { accessibility: true, screenRecording: false, inputMonitoring: true };
+      const repairReqs = [];
+      const repairOpened = [];
+      const resetCalls = [];
+      let repairStep = 0;
+      const resRepair = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: true,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => repairState,
+          onRequest: (k) => repairReqs.push(k),
+        }),
+        openSettingsFn: async (k) => {
+          repairOpened.push(k);
+          return { ok: true, kind: k };
+        },
+        resetPermissionFn: async (k, bId) => {
+          resetCalls.push([k, bId]);
+          return { ok: true, kind: k, tccService: "ScreenCapture", bundleId: bId };
+        },
+        promptActionFn: async (ctx) => {
+          if (ctx.phase === "confirm_reset") return "y";
+          repairStep += 1;
+          if (repairStep === 1) return "r";
+          repairState = { ...repairState, screenRecording: true };
+          return "";
+        },
+      });
+      assert.equal(resRepair.ok, true);
+      assert.deepEqual(resetCalls, [["screenRecording", "io.codexstyle.cua.desktop-helper.dev"]]);
+      assert.deepEqual(repairReqs, ["screenRecording", "screenRecording"]);
+      assert.deepEqual(repairOpened, ["screenRecording", "screenRecording"]);
+      assert.deepEqual(resRepair.repairedKinds, ["screenRecording"]);
+
+      // 07b: Declining confirm_reset ("") must NOT call resetPermissionFn
+      let declinePrompts = 0;
+      const declinedResets = [];
+      let declineState = { accessibility: true, screenRecording: false, inputMonitoring: true };
+      const resDecline = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "screenRecording",
+        register: false,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => declineState,
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async (k, bId) => {
+          declinedResets.push([k, bId]);
+          return { ok: true };
+        },
+        promptActionFn: async (ctx) => {
+          if (ctx.phase === "confirm_reset") return "";
+          declinePrompts += 1;
+          if (declinePrompts === 1) return "r";
+          declineState = { ...declineState, screenRecording: true };
+          return "";
+        },
+      });
+      assert.equal(resDecline.ok, true);
+      assert.deepEqual(declinedResets, []);
+
+      // 08: Pressing [R] when pre-confirm recheck already became true auto-cancels reset
+      let autoGrantedOnRecheck = false;
+      const cancelledResets = [];
+      const resCancelReset = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({
+            accessibility: true,
+            screenRecording: true,
+            inputMonitoring: autoGrantedOnRecheck,
+          }),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async (k, bId) => {
+          cancelledResets.push([k, bId]);
+          return { ok: true };
+        },
+        promptActionFn: async (ctx) => {
+          if (ctx.phase === "confirm_reset") {
+            throw new Error("Should not prompt confirm_reset when recheck already granted");
+          }
+          autoGrantedOnRecheck = true;
+          return "r";
+        },
+      });
+      assert.equal(resCancelReset.ok, true);
+      assert.deepEqual(cancelledResets, []);
+
+      // L1: Granted DURING confirm_reset prompt -> post-confirm recheck cancels reset
+      let grantedDuringConfirm = false;
+      const postConfirmCancelledResets = [];
+      const resPostConfirmCancel = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "inputMonitoring",
+        register: false,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({
+            accessibility: true,
+            screenRecording: true,
+            inputMonitoring: grantedDuringConfirm,
+          }),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async (k, bId) => {
+          postConfirmCancelledResets.push([k, bId]);
+          return { ok: true };
+        },
+        promptActionFn: async (ctx) => {
+          if (ctx.phase === "confirm_reset") {
+            grantedDuringConfirm = true;
+            return "y";
+          }
+          return "r";
+        },
+      });
+      assert.equal(resPostConfirmCancel.ok, true);
+      assert.deepEqual(postConfirmCancelledResets, []);
+    });
+
+    await t.test("09+L4: LaunchServices failure returns reliable=false, blocks [R], and recovery re-registers single item", async () => {
+      const lsFailProbe = await probeOrRegisterHelperPermissions({
+        platform: "darwin",
+        helperAppPath,
+        helperBinPath: helperBin,
+        register: true,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          available: false,
+          reason: "helper_handshake_timeout",
+        }),
+      });
+      assert.equal(lsFailProbe.ok, false);
+      assert.equal(lsFailProbe.reliable, false);
+      assert.equal(lsFailProbe.viaLaunchServices, true);
+      assert.equal(lsFailProbe.accessibility, null);
+      assert.deepEqual(lsFailProbe.unknownKinds, MACOS_PERMISSION_KINDS);
+
+      const lsFailLogs = [];
+      const lsFailResetAttempted = [];
+      let lsPromptCount = 0;
+      const resLsFail = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "accessibility",
+        register: true,
+        open: true,
+        isTty: true,
+        log: (l) => lsFailLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          available: false,
+          reason: "helper_handshake_timeout",
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async (k, bId) => {
+          lsFailResetAttempted.push([k, bId]);
+          return { ok: true };
+        },
+        promptActionFn: async () => {
+          lsPromptCount += 1;
+          return lsPromptCount === 1 ? "r" : "q";
+        },
+      });
+      assert.equal(resLsFail.ok, false);
+      assert.equal(resLsFail.finalStatus.reliable, false);
+      assert.deepEqual(lsFailResetAttempted, []);
+      assert.match(lsFailLogs.join("\n"), /无法可靠判断/);
+
+      // L4: Initial reliable=false recovers on Enter to reliable=true & false -> registers that item once
+      let recoveredAvailable = false;
+      let recoveredGranted = false;
+      const recoveryReqs = [];
+      let recoveryStep = 0;
+      const resRecovery = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "accessibility",
+        register: true,
+        open: true,
+        isTty: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: () =>
+          makeFakeHelperClientFactory({
+            available: recoveredAvailable,
+            reason: recoveredAvailable ? null : "helper_handshake_timeout",
+            getState: () => ({
+              accessibility: recoveredGranted,
+              screenRecording: true,
+              inputMonitoring: true,
+            }),
+            onRequest: (k) => recoveryReqs.push(k),
+          })(),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        promptActionFn: async () => {
+          recoveryStep += 1;
+          if (recoveryStep === 1) {
+            recoveredAvailable = true;
+            return "";
+          }
+          recoveredGranted = true;
+          return "";
+        },
+      });
+      assert.equal(resRecovery.ok, true);
+      assert.deepEqual(recoveryReqs, ["accessibility"]);
+
+      // requestPermission timeout keeps reliable=true and records registerStatus="timeout"
+      const timeoutProbe = await probeOrRegisterHelperPermissions({
+        platform: "darwin",
+        helperAppPath,
+        helperBinPath: helperBin,
+        register: true,
+        requestKind: "accessibility",
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: false, screenRecording: true, inputMonitoring: true }),
+          onRequest: async () => {
+            throw new Error("DesktopHelper op requestPermission timed out after 5000ms");
+          },
+        }),
+      });
+      assert.equal(timeoutProbe.reliable, true);
+      assert.equal(timeoutProbe.registerStatus, "timeout");
+      assert.equal(timeoutProbe.registered, false);
+    });
+
+    await t.test("10+11+L6: identity/codesign/missing-probed-id guards and tccutil failure degradation", async () => {
+      const badSigVerify = await verifyHelperIdentityForReset({
+        helperAppPath,
+        probedBundleId: "io.codexstyle.cua.desktop-helper.dev",
+        inspectCodesignFn: async () => ({ valid: false, error: "code object is not signed at all" }),
+      });
+      assert.equal(badSigVerify.ok, false);
+      assert.equal(badSigVerify.reason, "invalid_codesign");
+
+      const mismatchVerify = await verifyHelperIdentityForReset({
+        helperAppPath,
+        probedBundleId: "com.other.bundle",
+        inspectCodesignFn: validSign,
+      });
+      assert.equal(mismatchVerify.ok, false);
+      assert.equal(mismatchVerify.reason, "probed_bundle_id_mismatch");
+
+      const missingProbedVerify = await verifyHelperIdentityForReset({
+        helperAppPath,
+        probedBundleId: null,
+        requireProbedBundleId: true,
+        inspectCodesignFn: validSign,
+      });
+      assert.equal(missingProbedVerify.ok, false);
+      assert.equal(missingProbedVerify.reason, "missing_probed_bundle_id");
+
+      const blockedMismatchResets = [];
+      const mismatchLogs = [];
+      let mismatchStep = 0;
+      await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "accessibility",
+        register: false,
+        open: true,
+        isTty: true,
+        log: (l) => mismatchLogs.push(String(l)),
+        inspectCodesignFn: async () => ({
+          valid: true,
+          signingMode: "local_cert",
+          identifier: "com.tampered.identifier",
+        }),
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: false, screenRecording: true, inputMonitoring: true }),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async (k, bId) => {
+          blockedMismatchResets.push([k, bId]);
+          return { ok: true };
+        },
+        promptActionFn: async () => {
+          mismatchStep += 1;
+          return mismatchStep === 1 ? "r" : "q";
+        },
+      });
+      assert.deepEqual(blockedMismatchResets, []);
+      assert.match(mismatchLogs.join("\n"), /手动处理/);
+
+      const failedResetLogs = [];
+      let failResetStep = 0;
+      const resResetFail = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "screenRecording",
+        register: false,
+        open: true,
+        isTty: true,
+        log: (l) => failedResetLogs.push(String(l)),
+        inspectCodesignFn: validSign,
+        desktopHelperClientFactory: makeFakeHelperClientFactory({
+          getState: () => ({ accessibility: true, screenRecording: false, inputMonitoring: true }),
+        }),
+        openSettingsFn: async (k) => ({ ok: true, kind: k }),
+        resetPermissionFn: async () => ({ ok: false, error: "No such bundle identifier" }),
+        promptActionFn: async (ctx) => {
+          if (ctx.phase === "confirm_reset") return "y";
+          failResetStep += 1;
+          return failResetStep === 1 ? "r" : "q";
+        },
+      });
+      assert.equal(resResetFail.ok, false);
+      assert.deepEqual(resResetFail.repairedKinds, []);
+      assert.match(failedResetLogs.join("\n"), /tccutil reset 执行失败/);
+      assert.match(failedResetLogs.join("\n"), /「−」移出/);
+    });
+
+    await t.test("12+15-installer: non-TTY, --no-open, --check-only, install-agy, and launcher", async () => {
+      const execCalls = [];
+      const openedNonTty = [];
+      const resNonTty = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: true,
+        open: true,
+        isTty: false,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        execFileAsyncFn: async (bin, args) => {
+          execCalls.push([bin, ...args]);
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              registered: args[0] === "--register-permissions",
+              accessibility: false,
+              screenRecording: true,
+              inputMonitoring: false,
+              missing: ["accessibility", "inputMonitoring"],
+            }),
+          };
+        },
+        openSettingsFn: async (k) => {
+          openedNonTty.push(k);
+          return { ok: true, kind: k };
+        },
+      });
+      assert.equal(resNonTty.ok, false);
+      assert.deepEqual(execCalls, [
+        [helperBin, "--check-permissions"],
+        [helperBin, "--register-permissions"],
+        [helperBin, "--check-permissions"],
+      ]);
+      assert.deepEqual(resNonTty.targetKinds, ["accessibility", "inputMonitoring"]);
+      assert.deepEqual(openedNonTty, ["accessibility"]);
+
+      const openedNoOpen = [];
+      const checkOnlyCalls = [];
+      const resCheckOnly = await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        register: false,
+        open: false,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        execFileAsyncFn: async (bin, args) => {
+          checkOnlyCalls.push([bin, ...args]);
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              accessibility: false,
+              screenRecording: false,
+              inputMonitoring: false,
+            }),
+          };
+        },
+        openSettingsFn: async (k) => {
+          openedNoOpen.push(k);
+          return { ok: true, kind: k };
+        },
+      });
+      assert.equal(resCheckOnly.ok, false);
+      assert.deepEqual(openedNoOpen, []);
+      assert.deepEqual(checkOnlyCalls, [[helperBin, "--check-permissions"]]);
+
+      const openedSpecific = [];
+      await runPermissionGuide({
+        platform: "darwin",
+        helperAppPath,
+        kind: "screenRecording",
+        register: true,
+        open: true,
+        log: () => {},
+        inspectCodesignFn: validSign,
+        execFileAsyncFn: async () => ({
           stdout: JSON.stringify({
             ok: true,
-            registered: true,
-            accessibility: false,
+            accessibility: true,
             screenRecording: true,
-            inputMonitoring: false,
-            missing: ["accessibility", "inputMonitoring"],
+            inputMonitoring: true,
           }),
-        };
-      },
-      openSettingsFn: async (kind) => {
-        opened.push(kind);
-        return { ok: true, kind };
-      },
-    });
-    assert.equal(res1.ok, true);
-    assert.deepEqual(execCalls, [[helperBin, "--register-permissions"]]);
-    assert.deepEqual(res1.targetKinds, ["accessibility", "inputMonitoring"]);
-    assert.deepEqual(opened, ["accessibility"]);
-
-    // TTY prompt mode steps through both missing panes sequentially
-    const openedTty = [];
-    const prompted = [];
-    const resTty = await runPermissionGuide({
-      platform: "darwin",
-      helperAppPath,
-      register: false,
-      open: true,
-      isTty: true,
-      log: () => {},
-      execFileAsyncFn: async (_bin, args) => {
-        assert.deepEqual(args, ["--check-permissions"]);
-        return {
-          stdout: JSON.stringify({
-            ok: true,
-            registered: false,
-            accessibility: false,
-            screenRecording: true,
-            inputMonitoring: false,
-          }),
-        };
-      },
-      openSettingsFn: async (kind) => {
-        openedTty.push(kind);
-        return { ok: true, kind };
-      },
-      promptNextFn: async (kind) => {
-        prompted.push(kind);
-        return true;
-      },
-    });
-    assert.deepEqual(prompted, ["inputMonitoring"]);
-    assert.deepEqual(openedTty, ["accessibility", "inputMonitoring"]);
-    assert.deepEqual(resTty.openedKinds, ["accessibility", "inputMonitoring"]);
-
-    // --no-open never invokes openSettingsFn, and --kind targets explicitly
-    const openedNoOpen = [];
-    await runPermissionGuide({
-      platform: "darwin",
-      helperAppPath,
-      register: false,
-      open: false,
-      log: () => {},
-      execFileAsyncFn: async () => ({
-        stdout: JSON.stringify({
-          ok: true,
-          accessibility: false,
-          screenRecording: false,
-          inputMonitoring: false,
         }),
-      }),
-      openSettingsFn: async (kind) => {
-        openedNoOpen.push(kind);
-        return { ok: true, kind };
-      },
-    });
-    assert.deepEqual(openedNoOpen, []);
+        openSettingsFn: async (k) => {
+          openedSpecific.push(k);
+          return { ok: true, kind: k };
+        },
+      });
+      assert.deepEqual(openedSpecific, ["screenRecording"]);
 
-    const openedSpecific = [];
-    await runPermissionGuide({
-      platform: "darwin",
-      helperAppPath,
-      kind: "screenRecording",
-      register: true,
-      open: true,
-      log: () => {},
-      execFileAsyncFn: async () => ({
-        stdout: JSON.stringify({
-          ok: true,
-          accessibility: true,
-          screenRecording: true,
-          inputMonitoring: true,
-        }),
-      }),
-      openSettingsFn: async (kind) => {
-        openedSpecific.push(kind);
-        return { ok: true, kind };
-      },
+      const fakeInstallDir = path.join(fakeAppRoot, "inst");
+      createSyntheticHelperBundle(path.join(fakeInstallDir, "native-runtime"));
+      const installCalls = [];
+      await runInstallPostPermissionStep({
+        sourceRoot: fakeAppRoot,
+        installDir: fakeInstallDir,
+        openPermissions: true,
+        platform: "darwin",
+        runPermissionGuideFn: async (opts) => {
+          installCalls.push(opts);
+          return { ok: true };
+        },
+        log: () => {},
+      });
+      assert.equal(installCalls.length, 1);
+      assert.equal(installCalls[0].register, true);
+      assert.equal(installCalls[0].open, true);
+
+      const shareInstallLogs = [];
+      await runInstallPostPermissionStep({
+        sourceRoot: fakeAppRoot,
+        installDir: fakeInstallDir,
+        openPermissions: false,
+        platform: "darwin",
+        probeFn: async () => ({ reliable: false, probeError: "helper_unavailable", missing: [] }),
+        log: (l) => shareInstallLogs.push(String(l)),
+      });
+      assert.match(shareInstallLogs.join("\n"), /无法可靠判断/);
+      assert.equal(shareInstallLogs.join("\n").includes("setup:local-cert"), false);
+
+      const repoInstallLogs = [];
+      mkdirSync(path.join(fakeAppRoot, "native"), { recursive: true });
+      await runInstallPostPermissionStep({
+        sourceRoot: fakeAppRoot,
+        installDir: fakeInstallDir,
+        openPermissions: false,
+        platform: "darwin",
+        probeFn: async () => ({ reliable: true, missing: [] }),
+        log: (l) => repoInstallLogs.push(String(l)),
+      });
+      assert.match(repoInstallLogs.join("\n"), /setup:local-cert/);
+
+      const launcherShell = readFileSync(path.join(PROJECT_ROOT, "双击安装.command"), "utf8");
+      assert.match(launcherShell, /\[ -t 0 \] && \[ -t 1 \]/u);
+      assert.match(launcherShell, /install-agy\.mjs" --open-permissions/u);
     });
-    assert.deepEqual(openedSpecific, ["screenRecording"]);
   } finally {
     rmSync(fakeAppRoot, { recursive: true, force: true });
   }

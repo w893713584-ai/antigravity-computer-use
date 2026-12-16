@@ -42,7 +42,11 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 NODE_BIN="$(command -v node)"
-"$NODE_BIN" "$SCRIPT_DIR/scripts/install-agy.mjs"
+if [ -t 0 ] && [ -t 1 ]; then
+  "$NODE_BIN" "$SCRIPT_DIR/scripts/install-agy.mjs" --open-permissions
+else
+  "$NODE_BIN" "$SCRIPT_DIR/scripts/install-agy.mjs"
+fi
 
 echo ""
 if [ -t 0 ]; then

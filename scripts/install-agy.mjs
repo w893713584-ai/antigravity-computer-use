@@ -3,11 +3,65 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isMainModule } from "../src/constants.mjs";
 import { installCodexComputerUse } from "./installer-lib.mjs";
 import { probeOrRegisterHelperPermissions, runPermissionGuide } from "./open-permissions.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const sourceRoot = path.resolve(__dirname, "..");
+
+export async function runInstallPostPermissionStep({
+  sourceRoot: stepSourceRoot = sourceRoot,
+  installDir,
+  openPermissions = false,
+  platform = process.platform,
+  runPermissionGuideFn = runPermissionGuide,
+  probeFn = probeOrRegisterHelperPermissions,
+  log = console.log,
+} = {}) {
+  const helperRuntimePath = path.join(installDir, "native-runtime", "CUADesktopHelper.app");
+  const helperBinPath = path.join(helperRuntimePath, "Contents", "MacOS", "CUADesktopHelper");
+  log("\n[系统权限配置清单（系统设置 → 隐私与安全性）]");
+  log("  • 辅助功能 / 设备控制和数据访问 (Accessibility)：Antigravity.app（若在 Paseo / T3 Code 单独使用还需勾选 Paseo.app / T3 Code.app）+ Open Computer Use.app + CUADesktopHelper.app");
+  log("  • 录屏与系统录音 (Screen Recording)：Open Computer Use.app + CUADesktopHelper.app（在 Paseo / T3 Code 单独使用建议同时勾选 Paseo.app / T3 Code.app）");
+  log("  • 输入监控 (Input Monitoring)：CUADesktopHelper.app");
+  log(`  • CUADesktopHelper 路径（选「+」后按 ⌘⇧G 粘贴，或在向导按 F 拖入）：${helperRuntimePath}`);
+  log("  * 若新版升级后某项开关看似已开但仍提示未授权，可在向导按 R 单项清理重授，或选中旧项点「−」移出再重加。");
+
+  if (platform === "darwin" && existsSync(helperBinPath)) {
+    if (openPermissions) {
+      await runPermissionGuideFn({
+        kind: "all",
+        register: true,
+        open: true,
+        helperAppPath: helperRuntimePath,
+      });
+    } else {
+      try {
+        const permStatus = await probeFn({
+          helperAppPath: helperRuntimePath,
+          helperBinPath,
+          register: false,
+        });
+        if (permStatus.reliable === false) {
+          log(
+            `\n[提示] 无法可靠判断 CUADesktopHelper 权限状态 (${permStatus.probeError || "helper_unavailable"})`
+          );
+          log("  • 运行闭环引导与复检: npm run permissions:guide");
+        } else if (permStatus.missing.length > 0) {
+          log(`\n[提示] CUADesktopHelper 尚有未授权项: ${permStatus.missing.join(", ")}`);
+          log("  • 一键登记并跳转设置页: npm run permissions:guide");
+        } else {
+          log("\n[完成] CUADesktopHelper 三项系统权限均已就绪。");
+        }
+      } catch {}
+    }
+  }
+
+  if (existsSync(path.join(stepSourceRoot, "native"))) {
+    log("  • 可选配置本机固定签名证书（重编 Swift 原生源码不掉授权）: npm run setup:local-cert");
+  }
+}
 
 async function main() {
   console.log("==================================================");
@@ -54,45 +108,18 @@ async function main() {
     console.log(result.doctorOutput);
   }
 
-  const helperRuntimePath = path.join(result.installDir, "native-runtime", "CUADesktopHelper.app");
-  const helperBinPath = path.join(helperRuntimePath, "Contents", "MacOS", "CUADesktopHelper");
-  console.log("\n[系统权限配置清单（系统设置 → 隐私与安全性）]");
-  console.log("  • 辅助功能 / 设备控制和数据访问 (Accessibility)：Antigravity.app（若在 Paseo / T3 Code 单独使用还需勾选 Paseo.app / T3 Code.app）+ Open Computer Use.app + CUADesktopHelper.app");
-  console.log("  • 录屏与系统录音 (Screen Recording)：Open Computer Use.app + CUADesktopHelper.app（在 Paseo / T3 Code 单独使用建议同时勾选 Paseo.app / T3 Code.app）");
-  console.log("  • 输入监控 (Input Monitoring)：CUADesktopHelper.app");
-  console.log(`  • CUADesktopHelper 路径（选「+」后按 ⌘⇧G 粘贴）：${helperRuntimePath}`);
-  console.log("  * 若新版升级后某项权限开关看似已开但仍提示未授权，请先选中 CUADesktopHelper 点「−」移出后再点「+」重加一次。");
+  await runInstallPostPermissionStep({
+    sourceRoot,
+    installDir: result.installDir,
+    openPermissions: process.argv.includes("--open-permissions"),
+  });
 
-  const openPermissions = process.argv.includes("--open-permissions");
-  if (process.platform === "darwin" && existsSync(helperBinPath)) {
-    if (openPermissions) {
-      await runPermissionGuide({
-        kind: "all",
-        register: true,
-        open: true,
-        helperAppPath: helperRuntimePath,
-      });
-    } else {
-      try {
-        const permStatus = await probeOrRegisterHelperPermissions({
-          helperBinPath,
-          register: false,
-        });
-        if (permStatus.missing.length > 0) {
-          console.log(`\n[提示] CUADesktopHelper 尚有未授权项: ${permStatus.missing.join(", ")}`);
-          console.log("  • 一键登记并跳转系统设置页: npm run permissions:guide");
-        } else {
-          console.log("\n[完成] CUADesktopHelper 三项系统权限均已就绪。");
-        }
-      } catch {}
-    }
-  }
-
-  console.log("  • 可选配置本机固定签名证书（重编 Swift 原生源码不掉授权）: npm run setup:local-cert");
   console.log("\n安装全部完成！现在可以在 Antigravity 对话中直接使用 Computer Use，解压包可随时删除。");
 }
 
-main().catch((err) => {
-  console.error(`\n[安装失败] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
-});
+if (isMainModule(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`\n[安装失败] ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}
